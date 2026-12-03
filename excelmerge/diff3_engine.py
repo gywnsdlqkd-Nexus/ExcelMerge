@@ -31,7 +31,7 @@ from difflib import SequenceMatcher
 from operator import eq, itemgetter
 
 from .constants import STATUS_SAME
-from .diff_engine import match_columns
+from .diff_engine import match_columns, match_key
 
 S3_SAME = STATUS_SAME          # 'same' — 마스크·필터 공용 함수가 그대로 동작하도록 같은 값
 S3_LEFT = "left"
@@ -326,10 +326,11 @@ def _describes_numbers(data, i, m, idxs) -> bool:
 
 
 def _body_rows(data, kc, n_head):
-    """본문 행 [(원본 행 번호, 행, 키)] — 값이 하나도 없는 행은 뺀다."""
+    """본문 행 [(원본 행 번호, 행, 키)] — 값이 하나도 없는 행은 뺀다.
+    키는 대소문자를 무시한 짝짓기용 값(match_key)이다 — 2파일과 같은 규칙."""
     out = []
     for i, row in enumerate(data[n_head:], start=n_head):
-        k = row[kc] if (kc is not None and kc < len(row)) else ""
+        k = match_key(row[kc]) if (kc is not None and kc < len(row)) else ""
         if k == "" and not any(v != "" for v in row):
             continue
         out.append((i, row, k))
@@ -1874,7 +1875,7 @@ def count_dropped3(left: list, base: list, right: list, col_meta3, key_col: int,
         kc = cm[key_col][i] if cm else key_col
         seen = set()
         for row in data[kr + 1:]:
-            k = row[kc] if (kc is not None and kc < len(row)) else ""
+            k = match_key(row[kc]) if (kc is not None and kc < len(row)) else ""
             if k == "":
                 if any(v != "" for v in row):
                     total += 1

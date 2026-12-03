@@ -2,6 +2,17 @@
 from .constants import STATUS_SAME, STATUS_ADDED, STATUS_MODIFIED
 
 
+def match_key(value) -> str:
+    """행을 맞출 때 쓰는 키 — 대소문자를 무시한다.
+
+    게임 데이터 TextID 는 같은 키인데 대소문자만 다르게 적힌 경우가 많다(심즈 MTF 와 빌드
+    추출본 비교에서 26건). 그대로 비교하면 같은 행이 '삭제 + 신규'로 갈라져 신규 수가 부풀고,
+    병합하면 같은 키 행이 하나 더 생긴다. 맞춘 뒤 키 칸의 대소문자 차이는 칸 변경으로 보인다.
+    2파일(compute_diff)과 3파일(diff3_engine)이 이 함수 하나로 같은 규칙을 쓴다.
+    """
+    return value.casefold() if isinstance(value, str) else value
+
+
 def count_changed(diff_matrix: list, excluded_cols=None) -> int:
     """diff 매트릭스에서 'same'이 아니고 제외 열이 아닌 셀 수를 센다(O(R×C)).
 
@@ -83,7 +94,7 @@ def count_dropped_key_rows(a_data: list, b_data: list, key_col: int,
         seen: set = set()
         dropped = 0
         for row in rows[start:]:   # 프리앰블+헤더 제외
-            key = row[kc] if row and kc < len(row) else ""
+            key = match_key(row[kc]) if row and kc < len(row) else ""
             if key == "" or key in seen:
                 dropped += 1
             else:
@@ -283,10 +294,10 @@ def compute_diff(
     cols = len(col_meta)
 
     def get_a_key(row):
-        return row[a_key] if (row and a_key is not None and a_key < len(row)) else ""
+        return match_key(row[a_key]) if (row and a_key is not None and a_key < len(row)) else ""
 
     def get_b_key(row):
-        return row[b_key] if (row and b_key is not None and b_key < len(row)) else ""
+        return match_key(row[b_key]) if (row and b_key is not None and b_key < len(row)) else ""
 
     def make_row(a_row, b_row):
         row = []

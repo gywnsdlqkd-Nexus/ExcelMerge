@@ -43,6 +43,8 @@ main_window·folder_compare·folder_view·workers·xlsx_writer·theme·uasset_pa
 
 ## 비교(Diff)
 - A/B 모두 지정 시 자동 비교. 키 열 기반(지정 열로 행 매칭, 기본 A열) / 키 해제 시 ROW 순서 1:1.
+- 키 매칭은 **대소문자를 무시**한다(2파일·3파일 공통, `diff_engine.match_key`). `Item.Foo` 와 `item.foo` 는
+  같은 행이고, 키 칸의 대소문자 차이는 칸 변경으로 보인다. 한 파일 안에서 대소문자만 다른 키는 중복 키로 센다.
 - 키 헤더 앵커 = (키 행, 키 열). 키 행 = 헤더 행 — 그 위 행은 위치 기준 1:1(프리앰블), 아래부터 키 열로 매칭.
   기본 A1. 사용자가 키 행/열을 바꾸면 그 위치를 전역 저장(%APPDATA%/ExcelMerge/prefs.json)해 이후 기본값으로 적용,
   시트 범위를 벗어나면 A1로 자동 리셋(자동 리셋은 저장 안 함).
