@@ -90,9 +90,12 @@ def test_r301_counterexamples_are_not_sure():
     (S.V3_DUPLICATE_ID, "W6.xml_attr"),
     (b'<w xml:lang="ko"/>', "W6.xml_attr"),
     (b'<w><t xml:space="preserve"> </t></w>', "W6.xml_attr"),
-    (S.sheet(" " * (1 << 20)), None),
-    (S.sheet(" " * ((1 << 20) + 1)), "W8.text_len"),
-    (S.sheet('<row r="1"/>' + "\n" * ((1 << 20) + 1)), "W8.text_len"),
+    # 이름을 붙인다 — 1 MB 데이터가 그대로 시험 이름이 되면 pytest 가 PYTEST_CURRENT_TEST 에
+    # 넣다가 Windows 환경변수 한도(32,767자)에 걸린다.
+    pytest.param(S.sheet(" " * (1 << 20)), None, id="text_len-at-cap"),
+    pytest.param(S.sheet(" " * ((1 << 20) + 1)), "W8.text_len", id="text_len-over-cap"),
+    pytest.param(S.sheet('<row r="1"/>' + "\n" * ((1 << 20) + 1)), "W8.text_len",
+                 id="text_len-over-cap-after-row"),
     (S.sheet('<row r="1"><c r="A1" t="inlineStr"><is><r><rPr><b> </b></rPr><t>x</t></r></is></c></row>'),
      "S5.rpr_text"),
 ])
