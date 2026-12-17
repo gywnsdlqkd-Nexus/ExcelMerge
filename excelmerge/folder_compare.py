@@ -12,9 +12,12 @@
 import os
 from concurrent.futures import ThreadPoolExecutor
 
+from .logutil import log
+
 from .loaders import (
     SUPPORTED_EXTS, EXCEL_EXTS, load_values_any, list_sheet_names,
 )
+from . import native, native_read
 
 # 상태 상수 — 뷰/테마가 색 매핑에 사용.
 SAME = "same"
@@ -101,7 +104,15 @@ def files_equal(path_a: str, path_b: str) -> bool:
         return False
 
 
-def content_equal(path_a: str, path_b: str) -> bool:
+def content_equal(path_a: str, path_b: str, *, native_scope=None) -> bool:
+    """지원 형식(xlsx/json/uasset)의 '논리적 내용'이 같은지 — _content_equal_py 와 같은 답.
+
+    xlsx/xlsm 쌍은 네이티브 판정(읽기 설계 v2 6장)을 먼저 해 보고, 거절되면 원래 함수
+    (_content_equal_py)가 파이썬 전용 읽기 문맥에서 처음부터 다시 판정한다."""
+    return native_read.content_equal(path_a, path_b, _content_equal_py, native_scope)
+
+
+def _content_equal_py(path_a: str, path_b: str) -> bool:
     """지원 형식(xlsx/json/uasset)의 '논리적 내용'이 같은지 — 바이트가 다를 때만 쓰는 보정.
     - xlsx 계열: 시트 이름 목록이 같고, 각 시트의 계산값 매트릭스가 모두 같으면 True.
     - json/uasset: 비교용 매트릭스가 같으면 True.
@@ -141,7 +152,7 @@ def _cache_put(key, value: bool) -> bool:
     return value
 
 
-def _pair_same(path_a: str, path_b: str) -> bool:
+def _pair_same(path_a: str, path_b: str, *, native_scope=None) -> bool:
     """파일쌍이 (논리적으로) 동일한지 — (경로,mtime,size) 캐시 경유.
     바이트가 같으면 SAME, 다르면 내용 비교로 재확인(재저장 오탐 보정). stat 실패 시 캐시 우회."""
     key = _cache_key(path_a, path_b)
@@ -149,10 +160,12 @@ def _pair_same(path_a: str, path_b: str) -> bool:
         cached = _pair_equal_cache.get(key)
         if cached is not None:
             return cached
-    return _cache_put(key, files_equal(path_a, path_b) or content_equal(path_a, path_b))
+    return _cache_put(key, files_equal(path_a, path_b)
+                      or content_equal(path_a, path_b, native_scope=native_scope))
 
 
-def compare_folders(root_a: str, root_b: str, progress=None, deep: bool = True) -> list:
+def compare_folders(root_a: str, root_b: str, progress=None, deep: bool = True, *,
+                    native_scope=None) -> list:
     """A/B 폴더를 비교해 FolderEntry 리스트를 rel_path 정렬 순으로 반환한다.
 
     한쪽 root가 비어 있으면(폴더 미지정) 반대쪽 파일만 only_* 로 나열한다.
@@ -165,6 +178,18 @@ def compare_folders(root_a: str, root_b: str, progress=None, deep: bool = True) 
     deep=False 면 **바이트 비교까지만** 하고 즉시 반환한다(전체 폴더 353쌍 기준 7.5초 → 0.6초).
     바이트가 다른 쌍은 일단 MODIFIED 로 두고, 값까지 같은 재저장 오탐은 refine_modified 가
     뒤에서 정정한다 — 목록을 먼저 띄우고 정밀 판정을 백그라운드로 미루기 위한 2단계 경로."""
+    # deep 판정의 네이티브 집계 단위(읽기 설계 v2 8.2): 넘겨받지 않았으면 이 호출이 주인이다.
+    own_scope = deep and native_scope is None
+    if own_scope:
+        native_scope = native.Scope("read:folder-deep")
+    try:
+        return _compare_folders(root_a, root_b, progress, deep, native_scope)
+    finally:
+        if own_scope:
+            log.info(native_scope.finish())
+
+
+def _compare_folders(root_a, root_b, progress, deep, native_scope):
     a_map = scan_folder(root_a)
     b_map = scan_folder(root_b)
 
@@ -174,7 +199,7 @@ def compare_folders(root_a: str, root_b: str, progress=None, deep: bool = True) 
     def _classify(key):
         pa, pb = a_map[key][1], b_map[key][1]
         # deep=False: 바이트 비교까지만(빠름). 재저장 오탐 보정은 refine_modified 가 뒤에서 한다.
-        same = _pair_same(pa, pb) if deep else files_equal(pa, pb)
+        same = _pair_same(pa, pb, native_scope=native_scope) if deep else files_equal(pa, pb)
         return key, SAME if same else MODIFIED
 
     status_map: dict = {}
@@ -201,7 +226,7 @@ def compare_folders(root_a: str, root_b: str, progress=None, deep: bool = True) 
     return entries
 
 
-def refine_modified(entries: list, progress=None) -> list:
+def refine_modified(entries: list, progress=None, *, native_scope=None) -> list:
     """1차(바이트) 판정에서 MODIFIED 로 남은 쌍을 내용 비교로 재확인한다.
 
     반환: **실제로는 동일해서 SAME 으로 정정해야 할** entries 인덱스 리스트.
@@ -222,7 +247,10 @@ def refine_modified(entries: list, progress=None) -> list:
             if cached is not None:
                 return i, cached
         try:
-            same = content_equal(pa, pb)   # 바이트는 이미 다름이 확정 → 내용만 보면 된다
+            # 바이트는 이미 다름이 확정 → 내용만 보면 된다
+            same = content_equal(pa, pb, native_scope=native_scope)
+        except native.NativeRequiredError:
+            raise                          # 모드 1 · strict 의 실패는 False 로 바꾸지 않는다
         except Exception:
             same = False
         return i, _cache_put(key, same)

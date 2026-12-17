@@ -29,6 +29,10 @@ def make_view(qapp, monkeypatch, tmp_path):
     from excelmerge.main_window import MainWindow
     monkeypatch.setattr(dv_mod.QMessageBox, "information",
                         staticmethod(lambda *a, **k: None))
+    # 가짜 경로로 다시 비교하는 시험의 로드 실패가 정리(창 닫기) 중에 도착하면 _on_error 의
+    # 모달 창이 지워지는 창 위에서 떠 접근 위반이 난다(strict 에서 네이티브 거절이 빨라 드러남).
+    monkeypatch.setattr(dv_mod.QMessageBox, "critical",
+                        staticmethod(lambda *a, **k: None))
     monkeypatch.setenv("APPDATA", str(tmp_path))
     wins = []
 

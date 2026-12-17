@@ -23,16 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import pytest
 from PyQt5.QtCore import QPoint
-from PyQt5.QtWidgets import QApplication
-
-
-def _wait_diff(win, timeout_ms=8000):
-    w = getattr(win, "_diff_worker", None)
-    if w is not None:
-        w.wait(timeout_ms)
-    app = QApplication.instance()
-    if app is not None:
-        app.processEvents()
+from freeze_support import wait_diff as _wait_diff
 
 
 @pytest.fixture

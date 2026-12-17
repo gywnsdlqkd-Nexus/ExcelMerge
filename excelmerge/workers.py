@@ -12,7 +12,10 @@ from .diff_engine import (
     row_change_masks,
 )
 from .folder_compare import compare_folders, refine_modified
+from . import native_read
 from .xlsx_writer import _promote_empty_cols_to_delete, _write_patches_to_file
+from . import native
+from .logutil import log
 from .merge_build import build_side_patches
 from .constants import DIR_A2B, DIR_B2A
 
@@ -27,7 +30,7 @@ def _fmt_progress(done: int, total) -> str:
 
 class PreviewWorker(QThread):
     """단일 파일의 '값'만 로드해 미리보기 데이터를 돌려준다(빠른 경로)."""
-    done = pyqtSignal(str, list)   # side('a'|'b'), data(값)
+    done = pyqtSignal(str, object)   # side('a'|'b'), 읽기 전용 값 캐시 참조
     error = pyqtSignal(str)
     progress = pyqtSignal(str)         # 로딩 진행률 상태바 메시지
     progress_n = pyqtSignal(int, int)  # (done_rows, total_rows) — 진행률 바용(total<=0이면 불확정)
@@ -52,7 +55,12 @@ class PreviewWorker(QThread):
                     f"{label} 파일 로딩 중... {_fmt_progress(done_rows, total_rows)}")
                 self.progress_n.emit(int(done_rows or 0), int(total_rows or 0))
 
-            data = load_values_any(self.path, _on_progress, self.sheet_name)
+            # 네이티브 집계 단위 = 이 읽기 한 번(읽기 설계 v2 8.2).
+            scope = native.Scope("read:load")
+            try:
+                data = load_values_any(self.path, _on_progress, self.sheet_name, native_scope=scope)
+            finally:
+                log.info(scope.finish())
             self.done.emit(self.side, data)
         except Exception as e:
             self.error.emit(str(e))
@@ -60,7 +68,7 @@ class PreviewWorker(QThread):
 
 class LoadWorker(QThread):
     """A/B 두 파일의 '값'만 병렬 로드(calamine는 GIL을 풀어 실제 병렬)."""
-    done = pyqtSignal(list, list)   # a_data, b_data
+    done = pyqtSignal(object, object)   # a_data, b_data — 읽기 전용 값 캐시 참조
     error = pyqtSignal(str)
     progress = pyqtSignal(str)
     progress_n = pyqtSignal(int, int)  # A/B 합산 (done, total) — 진행률 바용
@@ -99,17 +107,24 @@ class LoadWorker(QThread):
                     self.progress_n.emit(int(done_sum), int(total_sum))
                 return _on_progress
 
+            # 네이티브 집계 단위 = 이 읽기 한 번(읽기 설계 v2 8.2). 집계는 스레드 안전하다.
+            scope = native.Scope("read:load")
+
             def _load(path, side):
                 if not path:
                     return []
-                return load_values_any(path, _make_progress(side), self.sheet_name)
+                return load_values_any(path, _make_progress(side), self.sheet_name,
+                                       native_scope=scope)
 
             self.progress.emit("A/B 파일 병렬 로딩 중...")
-            with ThreadPoolExecutor(max_workers=2) as ex:
-                fa = ex.submit(_load, self.path_a, "a")
-                fb = ex.submit(_load, self.path_b, "b")
-                a = fa.result()
-                b = fb.result()
+            try:
+                with ThreadPoolExecutor(max_workers=2) as ex:
+                    fa = ex.submit(_load, self.path_a, "a")
+                    fb = ex.submit(_load, self.path_b, "b")
+                    a = fa.result()
+                    b = fb.result()
+            finally:
+                log.info(scope.finish())
 
             self.progress.emit("로딩 완료 — 비교 계산 중...")
             self.done.emit(a, b)
@@ -199,20 +214,29 @@ class SheetDiffWorker(QThread):
         self.path_b = path_b
         self.sheet_names = list(sheet_names)
 
-    def run(self):
+    def _sheet_changed(self, name) -> bool:
+        """원래 시트 블록 — 네이티브를 안 쓸 때와 네이티브가 거절한 시트에 쓴다."""
         try:
-            changed = set()
-            for name in self.sheet_names:
-                try:
-                    va = load_values_any(self.path_a, None, name) if self.path_a else []
-                    vb = load_values_any(self.path_b, None, name) if self.path_b else []
-                    if va != vb:                 # 한쪽에만 있으면 한쪽이 [] → 변경으로 잡힘
-                        changed.add(name)
-                except Exception:
-                    changed.add(name)            # 판정 실패는 보수적으로 변경 표시
-            self.done.emit(changed)
-        except Exception as e:
-            self.error.emit(str(e))
+            va = load_values_any(self.path_a, None, name) if self.path_a else []
+            vb = load_values_any(self.path_b, None, name) if self.path_b else []
+            return va != vb                      # 한쪽에만 있으면 한쪽이 [] → 변경으로 잡힘
+        except native.NativeRequiredError:
+            raise
+        except Exception:
+            return True                          # 판정 실패는 보수적으로 변경 표시
+
+    def run(self):
+        # 네이티브 집계 단위 = 이 판정 한 번(읽기 설계 v2 8.2). 모드는 여기서 한 번 읽힌다.
+        scope = native.Scope("read:sheet-diff")
+        try:
+            try:
+                changed = native_read.changed_sheets(
+                    [self.path_a, self.path_b], self.sheet_names, scope, 0, self._sheet_changed)
+                self.done.emit(changed)
+            except Exception as e:
+                self.error.emit(str(e))
+        finally:
+            log.info(scope.finish())
 
 
 class FolderScanWorker(QThread):
@@ -256,7 +280,13 @@ class FolderScanWorker(QThread):
                     last2[0] = now
                     self.refine_progress.emit(done, total)
 
-            self.refined.emit(refine_modified(entries, progress=_cb2))
+            # 네이티브 집계 단위 = 정밀 판정 한 번(읽기 설계 v2 8.2).
+            scope = native.Scope("read:folder-refine")
+            try:
+                fixed = refine_modified(entries, progress=_cb2, native_scope=scope)
+            finally:
+                log.info(scope.finish())
+            self.refined.emit(fixed)
         except Exception as e:
             self.error.emit(str(e))
 
@@ -351,19 +381,26 @@ class StagedMergeWorker(QThread):
                     self.col_meta)
                 delete_rows: set[int] = set()   # 1-based 행 번호(빈행 승격 결과)
                 if (patches or insert_rows) and path:
-                    # insert_rows 도 넘긴다 — 새 행이 값을 채우는 열은 '빈 열' 이
-                    # 아니다. 안 넘기면 그 열을 지워 놓고 새 행은 값을 갖는 꼴이 돼
-                    # 저장 검증이 막는다.
-                    patches, delete_rows, del_cols = _promote_empty_cols_to_delete(
-                        patches, delete_rows, path, self.sheet_name,
-                        insert_rows=list(insert_rows.values()))
-                    # 삭제 승격으로 사라진 patch 키의 서식 매핑 제거
-                    style_src = {k: v for k, v in style_src.items() if k in patches}
-                    if patches or insert_rows or delete_rows or del_cols:
-                        _write_patches_to_file(
-                            path, patches, list(insert_rows.values()),
-                            delete_rows, del_cols, self.sheet_name,
-                            self.src_path, self.src_sheet_name, style_src)
+                    # 네이티브 집계 단위 = 이 방향의 저장 하나(memo 2.1). 승격 전에 만들어
+                    # 승격 · 서식 읽기 · 저장 검증에 그대로 넘긴다. 모드는 여기서 한 번 읽힌다.
+                    scope = native.Scope("two-way " + direction)
+                    try:
+                        # insert_rows 도 넘긴다 — 새 행이 값을 채우는 열은 '빈 열' 이
+                        # 아니다. 안 넘기면 그 열을 지워 놓고 새 행은 값을 갖는 꼴이 돼
+                        # 저장 검증이 막는다.
+                        patches, delete_rows, del_cols = _promote_empty_cols_to_delete(
+                            patches, delete_rows, path, self.sheet_name,
+                            insert_rows=list(insert_rows.values()), native_scope=scope)
+                        # 삭제 승격으로 사라진 patch 키의 서식 매핑 제거
+                        style_src = {k: v for k, v in style_src.items() if k in patches}
+                        if patches or insert_rows or delete_rows or del_cols:
+                            _write_patches_to_file(
+                                path, patches, list(insert_rows.values()),
+                                delete_rows, del_cols, self.sheet_name,
+                                self.src_path, self.src_sheet_name, style_src,
+                                native_scope=scope)
+                    finally:
+                        log.info(scope.finish())
                 total += len(patches) + len(insert_rows) + len(delete_rows)
             self.done.emit(total)
         except Exception as e:

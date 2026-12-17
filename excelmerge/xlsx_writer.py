@@ -10,7 +10,7 @@ from collections import defaultdict
 from lxml import etree
 from .colref import get_column_letter, column_index_from_string
 
-from . import ooxml
+from . import native, ooxml
 from .logutil import log
 
 
@@ -34,7 +34,7 @@ def _cell_ref(r: int, c: int) -> str:
     return f"{get_column_letter(c + 1)}{r + 1}"
 
 
-def _promote_empty_cols_to_delete(
+def _promote_empty_cols_to_delete_py(
     patches: dict[str, str],
     delete_row_nums: set[int],
     path: str | None,
@@ -220,8 +220,11 @@ def _expected_after(before, patches, insert_rows=None,
     dead = {n - 1 for n in (delete_row_nums or ())}
     grid = [row for i, row in enumerate(grid) if i not in dead]
 
+    max_width = max(map(len, grid), default=0) if delete_col_letters else 0
     for letter in (delete_col_letters or ()):
         c = column_index_from_string(letter) - 1
+        if c >= max_width:
+            continue
         for row in grid:
             if 0 <= c < len(row):
                 row[c] = ""
@@ -378,7 +381,7 @@ def _package_mismatches(path: str, limit: int = 5) -> list:
     return bad[:limit]
 
 
-def _formula_mismatches(path: str, limit: int = 5) -> list:
+def _formula_mismatches_py(path: str, limit: int = 5) -> list:
     """저장한 파일의 수식이 성립하는가 — 공유 수식 그룹과 수식 ref 범위.
 
     값 대조로는 못 잡는다. 셀 값은 <v> 에 그대로 있어 전부 일치하는데, Excel 은
@@ -487,7 +490,7 @@ def _new_circular_formulas(before_path, after_path, self_sheet, limit: int = 5) 
     return [f"{ref} 의 수식이 자기 셀을 가리킵니다(순환 참조)" for ref in fresh[:limit]]
 
 
-def _sheet_order_mismatches(path: str, limit: int = 5) -> list:
+def _sheet_order_mismatches_py(path: str, limit: int = 5) -> list:
     """행·셀이 번호 순서대로, 겹치지 않게 들어 있는가.
 
     엑셀은 sheetData 안의 <row> 가 오름차순이고 번호가 겹치지 않기를 요구한다. 행 안의
@@ -535,9 +538,135 @@ def _sheet_order_mismatches(path: str, limit: int = 5) -> list:
     return bad[:limit]
 
 
+# ── S1 native fast paths (design memo v4 section 3). The *_py functions above are the
+# unchanged oracles; these wrappers keep the public names and positional signatures and
+# add only native_scope=None. Native answers CLEAN / NOT_SURE (N2, N3) or the small
+# promotion lists (N1); on NOT_SURE, a wrapper I/O error or a counted native failure in
+# auto the oracle runs from the start. Mode checks and dispatch sit outside every I/O
+# handler, so NativeRequiredError (modes 1 / strict) always propagates (R3-02).
+
+def _native_scope(native_scope, label):
+    return native_scope if native_scope is not None else native.Scope.standalone(label)
+
+
+def _status_code(result):
+    """A scan's result is None (CLEAN) or its NOT_SURE rule code."""
+    return result
+
+
+def _scan_members(op, native_name, oracle, path, limit, native_scope):
+    scope = _native_scope(native_scope, op)
+    if not scope.native_enabled():                          # mode 0
+        scope.bypass(op, "off")
+        return oracle(path, limit)
+    if not isinstance(limit, int) or limit <= 0:            # R3-04: oracle stop points
+        scope.bypass(op, "limit_nonpositive")
+        return oracle(path, limit)
+    try:                                                    # I/O only: open + list
+        zf = zipfile.ZipFile(path)
+        names = sorted(n for n in zf.namelist()
+                       if n.startswith("xl/worksheets/") and n.endswith(".xml"))
+    except Exception:
+        scope.bypass(op, "io")
+        return oracle(path, limit)                          # the oracle replays the error
+    with zf:
+        for sp in names:
+            try:                                            # I/O only: one member
+                data = zf.read(sp)
+            except Exception:
+                scope.bypass(op, "io")
+                return oracle(path, limit)
+            # one dispatch per member: one attempt and one terminal outcome (memo 2.2)
+            status = scope.dispatch(op, native_name, data, refusal=_status_code)
+            if status is native.FALLBACK:
+                return oracle(path, limit)
+    return []                                               # every sheet CLEAN
+
+
+def _sheet_order_mismatches(path: str, limit: int = 5, *, native_scope=None) -> list:
+    """N2 — 행·셀 순서 검사. 결과는 _sheet_order_mismatches_py 와 같다."""
+    return _scan_members("order_scan", "order_scan", _sheet_order_mismatches_py,
+                         path, limit, native_scope)
+
+
+def _formula_mismatches(path: str, limit: int = 5, *, native_scope=None) -> list:
+    """N3 — 수식 검사. 결과는 _formula_mismatches_py 와 같다."""
+    return _scan_members("formula_scan", "formula_scan", _formula_mismatches_py,
+                         path, limit, native_scope)
+
+
+def _promote_native(mod, data, patches, delete_row_nums):
+    """N1 marshaling (inside the attempt): exact types only, anything else NOT_SURE."""
+    if type(patches) is not dict:
+        raise native.NativeRefused("N1.patches_type")
+    items = []
+    for k, v in patches.items():
+        if type(k) is not str or type(v) is not str:
+            raise native.NativeRefused("N1.patch_type")
+        if not k.isascii():
+            # V4-02: CELL refs are ASCII; anything else (e.g. a lone surrogate, which cannot
+            # become a Rust string) is NOT_SURE before the conversion
+            raise native.NativeRefused("N1.patch_ref")
+        items.append((k, v == ""))
+    dels = []
+    for d in delete_row_nums:
+        if type(d) is not int or not -(1 << 63) <= d < (1 << 63):
+            raise native.NativeRefused("N1.delete_type")
+        dels.append(d)
+    return mod.promote_scan(data, items, dels)
+
+
+def _promote_empty_cols_to_delete(
+    patches: dict[str, str],
+    delete_row_nums: set[int],
+    path: str | None,
+    sheet_name=None,
+    insert_rows=None,
+    *,
+    native_scope=None,
+) -> tuple[dict[str, str], set[int], set[str]]:
+    """N1 — 빈 행 승격·빈 열 감지. 결과는 _promote_empty_cols_to_delete_py 와 같다."""
+    if not path:
+        return patches, delete_row_nums, set()
+
+    def oracle():
+        return _promote_empty_cols_to_delete_py(patches, delete_row_nums, path, sheet_name,
+                                                insert_rows)
+    scope = _native_scope(native_scope, "promote")
+    if not scope.native_enabled():
+        scope.bypass("promote", "off")
+        return oracle()
+    try:                                                    # I/O only
+        with zipfile.ZipFile(path, "r") as zin:
+            xml_data = zin.read(_resolve_sheet_path(zin, sheet_name))
+    except Exception:
+        scope.bypass("promote", "io")
+        return oracle()                                     # logs and returns as today
+    res = scope.dispatch("promote", _promote_native, xml_data, patches, delete_row_nums,
+                         refusal=lambda r: r[0])
+    if res is native.FALLBACK:
+        return oracle()
+    _code, pop_idx, add_rows, empty_cols = res
+    keys = list(patches)
+    new_patches = dict(patches)
+    for i in pop_idx:
+        new_patches.pop(keys[i], None)
+    new_deletes = set(delete_row_nums)
+    new_deletes.update(add_rows)
+    # 새로 넣는 행이 값을 채우는 열은 '빈 열' 이 아니다(원본 146-157행과 같은 계산).
+    filled_by_inserts: set[str] = set()
+    for cells in (insert_rows or ()):
+        for cell in cells:
+            if len(cell) >= 2 and (cell[1] or "") != "":
+                filled_by_inserts.add(get_column_letter(cell[0] + 1))
+    delete_col_letters = {c for c in empty_cols if c not in filled_by_inserts}
+    return new_patches, new_deletes, delete_col_letters
+
+
 def _verify_saved(tmp_path: str, before, patches: dict, insert_rows=None,
                   delete_row_nums=None, delete_col_letters=None,
-                  sheet_name=None, base_path=None, self_sheet=None) -> None:
+                  sheet_name=None, base_path=None, self_sheet=None, *,
+                  native_scope=None) -> None:
     """갓 쓴 임시 파일을 되읽어 **화면이 약속한 결과 전체**와 대조. 다르면 예외.
 
     '쓰고 나서 확인'이 아니라 **'확인하고 나서 바꾼다'** — 원본을 교체하기 전에 본다.
@@ -562,13 +691,17 @@ def _verify_saved(tmp_path: str, before, patches: dict, insert_rows=None,
     before 가 None 이면(원본을 못 읽었다) 2 는 건너뛴다 — 확인 수단이 없다고 멀쩡한
     저장을 막지는 않는다. 1 은 그대로 돈다.
     """
-    bad = (_package_mismatches(tmp_path) or _sheet_order_mismatches(tmp_path)
-           or _formula_mismatches(tmp_path))
+    bad = (_package_mismatches(tmp_path)
+           or _sheet_order_mismatches(tmp_path, native_scope=native_scope)
+           or _formula_mismatches(tmp_path, native_scope=native_scope))
     if not bad and delete_row_nums and base_path:
         bad = _new_circular_formulas(base_path, tmp_path, self_sheet)
     if not bad:
-        from .loaders import load_values_any   # 순환 import 방지 — 저장 시점에만 필요
-        after = load_values_any(tmp_path, sheet_name=sheet_name)
+        # 순환 import 방지 — 저장 시점에만 필요. 검증의 "후" 읽기는 파이썬 경로만 쓴다
+        # (읽기 설계 v2 7.4: 네이티브 로더도, 네이티브가 넣은 캐시 항목도 쓰지 않는다).
+        from .loaders import load_values_any, python_only_reads
+        with python_only_reads():
+            after = load_values_any(tmp_path, sheet_name=sheet_name)
         bad = _patch_mismatches(after, patches, delete_row_nums)
         if not bad and before is not None:
             bad = _grid_mismatches(
@@ -588,8 +721,13 @@ def _before_values(path: str, sheet_name):
     것이 값 캐시에 남아 있어 공짜에 가깝다(캐시 열쇠 = 경로·mtime·시트).
     """
     try:
-        from .loaders import load_values_any
-        return load_values_any(path, sheet_name=sheet_name)
+        # 읽기 설계 v2 7.4: "전" 격자도 파이썬 경로로만 읽는다 — 네이티브가 넣은 캐시
+        # 항목을 기준으로 삼으면 같은 잘못을 쓴 저장을 통과시킬 수 있다.
+        from .loaders import load_values_any, python_only_reads
+        with python_only_reads():
+            return load_values_any(path, sheet_name=sheet_name)
+    except native.NativeRequiredError:
+        raise
     except Exception:
         log.warning("저장 전 원본을 읽지 못해 전수 대조를 건너뜁니다: %s",
                     path, exc_info=True)
@@ -607,6 +745,8 @@ def _write_patches_to_file(
     src_sheet_name=None,
     patch_style_src=None,
     out_path=None,
+    *,
+    native_scope=None,
 ) -> None:
     """
     patches            : {cell_ref: value}          — 기존 셀 덮어쓰기
@@ -620,7 +760,9 @@ def _write_patches_to_file(
     patch_style_src    : {target_ref: source_ref}    — 덮어쓰기 셀의 소스 서식 좌표
     out_path           : 결과를 쓸 파일. None 이면 path_base 를 그 자리에서 고친다.
                          주면 path_base 는 **읽기만** 한다(P4V 병합의 기준 %b → 결과 %r).
+    native_scope       : 네이티브 집계 단위(저장 하나, native.Scope). None 이면 이 호출이 만든다.
     """
+    native_scope = _native_scope(native_scope, "write")
     target = out_path or path_base
     if _is_file_locked(target):
         # 이유를 단정하지 않는다 — 열려 있을 수도, 읽기 전용일 수도 있다.
@@ -644,7 +786,7 @@ def _write_patches_to_file(
             # 서식 병합 pre-pass — 실패해도 값 병합은 그대로 진행 (내부 try/except).
             patch_styles, new_styles_bytes, insert_rows = _prepare_style_merge(
                 zin, sheet_path, src_path, src_sheet_name,
-                patch_style_src, insert_rows)
+                patch_style_src, insert_rows, native_scope=native_scope)
 
             # 뺄 부품을 **먼저** 정한다 — 참조를 걷어내려면 쓰기 전에 알아야 한다.
             # ([Content_Types].xml 은 보통 zip 맨 앞이라 calcChain 보다 먼저 지나간다.)
@@ -674,7 +816,7 @@ def _write_patches_to_file(
         # 원본은 손대지 않는다.
         _verify_saved(tmp, _before_values(path_base, sheet_name), patches,
                       insert_rows, delete_row_nums, delete_col_letters,
-                      sheet_name, path_base, self_sheet)
+                      sheet_name, path_base, self_sheet, native_scope=native_scope)
         # 임시 파일을 원자적으로 교체(백업 .bak 은 만들지 않음 — 사용자 요청으로 제거).
         os.replace(tmp, target)
     except Exception:
@@ -773,6 +915,67 @@ def _read_source_cell_styles(src_zip, sheet_name) -> dict:
                     except ValueError:
                         pass
     return out
+
+
+def _read_source_cell_styles_for(src_zip, sheet_name, refs) -> dict:
+    """N4a(memo 3.5) — _read_source_cell_styles 와 같은 규칙으로 읽되 **요청한 좌표만** 남긴다.
+
+    같은 시트 해석 · 같은 파서 · 같은 순회(루트의 첫 sheetData → 그 자식 → 그 자식)이고,
+    값은 똑같이 int(s) 로 바꿔 실패하면 건너뛴다(같은 좌표가 여러 번이면 마지막 유효값).
+    그래서 결과는 원본 결과를 refs 로 거른 것과 같다. 요청하지 않은 칸은 변환도 저장도
+    하지 않는다. 예외도 원본과 같은 자리에서 같은 종류로 난다.
+    """
+    wanted = refs if isinstance(refs, (set, frozenset)) else set(refs)
+    sheet_path = _resolve_sheet_path(src_zip, sheet_name)
+    if sheet_path not in src_zip.namelist():
+        return {}
+    root = etree.fromstring(src_zip.read(sheet_path))
+    sd = root.find(f"{{{_NS}}}sheetData")
+    out: dict[str, int] = {}
+    if sd is not None and wanted:
+        for row_el in sd:
+            for c_el in row_el:
+                ref = c_el.get("r")
+                if ref and ref in wanted:
+                    s = c_el.get("s")
+                    if s is not None:
+                        try:
+                            out[ref] = int(s)
+                        except ValueError:
+                            pass
+    return out
+
+
+def _native_cell_styles(src_zip, sheet_name, refs, scope):
+    sheet_path = _resolve_sheet_path(src_zip, sheet_name)
+    if sheet_path not in src_zip.namelist():
+        return {}
+    data = src_zip.read(sheet_path)
+
+    def scan(module):
+        if any(type(r) is not str or not r.isascii() for r in refs):
+            raise native.NativeRefused("N4.request")
+        return module.cell_styles(data, list(refs))
+
+    result = scope.dispatch("cell_styles", scan, requires="cell_styles",
+                            refusal=lambda value: value[0])
+    if result is native.FALLBACK:
+        return _read_source_cell_styles_for(src_zip, sheet_name, refs)
+    out = {}
+    for ref, style in result[1]:
+        try:
+            out[ref] = int(style)
+        except ValueError:
+            pass
+    return out
+
+
+def _cell_styles_reader(native_scope):
+    if native_scope is None:
+        return _read_source_cell_styles_for
+    if not native_scope.native_enabled():
+        return lambda z, sheet, refs: _read_source_cell_styles(z, sheet)
+    return lambda z, sheet, refs: _native_cell_styles(z, sheet, refs, native_scope)
 
 
 class _StyleMerger:
@@ -952,17 +1155,21 @@ class _StyleMerger:
 
 
 def _prepare_style_merge(zin, sheet_path, src_path, src_sheet_name,
-                         patch_style_src, insert_rows):
+                         patch_style_src, insert_rows, *, native_scope=None):
     """저장 전 스타일 pre-pass. 반환: (patch_styles|None, new_styles_bytes|None, insert_rows).
     insert_rows는 (col, val, src_ref) 3원소를 (col, val, dst_s|None)로 변환한 결과.
-    실패/미적용 시 patch_styles/new_styles_bytes=None, insert는 (col, val) 2원소로 스트립."""
+    실패/미적용 시 patch_styles/new_styles_bytes=None, insert는 (col, val) 2원소로 스트립.
+    native_scope 는 저장 하나의 네이티브 집계 단위다(memo 2.1). 서식 좌표 읽기는 모드 0 이면
+    원본을 쓰고, 켜져 있으면 네이티브로 요청 좌표를 읽는다(_cell_styles_reader)."""
     def _strip(rows):
         if not rows:
             return rows
         return [[(c[0], c[1]) for c in cells] for cells in rows]
 
+    read_styles = _cell_styles_reader(native_scope)
     if isinstance(src_path, dict):
-        return _prepare_style_merge_multi(zin, src_path, patch_style_src, insert_rows, _strip)
+        return _prepare_style_merge_multi(zin, src_path, patch_style_src, insert_rows, _strip,
+                                          read_styles=read_styles)
     try:
         has_insert_src = bool(insert_rows) and any(
             len(c) > 2 and c[2] is not None for cells in insert_rows for c in cells)
@@ -976,7 +1183,10 @@ def _prepare_style_merge(zin, sheet_path, src_path, src_sheet_name,
             if "xl/styles.xml" not in src_zin.namelist():
                 return None, None, _strip(insert_rows)
             src_styles_root = etree.fromstring(src_zin.read("xl/styles.xml"))
-            src_cell_s = _read_source_cell_styles(src_zin, src_sheet_name)
+            wanted = set((patch_style_src or {}).values())
+            wanted |= {c[2] for cells in (insert_rows or []) for c in cells
+                       if len(c) > 2 and c[2] is not None}
+            src_cell_s = read_styles(src_zin, src_sheet_name, wanted)
 
         merger = _StyleMerger(src_styles_root, dst_styles_root)
 
@@ -1009,13 +1219,16 @@ def _prepare_style_merge(zin, sheet_path, src_path, src_sheet_name,
 
         return (patch_styles or None), new_styles_bytes, (
             new_inserts if insert_rows else insert_rows)
+    except native.NativeRequiredError:
+        raise
     except Exception:
         # 서식 병합 실패 → 값만 병합(서식 없이). 사용자에겐 조용하지만 진단 로그로 남긴다.
         log.warning("서식 병합 pre-pass 실패(값만 병합): src=%s", src_path, exc_info=True)
         return None, None, _strip(insert_rows)
 
 
-def _prepare_style_merge_multi(zin, sources: dict, patch_style_src, insert_rows, _strip):
+def _prepare_style_merge_multi(zin, sources: dict, patch_style_src, insert_rows, _strip,
+                               read_styles=None):
     """여러 소스 파일의 서식을 한 대상에 합친다 — 서식 좌표는 (태그, 좌표).
 
     소스마다 _StyleMerger 를 **차례로** 만든다. 병합기는 만들 때 대상 styles.xml 을 색인하므로,
@@ -1025,6 +1238,8 @@ def _prepare_style_merge_multi(zin, sources: dict, patch_style_src, insert_rows,
     def tag_of(ref):
         return ref[0] if isinstance(ref, tuple) else None
 
+    if read_styles is None:
+        read_styles = _read_source_cell_styles_for
     try:
         if "xl/styles.xml" not in zin.namelist():
             return None, None, _strip(insert_rows)
@@ -1046,7 +1261,7 @@ def _prepare_style_merge_multi(zin, sources: dict, patch_style_src, insert_rows,
                 if "xl/styles.xml" not in src_zin.namelist():
                     continue
                 src_root = etree.fromstring(src_zin.read("xl/styles.xml"))
-                src_cell_s = _read_source_cell_styles(src_zin, sheet)
+                src_cell_s = read_styles(src_zin, sheet, {r[1] for r in refs})
             merger = _StyleMerger(src_root, dst_root)
             for ref in refs:
                 s = src_cell_s.get(ref[1])
@@ -1055,6 +1270,8 @@ def _prepare_style_merge_multi(zin, sources: dict, patch_style_src, insert_rows,
                     if di is not None:
                         mapped[ref] = di
             modified = modified or merger.modified
+        except native.NativeRequiredError:
+            raise
         except Exception:
             log.warning("서식 병합 실패(이 소스는 값만): src=%s", path, exc_info=True)
 
@@ -1458,6 +1675,17 @@ def _cell_sort_key(c_el):
     return (p[1], column_index_from_string(p[0])) if p else (0, 0)
 
 
+def _shared_formula_cells(sheetdata):
+    """기존 행·셀 순회에서 찾는 첫 번째 직계 수식만 문서 순서로 내보낸다."""
+    for formula in sheetdata.iter(_TAG_F):
+        if formula.get("t") != "shared":
+            continue
+        cell = formula.getparent()
+        row = cell.getparent()
+        if row is not None and row.getparent() is sheetdata and cell.find(_TAG_F) is formula:
+            yield cell, formula
+
+
 def _shared_groups(sheetdata) -> dict:
     """바꾸기 **전** 공유 수식 그룹 — si → {주인 좌표, 수식 본문, (셀, 원래 좌표)들}.
 
@@ -1474,19 +1702,15 @@ def _shared_groups(sheetdata) -> dict:
     수식을 옮겨 쓸 때는 **당기기 전 좌표**를 기준으로 해야 본문이 그대로 나온다.
     """
     groups: dict = {}
-    for row_el in sheetdata:
-        for c_el in row_el:
-            f_el = c_el.find(_TAG_F)
-            if f_el is None or f_el.get("t") != "shared":
-                continue
-            si = f_el.get("si")
-            if si is None:
-                continue
-            g = groups.setdefault(si, {"origin": None, "formula": None, "cells": []})
-            g["cells"].append((c_el, c_el.get("r", "")))
-            if f_el.get("ref"):
-                g["origin"] = c_el.get("r", "")
-                g["formula"] = (f_el.text or "").strip()
+    for c_el, f_el in _shared_formula_cells(sheetdata):
+        si = f_el.get("si")
+        if si is None:
+            continue
+        g = groups.setdefault(si, {"origin": None, "formula": None, "cells": []})
+        g["cells"].append((c_el, c_el.get("r", "")))
+        if f_el.get("ref"):
+            g["origin"] = c_el.get("r", "")
+            g["formula"] = (f_el.text or "").strip()
     return groups
 
 
@@ -1554,11 +1778,10 @@ def _repair_shared_formulas(sheetdata, groups) -> None:
     orig_of = {c_el: orig for g in groups.values() for c_el, orig in g["cells"]}
 
     live: dict = {}
-    for row_el in sheetdata:
-        for c_el in row_el:
-            f_el = c_el.find(_TAG_F)
-            if f_el is not None and f_el.get("t") == "shared" and f_el.get("si"):
-                live.setdefault(f_el.get("si"), []).append(c_el)
+    for c_el, f_el in _shared_formula_cells(sheetdata):
+        si = f_el.get("si")
+        if si:
+            live.setdefault(si, []).append(c_el)
 
     for si, cells in live.items():
         group = groups.get(si, {"origin": None, "formula": None, "cells": []})
@@ -1580,15 +1803,17 @@ def _repair_shared_formulas(sheetdata, groups) -> None:
             "ref", _bounding_ref([c.get("r", "") for c in cells]))
 
 
-def _index_sheet(sheetdata):
-    """sheetData 를 (ref→<c>, 1-based row번호→<row>) 두 인덱스로 스캔."""
+def _index_sheet(sheetdata, patches):
+    """행은 모두 색인하고, 기존 셀은 덮어쓸 좌표만 남긴다."""
     existing: dict[str, etree._Element] = {}
     row_map: dict[int, etree._Element] = {}
     for row_el in sheetdata:
         row_map[int(row_el.get("r", 0))] = row_el
+        if not patches:
+            continue
         for c_el in row_el:
             ref = c_el.get("r", "")
-            if ref:
+            if ref and ref in patches:
                 existing[ref] = c_el
     return existing, row_map
 
@@ -1777,7 +2002,7 @@ def _patch_sheet_xml(
     if sheetdata is None:
         return data
 
-    existing, row_map = _index_sheet(sheetdata)
+    existing, row_map = _index_sheet(sheetdata, patches)
     # 공유 수식 그룹은 **건드리기 전에** 잡아 둔다 — 주인을 덮어쓰거나 그 행을 지우고
     # 나면 수식 본문을 되살릴 방법이 없다.
     shared = _shared_groups(sheetdata)

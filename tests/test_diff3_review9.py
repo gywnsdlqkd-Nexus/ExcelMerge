@@ -134,6 +134,7 @@ def test_a_sheet_without_memory_does_not_inherit_the_previous_key_row(win, tmp_p
     view.sheet_tabs.setCurrentIndex(view._sheet_names.index("Shop"))
     assert _wait(lambda: view._current_sheet == "Shop" and _compared(view))
     assert view._key_row == 0, "앞 시트의 키 행이 넘어왔다"
+    assert _wait(lambda: view._unvisited_changed_sheets() is not None)
     view._save()
     assert _wait(lambda: not view._saving_now())
     clear_values_cache()

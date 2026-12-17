@@ -11,6 +11,7 @@ import json
 import html
 import zipfile
 import threading
+import contextlib
 from collections import OrderedDict
 
 from . import ooxml
@@ -62,7 +63,11 @@ def _get_orjson():
 # 소비되므로(compute_diff/populate 모두 미변형) 동일 객체 공유가 안전하다.
 # LoadWorker가 A/B를 두 스레드로 동시 로드하므로 캐시 접근은 락으로 보호한다(로드 자체는 락 밖).
 _VALUES_CACHE_MAX = 6
-_values_cache: "OrderedDict[tuple, list]" = OrderedDict()
+# 항목 = (매트릭스, 출처). 출처는 "py"(파이썬 경로: calamine→openpyxl) 또는 "native"(네이티브
+# 로더 B). 저장 검증은 "py" 항목만 쓴다(읽기 설계 v2 6.3, 7.4).
+PROV_PY = "py"
+PROV_NATIVE = "native"
+_values_cache: "OrderedDict[tuple, tuple]" = OrderedDict()
 _values_cache_lock = threading.Lock()
 # 진행 중(in-flight) 로드 — 같은 (path, sheet)를 여러 스레드가 동시에 요청하면(미리보기 +
 # 비교 + SheetDiffWorker가 겹침) 한 번만 로드하고 나머지는 그 결과를 기다린다. 이게 없으면
@@ -79,10 +84,103 @@ def _values_cache_key(path: str, sheet_name):
     return (os.path.abspath(path), mtime, sheet_name)
 
 
+# 비교가 끝날 때까지 로드 시작을 기억해 중간에 LRU에서 빠진 값도 감지한다.
+_comparisons = {}
+_verifier_reads = {}
+
+
+@contextlib.contextmanager
+def watch_sheet_loads(paths, names, *, whole_book):
+    # 한 폴더 비교는 모든 시트가 같은 판정을 무효화하고, 탭 비교는 해당 시트만 무효화한다.
+    paths = {os.path.abspath(path) for path in paths if path}
+    operands = {(path, name): None if whole_book else name for path in paths for name in names}
+    reasons = {}
+
+    def versions():
+        return {path: _values_cache_key(path, None)[1] for path in paths}
+
+    initial = versions()
+
+    def inspect(current):
+        for (path, name), group in operands.items():
+            key = path, current[path], name
+            if key in _values_loading or key in _verifier_reads:
+                reasons[group] = "in_flight"
+            elif key in _values_cache:
+                reasons.setdefault(group, "cached")
+
+    token = object()
+    with _values_cache_lock:
+        inspect(initial)
+        for operand, group in operands.items():
+            _comparisons.setdefault(operand, {})[token] = reasons, group
+    try:
+        def reason(name, *, opened=False):
+            # 등록과 열기 사이 파일의 수정 시각이 바뀌면 현재 키의 기존 값도 확인한다.
+            current = versions() if opened else initial
+            with _values_cache_lock:
+                if current != initial:
+                    inspect(current)
+                return reasons.get(None if whole_book else name)
+        yield reason
+    finally:
+        with _values_cache_lock:
+            for key in operands:
+                del _comparisons[key][token]
+                if not _comparisons[key]:
+                    del _comparisons[key]
+
+
+def _load_started(key):
+    for reasons, group in _comparisons.get((key[0], key[2]), {}).values():
+        reasons[group] = "in_flight"
+
+
 def clear_values_cache() -> None:
     """값 캐시 비우기(테스트/저장 후 강제 무효화용). 진행 중 로드는 건드리지 않는다."""
     with _values_cache_lock:
         _values_cache.clear()
+
+
+# 파이썬 전용 읽기 문맥(읽기 설계 v2 6.3·7.4) — 스레드마다 따로. 이 안의 load_values_any 는
+#   - 네이티브 로더를 부르지 않고,
+#   - 출처가 "py" 인 캐시 항목만 쓰고,
+#   - 진행 중 로드를 기다리지도 등록하지도 않으며(진행 중인 것이 네이티브일 수 있다),
+#   - 원래 파이썬 경로로 읽은 결과를 열쇠가 비어 있을 때만 "py" 로 넣는다.
+# 저장 검증(전·후 읽기)이 이 문맥에서 돈다.
+_read_ctx = threading.local()
+
+
+@contextlib.contextmanager
+def python_only_reads():
+    prev = getattr(_read_ctx, "py_only", False)
+    _read_ctx.py_only = True
+    try:
+        yield
+    finally:
+        _read_ctx.py_only = prev
+
+
+@contextlib.contextmanager
+def python_cache_misses():
+    """기존 값 캐시를 비교하는 동안 새 값만 파이썬으로 읽는다."""
+    prev = getattr(_read_ctx, "python_misses", False)
+    _read_ctx.python_misses = True
+    try:
+        yield
+    finally:
+        _read_ctx.python_misses = prev
+
+
+def in_python_only_reads() -> bool:
+    return bool(getattr(_read_ctx, "py_only", False))
+
+
+def cached_values(path: str, sheet_name=None):
+    """캐시에 있으면 (매트릭스, 출처), 없으면 None. LRU 순서는 바꾸지 않는다(엿보기 전용)."""
+    key = _values_cache_key(path, sheet_name)
+    with _values_cache_lock:
+        return _values_cache.get(key)
 
 # 시트 이름 목록 캐시 — (path, mtime) 키. mtime 변경 시 자동 무효화.
 _sheet_names_cache: dict = {}
@@ -370,37 +468,123 @@ def load_csv_as_matrix(path: str, progress=None) -> list[list[str]]:
     return matrix
 
 
-def load_values_any(path: str, progress=None, sheet_name=None) -> list[list]:
+def _load_values_uncached(path: str, progress=None, sheet_name=None) -> list[list]:
+    """확장자별 로드 — 캐시 없이 원래 파이썬 경로(1fabaa7 의 load_values_any 본문 그대로)."""
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".json":
+        return load_json_as_matrix(path, progress)
+    if ext == ".uasset":
+        return load_uasset_as_matrix(path)
+    if ext in _CSV_EXTS:
+        return load_csv_as_matrix(path, progress)
+    return _load_values_pass(path, progress, sheet_name)
+
+
+def _store_values(key, data, provenance, only_if_absent=False) -> None:
+    """캐시에 (data, provenance) 를 넣고 크기를 줄인다. 호출자가 잠금을 잡고 부른다."""
+    if only_if_absent and key in _values_cache:
+        return
+    _values_cache[key] = (data, provenance)
+    _values_cache.move_to_end(key)
+    while len(_values_cache) > _VALUES_CACHE_MAX:
+        _values_cache.popitem(last=False)
+
+
+def _load_values_python_only(key, path: str, progress=None, sheet_name=None) -> list[list]:
+    """python_only_reads() 안의 load_values_any(읽기 설계 v2 6.3)."""
+    with _values_cache_lock:
+        entry = _values_cache.get(key)
+        if entry is not None and entry[1] == PROV_PY:
+            _values_cache.move_to_end(key)
+            return entry[0]
+        # 저장 검증은 비교에 시작만 알리고 기존처럼 다른 로더와 독립해서 읽는다.
+        _load_started(key)
+        _verifier_reads[key] = _verifier_reads.get(key, 0) + 1
+    try:
+        data = _load_values_uncached(path, progress, sheet_name)
+        with _values_cache_lock:
+            _store_values(key, data, PROV_PY, only_if_absent=True)
+        return data
+    finally:
+        with _values_cache_lock:
+            _verifier_reads[key] -= 1
+            if not _verifier_reads[key]:
+                del _verifier_reads[key]
+
+
+
+_NATIVE_LOAD_EXTS = (".xlsx", ".xlsm")
+
+
+def _native_load(mod, path, sheet_name):
+    if sheet_name is not None and not isinstance(sheet_name, str):
+        from . import native
+        raise native.NativeRefused("R.arg")
+    r = mod.load_values(path, sheet_name)
+    if not isinstance(r, list):
+        from . import native
+        raise native.NativeRefused("R.result")
+    return r
+
+
+def _load_values_front(path: str, progress=None, sheet_name=None, native_scope=None):
+    """xlsx/xlsm 값 읽기의 네이티브 앞단(읽기 설계 v2 7.3). (data, 출처) 를 돌려준다.
+
+    네이티브가 답하면 원래 calamine 성공 경로처럼 progress 를 한 번 부르고, 그 콜백이
+    예외를 내면 원래 함수처럼 openpyxl 로 다시 읽는다(콜백 경계 유지). 네이티브를 안
+    쓰거나 거절·실패하면 원래 함수(_load_values_pass)가 그대로 읽는다."""
+    if getattr(_read_ctx, "python_misses", False):
+        return _load_values_uncached(path, progress, sheet_name), PROV_PY
+    from . import native
+    ext = os.path.splitext(path)[1].lower()
+    if ext not in _EXCEL_EXTS:
+        return _load_values_uncached(path, progress, sheet_name), PROV_PY
+    scope = native_scope if native_scope is not None else native.Scope.standalone("read:load")
+    reason = scope.read_bypass_reason("load_values")
+    if reason is None and ext not in _NATIVE_LOAD_EXTS:
+        reason = "ext"
+    if reason is not None:
+        scope.bypass("load_values", reason)
+        return _load_values_pass(path, progress, sheet_name), PROV_PY
+    vals = scope.dispatch("load_values", _native_load, path, sheet_name, requires="load_values")
+    if vals is native.FALLBACK:
+        return _load_values_pass(path, progress, sheet_name), PROV_PY
+    try:
+        if progress is not None:
+            progress(len(vals), len(vals))
+        return vals, PROV_NATIVE
+    except Exception:
+        log.debug("calamine 로드 실패, openpyxl 폴백: %s", path, exc_info=True)
+        return _load_values_pass_openpyxl(path, progress, sheet_name), PROV_PY
+
+
+def load_values_any(path: str, progress=None, sheet_name=None, *, native_scope=None) -> list[list]:
     """확장자별 '값' 매트릭스만 반환 — 비교/미리보기의 단일 경로.
     xlsx는 calamine 캐시값(폴백 openpyxl), json/uasset은 해당 매트릭스.
     (path, mtime, sheet) 캐시로 중복 로드를 피한다. 서로 다른 파일/시트는 여전히 병렬로
     로드되고(각자 다른 키), 같은 (path, sheet)를 동시에 요청한 경우엔 한 번만 로드하고
-    나머지는 그 결과를 기다린다(in-flight 디둡). 로드 자체는 락 밖에서 수행한다."""
+    나머지는 그 결과를 기다린다(in-flight 디둡). 로드 자체는 락 밖에서 수행한다.
+    python_only_reads() 안에서는 파이썬 경로와 "py" 캐시 항목만 쓴다(읽기 설계 v2 6.3)."""
     key = _values_cache_key(path, sheet_name)
+    if in_python_only_reads():
+        return _load_values_python_only(key, path, progress, sheet_name)
     while True:
         with _values_cache_lock:
             cached = _values_cache.get(key)
             if cached is not None:
                 _values_cache.move_to_end(key)
-                return cached
+                return cached[0]
             ev = _values_loading.get(key)
             if ev is None:
                 ev = threading.Event()
                 _values_loading[key] = ev
+                _load_started(key)
                 break                       # 이 스레드가 로드 담당
         ev.wait(30)                         # 다른 스레드가 로딩 중 → 기다렸다 캐시 재확인
 
     # 로드 담당 — 실패해도 대기자가 무한 대기하지 않도록 이벤트/플래그를 반드시 정리.
     try:
-        ext = os.path.splitext(path)[1].lower()
-        if ext == ".json":
-            data = load_json_as_matrix(path, progress)
-        elif ext == ".uasset":
-            data = load_uasset_as_matrix(path)
-        elif ext in _CSV_EXTS:
-            data = load_csv_as_matrix(path, progress)
-        else:
-            data = _load_values_pass(path, progress, sheet_name)
+        data, provenance = _load_values_front(path, progress, sheet_name, native_scope)
     except BaseException:
         with _values_cache_lock:
             _values_loading.pop(key, None)
@@ -408,10 +592,7 @@ def load_values_any(path: str, progress=None, sheet_name=None) -> list[list]:
         raise
 
     with _values_cache_lock:
-        _values_cache[key] = data
-        _values_cache.move_to_end(key)
-        while len(_values_cache) > _VALUES_CACHE_MAX:
-            _values_cache.popitem(last=False)
+        _store_values(key, data, provenance)
         _values_loading.pop(key, None)
     ev.set()
     return data

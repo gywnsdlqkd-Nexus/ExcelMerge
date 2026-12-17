@@ -1,0 +1,44 @@
+[package]
+name = "excelmerge_native"
+version = "0.1.0"
+edition = "2021"
+publish = false
+build = "build.rs"
+description = "ExcelMerge native (Rust) speed-ups, loaded through excelmerge/native.py"
+
+[lib]
+name = "_native"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[features]
+# Test variant: fault hook EXCELMERGE_NATIVE_TEST_FAULT and the test-only functions
+# (busy_attached, panic_for_test, scan_ns). Such a build reports variant=test in
+# _native.build_identity(); the release guard refuses it.
+test-hooks = []
+
+[dependencies]
+# Approved by the user on 2026-12-11 (PLAN D4 / memo U1). Version pinned by Cargo.lock.
+pyo3 = "0.30.1"
+# S1 tokenizer only (memo 3.2: every token is re-checked by our own grammar code).
+# Approved by the coordinator under the user's delegation (memo section 5); MIT,
+# with memchr 2.8.4 (Unlicense OR MIT). Version pinned by Cargo.lock.
+quick-xml = { version = "=0.42.0", default-features = false }
+# Read/equality port (read design memo v2 sections 4 and 17): the same engine as the
+# python-calamine 0.7.0 binding the loader uses (its SBOM names calamine 0.35.0).
+# Crate graph approved by the coordinator under the user's delegation (memo 18.1, C1);
+# every crate of the graph is pinned exactly in Cargo.lock (C2). Feature "dates" =
+# the chrono conversion python-calamine relies on (its SBOM lists chrono under calamine).
+calamine = { version = "=0.35.0", default-features = false, features = ["dates"] }
+# Already in calamine's graph (same pinned version, no extra features): the date types
+# the port formats and compares (memo 5.3).
+chrono = { version = "=0.4.45", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+# Must stay "unwind": with "abort" a Rust panic would kill the whole app
+# instead of becoming a Python exception that the shim falls back from.
+panic = "unwind"
+debug = false

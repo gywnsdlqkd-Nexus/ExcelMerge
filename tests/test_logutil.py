@@ -48,6 +48,8 @@ def test_calamine_fallback_logs(tmp_path, monkeypatch):
     wb = openpyxl.Workbook(); wb.active.append(["ID", "V"]); wb.save(str(p))
     loaders.clear_values_cache()
     monkeypatch.setattr(loaders, "_get_calamine", lambda: None)   # calamine 강제 실패
+    # 이 시험은 파이썬 경로의 폴백 로그를 본다 — 네이티브 로더(B)가 먼저 답하지 않게 끈다.
+    monkeypatch.setenv("EXCELMERGE_NATIVE_OPS_OFF", "load_values")
     logger, h, records = _capture()
     try:
         loaders.load_values_any(str(p), None, "Sheet")

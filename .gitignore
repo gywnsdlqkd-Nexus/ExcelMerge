@@ -4,3 +4,6 @@ __pycache__/
 *.pyc
 .pytest_cache/
 tests/fixtures/
+# 네이티브(Rust) 모듈 — 빌드 산출물은 커밋하지 않는다(native/build_native.py 로 만든다)
+excelmerge/_native*.pyd
+native/target/

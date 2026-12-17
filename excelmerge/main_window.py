@@ -350,6 +350,7 @@ class MainWindow(QMainWindow):
         self._install_close_button(fv)
         self._apply_tab_icon(fv)
         self.tabs.setCurrentIndex(idx)
+        view.shutdown()
         view.deleteLater()
         fv.set_folders(path if side == "a" else "", path if side == "b" else "")
         self._update_tab_title(fv)
@@ -426,8 +427,12 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         """앱 종료 시 모든 탭의 실행 중 워커를 정리한 뒤 닫는다(QThread 파괴 크래시 방지)."""
-        for i in range(self.tabs.count()):
-            w = self.tabs.widget(i)
+        views = [self.tabs.widget(i) for i in range(self.tabs.count())]
+        # 한 탭의 저장 결과 대화상자가 다른 탭의 대기 신호를 처리할 수 있다.
+        for w in views:
+            if hasattr(w, "_closing"):
+                w._closing = True
+        for w in views:
             if w is not None and hasattr(w, "shutdown"):
                 w.shutdown()
         # 업데이트 워커(있으면)도 안전 종료.

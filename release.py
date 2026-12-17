@@ -430,6 +430,7 @@ def main():
     if args.dry_run:
         date = datetime.date.today().isoformat()
         print("\n[dry-run] 다음을 수행합니다:")
+        print("  0) Rust 확장 release 빌드 (GNU, locked, offline)")
         print(f"  1) __version__ = \"{args.version}\"")
         print(f"  2) CHANGELOG: [미배포] → [{args.version}] - {date}")
         print("  3) pytest (버전 올린 뒤에 돌린다)")
@@ -439,7 +440,7 @@ def main():
                  else (f"{_d[0]} <-> {_d[1]}" if _d
                        else "건너뜀(EXCELMERGE_CHECK_A/B 미설정)")))
         print("  4) 커밋: chore(release): v{0} — 버전 bump + CHANGELOG".format(args.version))
-        print("  5) PyInstaller 빌드 + 서명 시도")
+        print("  5) PyInstaller 빌드 (네이티브 필수) + 서명 시도")
         print("  6) exe 실행 스모크(창 확인)")
         _u = selfcheck_files()
         print("  6b) 자체 점검(화면 없이): "
@@ -452,6 +453,12 @@ def main():
         print("\n".join("    " + l for l in body.splitlines()[:12]))
         return
 
+    step("Rust 확장 빌드")
+    env = dict(os.environ, PYTHONIOENCODING="utf-8")
+    build_env = dict(env, RUSTUP_TOOLCHAIN="stable-x86_64-pc-windows-gnu",
+                     CARGO_NET_OFFLINE="true", EXCELMERGE_REQUIRE_NATIVE="1")
+    run([sys.executable, "-X", "utf8", "-I", "native/build_native.py"], env=build_env)
+
     step("버전 bump + CHANGELOG 승격")
     date = datetime.date.today().isoformat()
     write(INIT_PY, bump_version(init_text, args.version))
@@ -459,7 +466,6 @@ def main():
     print(f"  v{args.version} / {date}")
 
     step("테스트 게이트 (버전 올린 뒤 — 버전에 묶인 테스트까지 잡는다)")
-    env = dict(os.environ, PYTHONIOENCODING="utf-8")
     run([sys.executable, "-m", "pytest", "tests/", "-q"], env=env)
     run([sys.executable, "tests/smoke_test.py"], env=env)
 
@@ -474,8 +480,8 @@ def main():
     # --noconfirm 이 없으면 dist/ExcelMerge 가 남아 있을 때 PyInstaller 가 지울지
     # 물어본다. 릴리스는 파이프 뒤에서 돌아 그 물음에 답할 수 없고 그대로 실패한다 —
     # onedir 로 바꾼 뒤 dist 를 비우지 않은 **두 번째 릴리스부터** 매번 걸린다.
-    run([sys.executable, "-m", "PyInstaller", "--noconfirm", "ExcelMerge.spec"],
-        env=env)
+    run([sys.executable, "-X", "utf8", "-m", "PyInstaller", "--noconfirm", "ExcelMerge.spec"],
+        env=build_env)
     # 앱 exe 를 먼저 서명한 뒤 설치 파일로 묶는다 — 순서가 바뀌면 설치 파일 안의 exe 가
     # 미서명 상태로 들어간다.
     run([sys.executable, "sign.py",

@@ -137,6 +137,278 @@ def _recorded_exceptions(errors):
         sys.excepthook = prev
 
 
+# ── 네이티브 집계(저장별) ──────────────────────────────────────────────────────
+# 설계 메모 v4 7.5: 결과 JSON 은 확인한 저장 하나하나에 귀속되는 네이티브 횟수(scope ID, 작업,
+# 기대 횟수, attempts, completions)를 담는다. 기대 횟수는 픽스처에서 계산한다 — 2파일 저장은
+# 승격 1번, 순서·수식 검사는 저장한 파일의 워크시트 수만큼. 3파일 저장은 결정이 있는 시트마다
+# 승격 1번과 쓰기 1번(쓰기마다 워크시트 수만큼 검사). 바뀐 시트마다 값이 바뀌는 픽스처를 쓴다.
+
+_NATIVE_SAVES = []
+
+
+def _worksheet_count(path):
+    import zipfile
+    with zipfile.ZipFile(path) as z:
+        return sum(1 for n in z.namelist() if n.startswith("xl/worksheets/") and n.endswith(".xml"))
+
+
+def _save_scopes():
+    """저장 집계 단위만 — 읽기 판정의 단위("read:" 로 시작, 읽기 설계 v2 8.2)는 뺀다."""
+    from excelmerge import native
+    return [s for s in native.recent_scopes() if not str(s.get("label", "")).startswith("read:")]
+
+
+def _scopes_now():
+    """지금까지 만든 마지막 scope ID — 저장 뒤 이보다 큰 ID 의 저장 집계만 그 저장의 것이다.
+    (최근 목록은 64개짜리 고리라 순번으로 자르면 밀려난 항목을 놓칠 수 있다.)"""
+    from excelmerge import native
+    return native.Scope("selfcheck:marker", mode_value="off").scope_id
+
+
+def _note_native_save(kind, n0, expected):
+    """저장 하나(kind)가 쓴 네이티브 집계 단위를 기록한다 — n0 는 저장 전에 _scopes_now() 가 준 scope ID."""
+    from excelmerge import native
+    scopes = [s for s in _save_scopes() if s["scope_id"] > n0]
+    _NATIVE_SAVES.append({
+        "save": kind, "mode": native.mode(), "expected": expected,
+        "scopes": [{"scope_id": s["scope_id"], "label": s["label"], "mode": s["mode"],
+                    "counters": s["counters"]} for s in scopes]})
+
+
+def _expected_style_reads(path, sheet, patches, inserts, style_src):
+    """저장 전 계획에서 서식 좌표가 남을 원본 수를 센다. 네이티브 집계는 참조하지 않는다."""
+    from excelmerge.xlsx_writer import _promote_empty_cols_to_delete_py
+
+    # 원본 행 자체가 없으면 서식 좌표도 없다. 원본 셀이 공백인 경우에만
+    # 행 삭제로 좌표가 사라질 수 있어 원래 Python 판정으로 확인한다.
+    if any(patches[target] == "" for target in style_src):
+        patches, _, _ = _promote_empty_cols_to_delete_py(
+            patches, set(), path, sheet, insert_rows=list(inserts.values()))
+    refs = [src for target, src in style_src.items() if target in patches]
+    refs.extend(src for cells in inserts.values() for _, _, src in cells if src is not None)
+    # 두 파일은 단일 원본 좌표, 세 파일은 (원본 태그, 좌표)다.
+    return len({ref[0] if isinstance(ref, tuple) else None for ref in refs})
+
+
+def _native_save_checks(ok):
+    """off: 네이티브 호출 0(되돌리기 스위치). 1 · strict: 저장마다 집계 단위 하나, 작업마다
+    attempts = completions = 기대 횟수, 거절·오류·건너뜀 0. 서식은 0회도 가능하다.
+    auto 는 기록만 한다."""
+    for rec in _NATIVE_SAVES:
+        m, scopes, name = rec["mode"], rec["scopes"], rec["save"]
+        if m == "auto":
+            continue
+        if m == "off":
+            calls = sum(c["attempts"] for s in scopes for c in s["counters"].values())
+            ok("네이티브 꺼짐 — 호출 0(%s)" % name, len(scopes) == 1 and calls == 0,
+               "scopes=%d attempts=%d" % (len(scopes), calls))
+            continue
+        bad = []
+        if len(scopes) != 1:
+            bad.append("scopes=%d" % len(scopes))
+        else:
+            cs = scopes[0]["counters"]
+            for op, want in rec["expected"].items():
+                c = cs.get(op) or {}
+                if op == "cell_styles" and want == 0 and op not in cs:
+                    continue
+                valid = want > 0 or (op == "cell_styles" and want == 0)
+                if not (valid and c.get("attempts") == want and c.get("completions") == want):
+                    bad.append("%s %s/%s != %d" % (op, c.get("completions"), c.get("attempts"), want))
+                extra = {k: c.get(k) for k in ("refused", "error", "bypass", "unavailable", "stale",
+                                                "incompatible") if c.get(k)}
+                if extra:
+                    bad.append("%s %s" % (op, extra))
+        ok("네이티브 집계 = 기대 횟수(%s)" % name, not bad,
+           "; ".join(bad) or json.dumps(rec["expected"], ensure_ascii=False))
+
+
+# ── 읽기 점검(읽기 설계 v2 12.6) ───────────────────────────────────────────────
+# 저장 점검 뒤에 돈다. 직접 만든 작은 통합 문서 3개(e1 · e2 = 값이 같고 바이트가 다름 · d = 둘째 시트만
+# 다름)로 공개 경로를 부르고, 출력은 고정값과 비교한다. 모드 1 · strict 는 작업마다
+# attempts = completions = 기대 횟수 > 0(거절 · 오류 · 건너뜀 0), 모드 0 은 네이티브 시도 0, auto 는 기록만.
+# 집계 단위 이름은 "read:selfcheck-…"(SheetDiffWorker 는 자기 단위 "read:sheet-diff" 를 쓴다) —
+# 저장 집계(_save_scopes)는 "read:" 단위를 빼므로 저장 점검과 섞이지 않는다.
+
+_NATIVE_READS = []
+
+_READ_E = {"Data": [["ID", "Num", "Flag"], ["k1", 1.5, True], ["k2", 3, False]],
+           "More": [["m1", "alpha"], ["m2", "beta"]]}
+_READ_LOAD_EXPECTED = [["ID", "Num", "Flag"], ["k1", "1.5", "true"], ["k2", "3", "false"]]
+
+
+def _col_letter(i):
+    s = ""
+    i += 1
+    while i:
+        i, r = divmod(i - 1, 26)
+        s = chr(65 + r) + s
+    return s
+
+
+def _xlsx(path, sheets, shared=False, num_suffix=""):
+    """값만 있는 최소 xlsx(표준 라이브러리 zipfile). shared=True 면 문자열을 공유 문자열 표로,
+    num_suffix(예: ".0")는 정수 숫자 칸의 표기만 바꾼다 — 값은 같고 바이트만 다른 파일을 만든다."""
+    import zipfile
+    from xml.sax.saxutils import escape
+    sst = []
+    parts = {}
+    for i, (name, rows) in enumerate(sheets.items(), 1):
+        cells_xml = []
+        for r, row in enumerate(rows, 1):
+            cs = []
+            for c, v in enumerate(row):
+                ref = "%s%d" % (_col_letter(c), r)
+                if isinstance(v, bool):
+                    cs.append('<c r="%s" t="b"><v>%d</v></c>' % (ref, int(v)))
+                elif isinstance(v, (int, float)):
+                    txt = repr(v) if isinstance(v, float) else "%d%s" % (v, num_suffix)
+                    cs.append('<c r="%s"><v>%s</v></c>' % (ref, txt))
+                elif shared:
+                    if v not in sst:
+                        sst.append(v)
+                    cs.append('<c r="%s" t="s"><v>%d</v></c>' % (ref, sst.index(v)))
+                else:
+                    cs.append('<c r="%s" t="inlineStr"><is><t>%s</t></is></c>' % (ref, escape(v)))
+            cells_xml.append('<row r="%d">%s</row>' % (r, "".join(cs)))
+        parts["xl/worksheets/sheet%d.xml" % i] = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            '<sheetData>%s</sheetData></worksheet>' % "".join(cells_xml))
+    n = len(sheets)
+    ns = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+    rns = 'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
+    parts["xl/workbook.xml"] = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook %s %s><sheets>%s</sheets></workbook>'
+        % (ns, rns, "".join('<sheet name="%s" sheetId="%d" r:id="rId%d"/>' % (escape(nm), i, i)
+                            for i, nm in enumerate(sheets, 1))))
+    rels = ['<Relationship Id="rId%d" Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+            'relationships/worksheet" Target="worksheets/sheet%d.xml"/>' % (i, i) for i in range(1, n + 1)]
+    over = ['<Override PartName="/xl/worksheets/sheet%d.xml" ContentType="application/'
+            'vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>' % i for i in range(1, n + 1)]
+    if shared:
+        parts["xl/sharedStrings.xml"] = (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><sst %s count="%d" uniqueCount="%d">%s</sst>'
+            % (ns, len(sst), len(sst), "".join("<si><t>%s</t></si>" % escape(s) for s in sst)))
+        rels.append('<Relationship Id="rId%d" Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+                    'relationships/sharedStrings" Target="sharedStrings.xml"/>' % (n + 1))
+        over.append('<Override PartName="/xl/sharedStrings.xml" ContentType="application/'
+                    'vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>')
+    parts["xl/_rels/workbook.xml.rels"] = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.'
+        'openxmlformats.org/package/2006/relationships">%s</Relationships>' % "".join(rels))
+    parts["_rels/.rels"] = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.'
+        'openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.'
+        'openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+        '</Relationships>')
+    parts["[Content_Types].xml"] = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.'
+        'org/package/2006/content-types"><Default Extension="rels" ContentType="application/'
+        'vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" ContentType="application/'
+        'vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>%s</Types>' % "".join(over))
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for name in ("[Content_Types].xml", "_rels/.rels", "xl/workbook.xml", "xl/_rels/workbook.xml.rels"):
+            z.writestr(name, parts.pop(name))
+        for name in sorted(parts):
+            z.writestr(name, parts[name])
+    return path
+
+
+def _read_fixture(workdir):
+    d = os.path.join(workdir, "read_fixture")
+    os.makedirs(d, exist_ok=True)
+    changed = {"Data": _READ_E["Data"], "More": [["m1", "alpha"], ["m2", "BETA"]]}
+    return (_xlsx(os.path.join(d, "e1.xlsx"), _READ_E),
+            _xlsx(os.path.join(d, "e2.xlsx"), _READ_E, shared=True, num_suffix=".0"),
+            _xlsx(os.path.join(d, "d.xlsx"), changed))
+
+
+def _note_native_read(check, scope, expected):
+    _NATIVE_READS.append({"check": check, "scope_id": scope["scope_id"], "label": scope["label"],
+                          "mode": scope["mode"], "expected": expected, "counters": scope["counters"]})
+
+
+def _finished(scope):
+    scope.finish()
+    return {"scope_id": scope.scope_id, "label": scope.label, "mode": scope.mode,
+            "counters": scope.counters()}
+
+
+def _read_checks(ok, workdir):
+    """읽기 경로 점검(읽기 설계 v2 12.6). 출력은 모든 모드에서 고정값과 같아야 한다."""
+    from excelmerge import folder_compare, loaders, native
+    from excelmerge.workers import SheetDiffWorker
+    _NATIVE_READS.clear()
+    e1, e2, d = _read_fixture(workdir)
+
+    def clear():
+        loaders.clear_values_cache()
+        loaders._sheet_names_cache.clear()
+        folder_compare._pair_equal_cache.clear()
+
+    try:
+        for check, other, want in (("같은 값 쌍", e2, True), ("다른 값 쌍", d, False)):
+            clear()
+            s = native.Scope("read:selfcheck-equal")
+            got = folder_compare.content_equal(e1, other, native_scope=s)
+            ok("읽기: content_equal %s = %s" % (check, want), got is want, repr(got))
+            _note_native_read("content_equal " + check, _finished(s), {"read_open": 1, "sheet_equal": 2})
+
+        clear()
+        n0 = _scopes_now()
+        w = SheetDiffWorker(e1, d, ["Data", "More"])
+        out = {}
+        w.done.connect(lambda v: out.__setitem__("changed", sorted(v)))
+        w.error.connect(lambda e: out.__setitem__("error", e))
+        w.run()
+        ok("읽기: 시트 탭 판정 = ['More']", out.get("changed") == ["More"] and "error" not in out, repr(out))
+        mine = [x for x in native.recent_scopes() if x["scope_id"] > n0 and x["label"] == "read:sheet-diff"]
+        if len(mine) == 1:
+            _note_native_read("SheetDiffWorker", mine[0], {"read_open": 1, "sheet_equal": 2})
+        else:
+            ok("읽기: 시트 탭 판정 집계 단위 하나", False, "scopes=%d" % len(mine))
+
+        clear()
+        s = native.Scope("read:selfcheck-load")
+        got = loaders.load_values_any(e1, None, "Data", native_scope=s)
+        ok("읽기: 값 읽기(캐시 없음) = 고정값", got == _READ_LOAD_EXPECTED, repr(got)[:200])
+        _note_native_read("load_values_any", _finished(s), {"load_values": 1})
+    except Exception:
+        ok("읽기 점검 자체가 실패", False, traceback.format_exc()[-800:])
+    finally:
+        clear()
+    _native_read_checks(ok)
+
+
+def _native_read_checks(ok):
+    """off: 네이티브 시도 0. 1 · strict: 작업마다 attempts = completions = 기대 횟수 > 0,
+    거절 · 오류 · 건너뜀 0, 기대에 없는 작업 시도 0. auto 는 기록만 한다."""
+    for rec in _NATIVE_READS:
+        m, cs, name = rec["mode"], rec["counters"], rec["check"]
+        if m == "auto":
+            continue
+        if m == "off":
+            calls = sum(c["attempts"] for c in cs.values())
+            ok("읽기 네이티브 꺼짐 — 호출 0(%s)" % name, calls == 0, "attempts=%d" % calls)
+            continue
+        bad = []
+        for op, want in rec["expected"].items():
+            c = cs.get(op) or {}
+            if not (want > 0 and c.get("attempts") == want and c.get("completions") == want):
+                bad.append("%s %s/%s != %d" % (op, c.get("completions"), c.get("attempts"), want))
+        for op, c in cs.items():
+            extra = {k: c.get(k) for k in ("refused", "error", "bypass", "unavailable", "stale",
+                                            "incompatible") if c.get(k)}
+            if extra:
+                bad.append("%s %s" % (op, extra))
+            if op not in rec["expected"] and c.get("attempts"):
+                bad.append("%s 뜻밖의 시도 %d" % (op, c["attempts"]))
+        ok("읽기 네이티브 집계 = 기대 횟수(%s)" % name, not bad,
+           "; ".join(bad) or json.dumps(rec["expected"], ensure_ascii=False))
+
+
 # ── 점검 ────────────────────────────────────────────────────────────────────
 
 def run_checks(a_src, b_src, workdir, timeout=90.0):
@@ -149,6 +421,7 @@ def run_checks(a_src, b_src, workdir, timeout=90.0):
     from excelmerge.main_window import MainWindow
 
     checks = []
+    _NATIVE_SAVES.clear()
 
     def ok(name, cond, detail=""):
         checks.append({"name": name, "ok": bool(cond), "detail": str(detail)})
@@ -171,6 +444,8 @@ def run_checks(a_src, b_src, workdir, timeout=90.0):
             win.close()
             win.deleteLater()
             _pump(0.3)
+    _native_save_checks(ok)
+    _read_checks(ok, workdir)
     ok("처리되지 않은 예외 없음", not errors,
        errors[0].strip().splitlines()[-1] if errors else "")
     return checks
@@ -234,9 +509,15 @@ def _drive(win, a, b, sha_a0, sha_b0, dialogs, errors, status, ok, timeout):
         return
 
     # 3) Ctrl+S — B 만 바뀌어야 한다
+    from excelmerge.merge_build import build_side_patches
+    styles = _expected_style_reads(b, view._current_sheet, *build_side_patches(
+        DIR_A2B, view._diff_matrix, view._diff_row_meta, staged, view._diff_col_meta))
     n0 = len(dialogs)
+    s0, sheets_b = _scopes_now(), _worksheet_count(b)
     _press(table, Qt.Key_S, Qt.ControlModifier)
     _wait(lambda: any(d[1] in ("저장 완료", "오류") for d in dialogs[n0:]), timeout)
+    _note_native_save("2파일 저장", s0, {"promote": 1, "order_scan": sheets_b,
+                                         "formula_scan": sheets_b, "cell_styles": styles})
     after = dialogs[n0:]
     ok("저장 완료 안내", any(d[1] == "저장 완료" for d in after),
        [f"{d[0]}:{d[1]}" for d in after])
@@ -350,6 +631,12 @@ def _drive3(win, a_src, b_src, workdir, dialogs, ok, timeout):
         ans = prev_q.__func__(parent, title, text, *a, **k)    # 기록은 그대로
         return QMessageBox.Yes if title == "결과에 빠지는 변경" else ans
 
+    from excelmerge.merge3_build import build_merge3_patches
+    sheets = [s for s in view._sheets_to_write() if s[4]]
+    decided = len(sheets)
+    styles = sum(_expected_style_reads(base, name, *build_merge3_patches(matrix, rows, cols, choices))
+                 for name, matrix, rows, cols, choices in sheets)
+    s0, sheets_m = _scopes_now(), _worksheet_count(base)
     QMessageBox.question = staticmethod(question)
     try:
         view._save()
@@ -361,6 +648,10 @@ def _drive3(win, a_src, b_src, workdir, dialogs, ok, timeout):
               timeout)
     finally:
         QMessageBox.question = prev_q
+    if any(d[1] == "저장 완료" for d in dialogs[n0:]):
+        _note_native_save("3파일 저장", s0, {"promote": decided, "order_scan": decided * sheets_m,
+                                             "formula_scan": decided * sheets_m,
+                                             "cell_styles": styles})
     after = dialogs[n0:]
     ok("3파일 저장 완료", any(d[1] == "저장 완료" for d in after),
        [f"{d[0]}:{d[1]}:{d[2][:80]}" for d in after])
@@ -383,6 +674,10 @@ def main(argv=None) -> int:
     app = QApplication.instance() or QApplication(argv[:1])
     app.setStyle("Fusion")
     from excelmerge import __version__
+    from excelmerge import native as _native
+    native_info = _native.describe()          # 네이티브 모듈 상태 — 결과 JSON 맨 앞에 둔다
+    # 모드 1 · strict 에서 네이티브를 못 불러오거나 정답 호출이 틀리면 자체 점검 실패(V1-02)
+    native_info["line"] = _native.describe_line(native_info)
     work = tempfile.mkdtemp(prefix="excelmerge_selfcheck_work_")
     try:
         try:
@@ -390,8 +685,9 @@ def main(argv=None) -> int:
         except Exception:
             checks = [{"name": "점검 자체가 실패", "ok": False,
                        "detail": traceback.format_exc()}]
-        result = {"version": __version__, "seconds": round(time.time() - t0, 1),
-                  "ok": all(c["ok"] for c in checks), "checks": checks}
+        result = {"native": native_info, "version": __version__, "seconds": round(time.time() - t0, 1),
+                  "ok": all(c["ok"] for c in checks) and native_info["ok"], "checks": checks,
+                  "native_saves": list(_NATIVE_SAVES), "native_reads": list(_NATIVE_READS)}
         with open(out, "w", encoding="utf-8") as f:
             json.dump(result, f, ensure_ascii=False, indent=2)
         return 0 if result["ok"] else 1

@@ -128,6 +128,7 @@ def test_a_key_name_that_is_a_foreign_key_on_another_sheet_is_not_used(win, tmp_
     assert _wait(lambda: _compared(view) and view._key_col == 1)
     _goto(view, "ShopItem")
     assert view._key_col == 0, "다른 시트의 키 이름(외래 키 열)이 키가 됐다"
+    assert _wait(lambda: view._unvisited_changed_sheets() is not None)
     view._save()
     assert _wait(lambda: not view._saving_now())
     clear_values_cache()

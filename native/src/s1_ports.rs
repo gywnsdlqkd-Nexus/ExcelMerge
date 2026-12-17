@@ -1,0 +1,281 @@
+//! S1 ports on top of grammar G (design memo v4, sections 3.3 and 3.4).
+//!
+//! N2 order_scan / N3 formula_scan answer only CLEAN (Ok) or NOT_SURE (Err with a rule
+//! code). N1 promote_scan returns the small promotion lists or NOT_SURE. Nothing here
+//! produces a diagnostic: on NOT_SURE the unchanged Python function runs from the start.
+use std::collections::{HashMap, HashSet};
+
+use crate::sheet_g::{self, parse_cell, parse_ref_range, CellInfo, NotSure, Sink, G};
+
+/// N2: CLEAN iff the sheet is inside G. S3 (strictly increasing canonical rows) and S4
+/// (cells in their own row, strictly increasing columns, <= 3 letters) make every finding
+/// branch of _sheet_order_mismatches silent.
+pub fn order_scan(input: &[u8]) -> G<()> {
+    sheet_g::walk(input, &mut sheet_g::NoSink)
+}
+
+#[derive(Default)]
+struct Group {
+    master: Option<(u32, u32, u32, u32)>,
+    // bounding box of every member's own cell (master included)
+    bbox: Option<(u32, u32, u32, u32)>,
+}
+
+#[derive(Default)]
+struct FormulaSink {
+    groups: HashMap<u32, Group>,
+}
+
+/// si = 0 | [1-9][0-9]{0,8}
+fn parse_si(s: &[u8]) -> Option<u32> {
+    if s == b"0" {
+        return Some(0);
+    }
+    if s.is_empty() || s.len() > 9 || s[0] == b'0' || !s.iter().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut v: u32 = 0;
+    for &b in s {
+        v = v * 10 + (b - b'0') as u32;
+    }
+    Some(v)
+}
+
+#[inline]
+fn contains(r: (u32, u32, u32, u32), col: u32, row: u32) -> bool {
+    r.0 <= col && col <= r.2 && r.1 <= row && row <= r.3
+}
+
+impl Sink for FormulaSink {
+    fn cell(&mut self, c: &CellInfo) -> G<()> {
+        let f = match &c.f {
+            Some(f) => f,
+            None => return Ok(()),
+        };
+        let truthy_ref = f.ref_attr.as_deref().filter(|r| !r.is_empty());
+        if !f.t_shared {
+            // non-shared: a truthy ref must be in REF and contain the cell's own r
+            if let Some(r) = truthy_ref {
+                match parse_ref_range(r) {
+                    Some(rng) if contains(rng, c.col, c.row) => {}
+                    Some(_) => return Err(NotSure("N3.ref_excludes_own")),
+                    None => return Err(NotSure("N3.ref_grammar")),
+                }
+            }
+            return Ok(());
+        }
+        let si = match f.si.as_deref() {
+            None => return Err(NotSure("N3.si_missing")),
+            Some(s) => match parse_si(s) {
+                Some(v) => v,
+                None => return Err(NotSure("N3.si_form")),
+            },
+        };
+        let g = self.groups.entry(si).or_default();
+        g.bbox = Some(match g.bbox {
+            None => (c.col, c.row, c.col, c.row),
+            Some(b) => (b.0.min(c.col), b.1.min(c.row), b.2.max(c.col), b.3.max(c.row)),
+        });
+        if let Some(r) = truthy_ref {
+            if g.master.is_some() {
+                return Err(NotSure("N3.two_masters"));
+            }
+            let rng = match parse_ref_range(r) {
+                Some(x) => x,
+                None => return Err(NotSure("N3.ref_grammar")),
+            };
+            if !f.body_visible {
+                return Err(NotSure("N3.master_body"));
+            }
+            g.master = Some(rng);
+        }
+        Ok(())
+    }
+}
+
+/// N3: CLEAN iff inside G and none of the finding branches of _formula_mismatches can
+/// fire (memo 3.3 "Formula CLEAN conditions").
+pub fn formula_scan(input: &[u8]) -> G<()> {
+    let mut sink = FormulaSink::default();
+    sheet_g::walk(input, &mut sink)?;
+    for g in sink.groups.values() {
+        let m = match g.master {
+            Some(m) => m,
+            None => return Err(NotSure("N3.no_master")),
+        };
+        if let Some(b) = g.bbox {
+            if !(contains(m, b.0, b.1) && contains(m, b.2, b.3)) {
+                return Err(NotSure("N3.member_outside"));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub const MAX_PATCHES: usize = 10_000_000;
+
+#[derive(Default)]
+struct PromoteSink {
+    // rows in document order (strictly increasing in G); cells (col, val_nonempty, disp_nonempty)
+    rows: Vec<(u32, Vec<(u32, bool, bool)>)>,
+}
+
+impl Sink for PromoteSink {
+    fn cell(&mut self, c: &CellInfo) -> G<()> {
+        let disp = c.v_nonempty || (c.is_present && c.is_t_nonempty);
+        let val = c.f.as_ref().map(|f| f.text_nonempty).unwrap_or(false) || disp;
+        match self.rows.last_mut() {
+            Some((r, cells)) if *r == c.row => cells.push((c.col, val, disp)),
+            _ => self.rows.push((c.row, vec![(c.col, val, disp)])),
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct PromoteOut {
+    /// indexes into the patch list whose refs leave the patches (stage 1)
+    pub pop_idx: Vec<usize>,
+    /// rows promoted to deletion (stage 1)
+    pub add_rows: Vec<u32>,
+    /// columns whose merged values over surviving rows are all empty (stage 2, before
+    /// the insert filter, which Python applies)
+    pub empty_cols: Vec<String>,
+}
+
+/// N1: the promotion lists of _promote_empty_cols_to_delete for a sheet inside G.
+/// patches: (ref, value_is_empty) in dict order; deletes: delete_row_nums (ints).
+pub fn promote_scan(input: &[u8], patches: &[(String, bool)], deletes: &[i64]) -> G<PromoteOut> {
+    if patches.len() > MAX_PATCHES || deletes.len() > MAX_PATCHES {
+        return Err(NotSure("N1.limit"));
+    }
+    // every patch ref must be a full CELL match (prefix matches go to Python)
+    let mut pref: Vec<(u32, u32)> = Vec::with_capacity(patches.len());
+    for (r, _) in patches {
+        match parse_cell(r.as_bytes()) {
+            Some((c, row, _)) => pref.push((c, row)),
+            None => return Err(NotSure("N1.patch_ref")),
+        }
+    }
+    let mut sink = PromoteSink::default();
+    sheet_g::walk(input, &mut sink)?;
+
+    let mut patch_at: HashMap<(u32, u32), usize> = HashMap::with_capacity(pref.len());
+    for (i, k) in pref.iter().enumerate() {
+        if patch_at.insert(*k, i).is_some() {
+            return Err(NotSure("N1.dup_patch"));
+        }
+    }
+    let mut new_deletes: HashSet<i64> = deletes.iter().copied().collect();
+    let file_row = |rn: u32| -> Option<&Vec<(u32, bool, bool)>> {
+        sink.rows.binary_search_by_key(&rn, |(r, _)| *r).ok().map(|i| &sink.rows[i].1)
+    };
+
+    // stage 1: rows whose patches are all empty and whose unpatched file cells all
+    // display empty become deletions (rows already deleted keep their patches)
+    let mut patch_rows: Vec<(u32, Vec<usize>)> = Vec::new();
+    {
+        let mut idx: HashMap<u32, usize> = HashMap::new();
+        for (i, (_, row)) in pref.iter().enumerate() {
+            let k = *idx.entry(*row).or_insert_with(|| {
+                patch_rows.push((*row, Vec::new()));
+                patch_rows.len() - 1
+            });
+            patch_rows[k].1.push(i);
+        }
+    }
+    let mut out = PromoteOut::default();
+    for (rn, idxs) in &patch_rows {
+        if new_deletes.contains(&(*rn as i64)) {
+            continue;
+        }
+        if idxs.iter().any(|&i| !patches[i].1) {
+            continue;
+        }
+        if let Some(cells) = file_row(*rn) {
+            if cells.iter().any(|&(col, _val, disp)| disp && !patch_at.contains_key(&(col, *rn))) {
+                continue;
+            }
+        }
+        out.pop_idx.extend(idxs.iter().copied());
+        out.add_rows.push(*rn);
+        new_deletes.insert(*rn as i64);
+    }
+
+    // stage 2: column emptiness over merged values (formula text counts as content)
+    let mut col_nonempty: HashMap<u32, bool> = HashMap::new();
+    for (rn, cells) in &sink.rows {
+        if new_deletes.contains(&(*rn as i64)) {
+            continue;
+        }
+        for &(col, val, _) in cells {
+            let ne = match patch_at.get(&(col, *rn)) {
+                Some(&i) => !patches[i].1,
+                None => val,
+            };
+            *col_nonempty.entry(col).or_insert(false) |= ne;
+        }
+    }
+    for (i, &(col, rn)) in pref.iter().enumerate() {
+        if new_deletes.contains(&(rn as i64)) {
+            continue;
+        }
+        let ne = !patches[i].1;
+        *col_nonempty.entry(col).or_insert(false) |= ne;
+    }
+    let mut cols: Vec<u32> = col_nonempty.into_iter().filter(|(_, ne)| !*ne).map(|(c, _)| c).collect();
+    cols.sort_unstable();
+    out.empty_cols = cols.into_iter().map(sheet_g::col_letters).collect();
+    out.pop_idx.sort_unstable();
+    out.add_rows.sort_unstable();
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sheet(body: &str) -> Vec<u8> {
+        format!(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>{}</sheetData></worksheet>"#,
+            body
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn formula_clean_and_refusals() {
+        let ok = sheet(r#"<row r="2"><c r="B2"><f t="shared" ref="B4:B2" si="0">A1+1</f><v>1</v></c></row><row r="3"><c r="B3"><f t="shared" si="0"/></c></row><row r="5"><c r="C5"><f t="array" ref="C5:C6">X</f></c></row>"#);
+        assert_eq!(formula_scan(&ok), Ok(()));
+        let cases = [
+            (r#"<row r="1"><c r="A1"><f t="shared" si="0"/></c></row>"#, "N3.no_master"),
+            (r#"<row r="1"><c r="A1"><f t="shared" ref="A1:A2" si="0">X</f></c><c r="B1"><f t="shared" ref="B1" si="0">Y</f></c></row>"#, "N3.two_masters"),
+            (r#"<row r="1"><c r="A1"><f t="shared" ref="A1:A2" si="0"> </f></c></row>"#, "N3.master_body"),
+            (r#"<row r="1"><c r="A1"><f t="shared" ref="A1:A2">X</f></c></row>"#, "N3.si_missing"),
+            (r#"<row r="1"><c r="A1"><f t="shared" ref="A1:A2" si="">X</f></c></row>"#, "N3.si_form"),
+            (r#"<row r="1"><c r="A1"><f ref="B1:B2">X</f></c></row>"#, "N3.ref_excludes_own"),
+            (r#"<row r="1"><c r="A1"><f ref="$A$1">X</f></c></row>"#, "N3.ref_grammar"),
+            (r#"<row r="1"><c r="A1"><f t="shared" ref="A1" si="0">X</f></c></row><row r="2"><c r="A2"><f t="shared" si="0"/></c></row>"#, "N3.member_outside"),
+        ];
+        for (b, code) in cases {
+            assert_eq!(formula_scan(&sheet(b)), Err(NotSure(code)), "{}", b);
+        }
+    }
+
+    #[test]
+    fn promote_basic() {
+        // A1 patched empty, B1 displays empty (formula with empty v) -> row 1 promoted;
+        // column C empty in surviving rows.
+        let s = sheet(r#"<row r="1"><c r="A1"><v>x</v></c><c r="B1"><f>VLOOKUP()</f><v></v></c></row><row r="2"><c r="A2"><v>y</v></c><c r="C2"/></row>"#);
+        let out = promote_scan(&s, &[("A1".into(), true)], &[]).unwrap();
+        assert_eq!(out.pop_idx, vec![0]);
+        assert_eq!(out.add_rows, vec![1]);
+        // B survives only in the promoted row, so it is not a column of any surviving cell
+        assert_eq!(out.empty_cols, vec!["C".to_string()]);
+        // predeleted row keeps its patch
+        let out = promote_scan(&s, &[("A1".into(), true)], &[1]).unwrap();
+        assert!(out.pop_idx.is_empty() && out.add_rows.is_empty());
+        assert_eq!(promote_scan(&s, &[("A1x".into(), true)], &[]), Err(NotSure("N1.patch_ref")));
+    }
+}

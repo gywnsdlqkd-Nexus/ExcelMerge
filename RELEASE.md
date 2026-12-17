@@ -1,5 +1,62 @@
 # 릴리스 절차
 
+## Windows 소스에서 앱 폴더 만들기
+
+빌드 PC에서만 Rust가 필요하다. 설치본은 미리 만든 확장 모듈을 포함한다. 저장소에는
+`native/src/`, `build.rs`, `Cargo.toml`, `Cargo.lock`, 빌드 스크립트와 고지문을 두고
+`excelmerge/_native*.pyd`와 `native/target/`은 넣지 않는다.
+
+1. Windows x64에서 CPython 3.14 x64(확인한 버전 3.14.4, 기본 설치의
+   `libs/python314.lib` 포함)로 저장소 루트에 `.venv`를 만든다. `requirements.lock`의
+   패키지를 준비한다. 릴리스 시험에는 pytest도 필요하다. `.venv\Scripts\pyi-bindepend.exe`와
+   python-calamine 0.7.0의 Windows x64 바인딩이 필요하다. 다른 바인딩 해시는
+   `excelmerge/native.py`의 `READ_PAIRING`에 없으면 빌드가 중단된다.
+2. rustup의 `stable-x86_64-pc-windows-gnu` 툴체인(확인한 rustc 1.100.1)과
+   `native/Cargo.lock`의 Windows 대상 빌드에 필요한 원본 패키지 캐시를 준비한다.
+   빌드는 네트워크 없이 진행한다. 캐시가 비어 있으면 원본 빌드 담당자가 승인된
+   의존성을 먼저 준비한다. 잠금 파일을 갱신하거나 검사 단계를 생략하지 않는다.
+3. Windows SDK의 UCRT 재배포 파일을 준비한다. 기본 위치 밖에 있다면 아래 명령 전에
+   `set "EXCELMERGE_UCRT_DIR=<SDK의 ucrt\DLLs\x64 폴더 절대 경로>"`로 지정한다.
+   신뢰하는 SDK의 전용 폴더만 사용한다. `ucrtbase.dll`과 `api-ms-win-*.dll`을 함께 둔다.
+4. 저장소 루트의 새 명령 프롬프트(cmd)에서 실행한다. 아래 명령은 **서명·설치 파일
+   생성·게시 없이** 빌드한다. 각 명령이 실패하면 즉시 멈춘다.
+
+```bat
+set "RUSTUP_TOOLCHAIN=stable-x86_64-pc-windows-gnu"
+set "CARGO_NET_OFFLINE=true"
+set "EXCELMERGE_REQUIRE_NATIVE=1"
+set "PY=%CD%\.venv\Scripts\python.exe"
+"%USERPROFILE%\.cargo\bin\rustc.exe" -vV
+"%USERPROFILE%\.cargo\bin\cargo.exe" tree --locked --offline --manifest-path native\Cargo.toml --target x86_64-pc-windows-gnu --edges normal,build
+"%PY%" -X utf8 -I native\build_native.py
+"%PY%" -X utf8 -m PyInstaller --noconfirm ExcelMerge.spec
+```
+
+일반 빌드는 같은 환경에서 `build.bat`으로 실행한다. 이 경우 앱 서명도 시도한다.
+릴리스는 `.venv\Scripts\activate.bat`으로 같은 가상환경을 활성화하고 아래 절차를 따른다.
+두 경로 모두 Rust release 빌드를 실행하고 패키징에 `EXCELMERGE_REQUIRE_NATIVE=1`을 적용한다.
+릴리스는 버전 변경 전에 모듈을 만들어 시험에서도 새 모듈을 쓸 수 있게 한다.
+실패하면 기존 dist를 새 빌드로 취급하지 않는다.
+
+빌드는 `native/target/`에 컴파일·검사용 파일을 만들고 검증 뒤
+`excelmerge/_native*.pyd`를 교체하며 이전 태그의 파일을 지운다. PyInstaller는
+`build/`, `dist/ExcelMerge/`와 로컬 캐시·임시 폴더에 쓴다. 기존 앱 폴더는 덮어쓰므로
+보관할 결과는 먼저 분리한다. 이전 상태로 돌아가려면 보관한 앱 폴더를 복원하거나
+이전 소스와 잠금 파일로 다시 빌드한다. 개발 중에는 `set EXCELMERGE_NATIVE=0`으로
+확장 사용을 끄고 `set EXCELMERGE_NATIVE=`로 자동 모드를 복원한다. 자동 모드는 모듈이
+없거나 호환되지 않을 때 Python 코드로 처리한다. 실행 모드는 빌드 검사를 해제하지 않는다.
+
+완성 폴더의 `_internal/excelmerge/_native*.pyd`와 `_internal/THIRD_PARTY_NOTICES.txt`가
+검증한 파일과 일치해야 한다. Inno Setup은 이 하위 폴더도 포함한다. 의존성을 변경했다면
+`"%PY%" -X utf8 -I native\notices.py --write`로 `native/THIRD_PARTY_NOTICES.txt`를
+갱신하고 라이선스와 출처를 검토한다. 평상시에는 spec이 쓰기 없이 대조한다.
+아래 자체 점검을 `set EXCELMERGE_NATIVE=strict`와 `set EXCELMERGE_NATIVE=0`에서 각각 실행해
+결과 파일을 따로 확인한다. 점검 후 명령 프롬프트를 닫아 임시 설정을 없앤다.
+
+GitHub Actions(`.github/workflows/ci.yml`)는 Windows의 Python 3.12에서
+화면 없이 pytest를 실행한다. Rust 빌드가 없어 기본적으로 Python 경로를 시험한다.
+네이티브 전용 시험, 배포 폴더 검사와 실행 파일 자체 점검은 별도로 확인한다.
+
 ## 한 명령으로 (권장)
 
 ```
@@ -10,7 +67,7 @@ python release.py <버전> --skip-merge-check   # 전수 머지 검사만 건너
 python release.py <버전> --skip-selfcheck     # 자체 점검만 건너뜀
 ```
 
-아래 "순서"를 그대로 돌린다: 사전 점검 → 버전 bump → CHANGELOG 승격 → **테스트** →
+사전 점검 → Rust 확장 빌드 → 버전 bump → CHANGELOG 승격 → **테스트** →
 **전수 머지 검사** → 커밋 → 빌드 → 서명 → **exe 실행 스모크** → **자체 점검** →
 푸시 → 게시. 릴리스 노트는 CHANGELOG 의
 해당 절을 그대로 쓰므로, **배포 전에 `## [미배포]` 에 변경점을 적어 두면 된다**.
@@ -167,8 +224,8 @@ python merge_check.py <A폴더> <B폴더> <출력폴더> --excel
   - 구형 Windows(예: 7/8.1) 지원이 필요하면 그 OS를 지원하는 **낮은 Python으로 빌드**해야 한다
     (예: 3.8=Win7, 3.11/3.12=Win8.1). 지원 목표 OS를 먼저 정하고 그에 맞는 Python으로 빌드할 것.
 - **Windows SDK(UCRT 재배포)** — `ExcelMerge.spec` 이 `C:\Program Files (x86)\Windows Kits\10\Redist\
-  <ver>\ucrt\DLLs\x64` 의 UCRT DLL을 번들에 포함한다(UCRT 없는 PC에서 로드 실패 방지). SDK 미설치 시
-  빌드가 중단되며 설치 안내가 뜬다.
+  <ver>\ucrt\DLLs\x64` 또는 `EXCELMERGE_UCRT_DIR`의 UCRT DLL을 번들에 포함한다.
+  재배포 파일이 없으면 빌드를 중단한다.
 - Rust 확장(`python-calamine`, `orjson`)은 `collect_all` 로 수집된다(스펙에 반영됨).
 
 ## 코드 서명 (권장)

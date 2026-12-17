@@ -27,7 +27,7 @@ import shutil
 import stat
 import tempfile
 
-from PyQt5.QtCore import Qt, QThread
+from PyQt5.QtCore import Qt, QThread, pyqtSlot
 from PyQt5.QtGui import QIcon, QKeySequence
 from PyQt5.QtWidgets import (
     QAbstractItemView, QApplication, QHBoxLayout, QMessageBox, QPushButton,
@@ -41,6 +41,7 @@ from .diff3_engine import (S3_BOTH, S3_CONFLICT, S3_LEFT, S3_RIGHT, S3_SAME, SRC
                            usable_col_meta3)
 from .diff3_model import (ROLE_BASE, ROLE_LEFT, ROLE_RIGHT, TARGET_PERM, Diff3TableModel,
                           src_role, src_token)
+from .worker_delivery import connect_read, finish_workers
 from .diff3_workers import Diff3Worker, Load3Worker, Merge3Worker, Sheet3DiffWorker
 from .diff_engine import count_changed_masked, keep_mask
 from .loaders import clear_values_cache, list_sheet_names
@@ -204,6 +205,9 @@ class Diff3View(QWidget):
     def __init__(self, status_bar, parent=None):
         super().__init__(parent)
         self.status = status_bar
+        self._read_owner = object()
+        self._save_owner = object()
+        self._closing = False
         self._load_worker = None
         self._diff_worker = None
         self._sheet_worker = None
@@ -460,15 +464,7 @@ class Diff3View(QWidget):
         return QIcon()
 
     def shutdown(self):
-        for w in (self._load_worker, self._diff_worker, self._sheet_worker, self._merge_worker):
-            if w is None:
-                continue
-            try:
-                w.blockSignals(True)
-                if w.isRunning():
-                    w.wait()
-            except RuntimeError:
-                pass
+        finish_workers(self, self._merge_worker)
         self._drop_template()
 
     def _update_result_label(self):
@@ -705,8 +701,8 @@ class Diff3View(QWidget):
         self._sheet_token += 1
         token = self._sheet_token
         w = Sheet3DiffWorker((l, self._template, r), names)
-        w.done.connect(lambda changed, t=token, nm=names: self._on_sheet_diff_done(changed, t, nm))
-        w.finished.connect(w.deleteLater)
+        connect_read(self, w, lambda: self._sheet_token == token,
+                     lambda changed: self._on_sheet_diff_done(changed, token, names))
         self._sheet_worker = w
         w.start(QThread.LowestPriority)
 
@@ -864,17 +860,20 @@ class Diff3View(QWidget):
             p.table.set_excluded_cols(self._excluded_cols)
         self._computing = True
         self._loading = True
-        self.status.showMessage("파일 로딩 중...")
+        self._read_message("파일 로딩 중...")
         paths = (l, self._template, r)
         ctx = (paths, self._current_sheet)
         self._load_ctx = ctx
+        self._diff_token += 1
         w = Load3Worker(paths, self._current_sheet)
-        w.done.connect(lambda a, b, c, x=ctx: self._on_loaded(a, b, c, x))
-        w.error.connect(self._on_error)
-        w.progress.connect(self.status.showMessage)
-        w.finished.connect(w.deleteLater)
+        connect_read(self, w, lambda: self._load_worker is w and self._load_ctx == ctx,
+                     lambda a, b, c: self._on_loaded(a, b, c, ctx),
+                     error=self._on_error, progress=self._read_message)
         self._load_worker = w
         w.start()
+
+    def _read_message(self, message):
+        self.status.showMessage(message, owner=self._read_owner)
 
     def _on_loaded(self, left, base, right, ctx):
         if ctx != self._load_ctx:
@@ -981,16 +980,16 @@ class Diff3View(QWidget):
 
     def _start_diff(self, mode: str):
         self._computing = True
-        self.status.showMessage("비교 계산 중...")
-        self.status.begin_busy()
+        self._read_message("비교 계산 중...")
+        self.status.begin_busy(owner=self._read_owner)
         self._diff_token += 1
         cm3 = usable_col_meta3(self._col_match, self._key_col)
         self._pending_risk = self._risk_of(cm3)
         w = Diff3Worker(*self._raw, self._key_col, self._key_row, self._excluded_cols,
                         self._diff_token, mode, cm3)
-        w.done.connect(self._on_diff_ready)
-        w.error.connect(self._on_error)
-        w.finished.connect(w.deleteLater)
+        token = self._diff_token
+        connect_read(self, w, lambda: self._diff_token == token, self._on_diff_ready,
+                     error=self._on_error)
         self._diff_worker = w
         w.start()
 
@@ -1024,7 +1023,7 @@ class Diff3View(QWidget):
         if token != self._diff_token:
             return
         self._computing = False
-        self.status.end_progress()
+        self.status.end_progress(owner=self._read_owner)
         self._matrix, self._row_meta, self._col_meta3 = matrix, row_meta, col_meta
         self._row_masks, self._conf_masks = masks, cmasks
         self._auto_risk = self._pending_risk       # 이 매트릭스의 위험 — 결과가 도착해야 확정
@@ -1980,14 +1979,15 @@ class Diff3View(QWidget):
                         "저장하지 않음 — Alt+Shift+↓ 로 남은 충돌로, Alt+↓ 로 변경 칸으로 갈 수 있습니다.")
                     return
         self._set_buttons_enabled(False)
-        self.status.showMessage("저장 중...")
-        self.status.begin_busy()
+        self.status.showMessage("저장 중...", owner=self._save_owner)
+        self.status.begin_busy(owner=self._save_owner)
         # 값·서식을 가져올 파일 — 대상을 가운데에 둔 모양의 왼쪽·오른쪽 자리 파일(읽는 사본)
         reads = dict(zip(_ROLES, self._read_paths()))
         perm = TARGET_PERM[role]
         w = Merge3Worker(template, out, self._sheets_to_write(role),
                          {SRC_LEFT: reads[perm[0]], SRC_RIGHT: reads[perm[2]]})
-        w.done.connect(lambda n, o=out, ss=self._session, rr=role: self._on_saved(n, o, ss, rr))
+        self._save_context = (out, self._session, role)
+        w.done.connect(self._on_save_done)
         w.error.connect(self._on_save_error)
         w.finished.connect(w.deleteLater)
         self._merge_worker = w
@@ -1995,16 +1995,24 @@ class Diff3View(QWidget):
         self._saving_role = role
         w.start()
 
+    @pyqtSlot(int)
+    def _on_save_done(self, count):
+        self._on_saved(count, *self._save_context)
+
+    @pyqtSlot(str)
     def _on_save_error(self, msg: str):
         self._save_in_flight = False
-        self._on_error(msg)
-        if self._session_after_save:
+        self._on_error(msg, saving=True)
+        if self._session_after_save and not self._closing:
             self._start_session()
 
     def _on_saved(self, count: int, out: str, session=None, role: str = ROLE_BASE):
         self._save_in_flight = False
-        self.status.end_progress()
+        self.status.discard_progress(self._save_owner)
         clear_values_cache()
+        if self._closing:
+            QMessageBox.information(self, "저장 완료", f"병합 결과를 저장했습니다.\n\n{out}")
+            return
         if self._session_after_save:
             # 저장 중에 파일을 바꾸거나 새로고침했다 — 미뤄 둔 다시 열기를 지금 한다
             self._start_session()
@@ -2030,9 +2038,9 @@ class Diff3View(QWidget):
         self.status.showMessage(f"{msg}  | {self._summary()}")
         QMessageBox.information(self, "저장 완료", f"병합 결과를 저장했습니다.\n\n{out}")
 
-    def _on_error(self, msg: str):
+    def _on_error(self, msg: str, *, saving=False):
         self._computing = False
-        self.status.end_progress()
+        self.status.end_progress(owner=self._save_owner if saving else self._read_owner)
         self._set_buttons_enabled(True)
         self.status.showMessage(f"오류: {msg}")
         QMessageBox.critical(self, "오류", f"작업 실패:\n{msg}")

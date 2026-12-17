@@ -15,7 +15,7 @@ from PyQt5.QtWidgets import (
     QPushButton, QSplitter, QMessageBox,
     QShortcut, QAbstractItemView,
 )
-from PyQt5.QtCore import Qt, pyqtSignal, QThread
+from PyQt5.QtCore import Qt, pyqtSignal, QThread, pyqtSlot
 from PyQt5.QtGui import QIcon, QKeySequence
 from .colref import get_column_letter
 
@@ -34,6 +34,7 @@ from .compare_toolbar import build_find_box, add_legend, make_find_matcher
 from .widgets import (
     ExcelTableView, MinimapScrollBar, SheetTabBar, FreezeController,
 )
+from .worker_delivery import connect_read, finish_workers
 from .workers import (
     LoadWorker, PreviewWorker, StagedMergeWorker, FormulaFlagWorker, SheetDiffWorker,
     DiffWorker,
@@ -50,6 +51,9 @@ class DiffView(QWidget):
         # MainWindow가 소유한 공유 상태바. _build_ui 이전에 세팅해야
         # 빌드 중 showMessage 호출이 안전하다.
         self.status = status_bar
+        self._read_owner = object()
+        self._save_owner = object()
+        self._closing = False
         self._load_worker:          LoadWorker | None         = None
         self._preview_workers: dict[str, PreviewWorker | None] = {"a": None, "b": None}
         self._staged_merge_worker: StagedMergeWorker | None = None
@@ -296,22 +300,7 @@ class DiffView(QWidget):
         self.setStyleSheet(APP_QSS)
 
     def shutdown(self):
-        """탭/앱 종료 시 실행 중 워커를 안전하게 정리한다.
-        QThread가 실행 중인 채로 파괴되면 'QThread destroyed while running' 크래시가 나므로,
-        시그널을 막아 종료 중 도착 결과가 슬롯을 건드리지 못하게 한 뒤 완료를 기다린다
-        (저장 워커는 중간에 끊기면 데이터 위험이라 특히 끝까지 대기)."""
-        workers = [self._load_worker, self._diff_worker, self._formula_flag_worker,
-                   self._staged_merge_worker, self._sheet_diff_worker,
-                   self._preview_workers.get("a"), self._preview_workers.get("b")]
-        for w in workers:
-            if w is None:
-                continue
-            try:
-                w.blockSignals(True)
-                if w.isRunning():
-                    w.wait()
-            except RuntimeError:
-                pass   # 이미 삭제된 C++ 객체 — 무시
+        finish_workers(self, self._staged_merge_worker)
 
     # ── MainWindow 진입점 ──────────────────────────────────────────────────────
 
@@ -463,10 +452,9 @@ class DiffView(QWidget):
         token = self._sheet_diff_token
         ctx = (path_a, path_b)
         w = SheetDiffWorker(path_a, path_b, names)
-        w.done.connect(
-            lambda changed, t=token, c=ctx, nm=list(names):
-            self._on_sheet_diff_done(changed, t, c, nm))
-        w.finished.connect(w.deleteLater)
+        names = list(names)
+        connect_read(self, w, lambda: self._sheet_diff_token == token,
+                     lambda changed: self._on_sheet_diff_done(changed, token, ctx, names))
         self._sheet_diff_worker = w
         w.start(QThread.LowestPriority)
 
@@ -510,6 +498,8 @@ class DiffView(QWidget):
 
     def _run_preview(self, side: str, path: str):
         """파일 선택 즉시 해당 패널에 원본 데이터를 색상 없이 표시한다."""
+        self._diff_token += 1
+        self._formula_flag_worker = None
         self._formula_flags_requested = False   # 새 미리보기 — 수식 플래그 지연 로드 재무장
         self._formula_flags = {"a": set(), "b": set()}
         # 비교 결과가 있으면 비교 상태를 리셋하고 반대쪽 패널도 미리보기로 전환
@@ -521,25 +511,31 @@ class DiffView(QWidget):
                 self._run_preview(other_side, other_path)
 
         worker = PreviewWorker(side, path, self._current_sheet)
-        ctx = (path, self._current_sheet)   # 결과 도착 시 컨텍스트가 여전히 유효한지 판별용
-        worker.done.connect(lambda s, d, c=ctx: self._on_preview_done(s, d, c))
-        worker.progress.connect(self.status.showMessage)
-        worker.progress_n.connect(self.status.set_progress)
-        worker.error.connect(self._on_preview_error)
-        worker.finished.connect(worker.deleteLater)
+        self._load_worker = None
+        ctx = (path, self._current_sheet)
+        connect_read(self, worker, lambda: self._preview_workers[side] is worker,
+                     lambda s, data: self._on_preview_done(s, data, ctx),
+                     error=self._on_preview_error, progress=self._read_message,
+                     progress_n=self._read_progress)
         self._preview_workers[side] = worker
         worker.start()
-        self.status.showMessage(f"{'A' if side == 'a' else 'B'} 파일 로딩 중...")
+        self._read_message(f"{'A' if side == 'a' else 'B'} 파일 로딩 중...")
+
+    def _read_message(self, message):
+        self.status.showMessage(message, owner=self._read_owner)
+
+    def _read_progress(self, done, total):
+        self.status.set_progress(done, total, owner=self._read_owner)
 
     def _on_preview_error(self, msg: str):
-        self.status.end_progress()
+        self.status.end_progress(owner=self._read_owner)
         self.status.showMessage(f"파일 로드 오류: {msg}")
 
     def _on_preview_done(self, side: str, data: list[list], ctx=None):
         # 로딩 중 파일/시트가 바뀌었으면(낡은 워커) 무시 — 현재 화면 오염 방지.
         if ctx is not None and ctx != (self.panels[side].get_path(), self._current_sheet):
             return
-        self.status.end_progress()
+        self.status.end_progress(owner=self._read_owner)
         self._preview_data[side] = data
         panel = self.panels[side]
         panel._row_meta = []   # 미리보기 모드: row_meta 없음 (행 인덱스 = 원본 인덱스)
@@ -575,8 +571,8 @@ class DiffView(QWidget):
             return
         w = FormulaFlagWorker(path_a, path_b, self._current_sheet)
         ctx = (path_a, path_b, self._current_sheet)
-        w.done.connect(lambda a, b, c=ctx: self._on_formula_flags_loaded(a, b, c))
-        w.finished.connect(w.deleteLater)
+        connect_read(self, w, lambda: self._formula_flag_worker is w,
+                     lambda a, b: self._on_formula_flags_loaded(a, b, ctx))
         self._formula_flag_worker = w
         w.start(QThread.LowestPriority)
 
@@ -643,6 +639,8 @@ class DiffView(QWidget):
             return
 
         self._set_buttons_enabled(False)
+        self._diff_token += 1
+        self._formula_flag_worker = None
         self._formula_flags_requested = False   # 새 비교 — 수식 플래그 지연 로드 재무장
         self._formula_flags = {"a": set(), "b": set()}
         self._merged_cells.clear()   # 제자리 비우기 — 선언부 주석 참조
@@ -655,16 +653,16 @@ class DiffView(QWidget):
         self._excluded_cols.clear()
         self.panel_a.table.set_excluded_cols(self._excluded_cols)
         self.panel_b.table.set_excluded_cols(self._excluded_cols)
-        self.status.showMessage("파일 로딩 중...")
+        self._read_message("파일 로딩 중...")
 
-        self._load_worker = LoadWorker(path_a, path_b, self._current_sheet)
+        self._preview_workers = {"a": None, "b": None}
+        worker = LoadWorker(path_a, path_b, self._current_sheet)
+        self._load_worker = worker
         ctx = (path_a, path_b, self._current_sheet)
-        self._load_worker.done.connect(lambda a, b, c=ctx: self._on_loaded(a, b, c))
-        self._load_worker.error.connect(self._on_error)
-        self._load_worker.progress.connect(self.status.showMessage)
-        self._load_worker.progress_n.connect(self.status.set_progress)
-        self._load_worker.finished.connect(self._load_worker.deleteLater)
-        self._load_worker.start()
+        connect_read(self, worker, lambda: self._load_worker is worker,
+                     lambda a, b: self._on_loaded(a, b, ctx), error=self._on_error,
+                     progress=self._read_message, progress_n=self._read_progress)
+        worker.start()
 
     def _on_loaded(self, a_data, b_data, ctx=None):
         # 로딩 중 파일/시트가 바뀌었으면(낡은 워커) 무시.
@@ -712,8 +710,8 @@ class DiffView(QWidget):
     def _start_diff(self, mode: str):
         """A/B 비교와 무거운 카운트 스캔을 DiffWorker에 위임한다.
         mode='load'=최초 비교(디폴트 필터 ON·드롭 경고), 'recompute'=키 변경 재계산."""
-        self.status.showMessage("비교 계산 중...")
-        self.status.begin_busy()   # DiffWorker는 진행 숫자가 없어 불확정 표시
+        self._read_message("비교 계산 중...")
+        self.status.begin_busy(owner=self._read_owner)   # DiffWorker는 진행 숫자가 없어 불확정 표시
         self._diff_token += 1
         token = self._diff_token
         w = DiffWorker(
@@ -724,9 +722,8 @@ class DiffView(QWidget):
             token, mode, want_dropped=True,
             col_meta=self._effective_col_meta(),
         )
-        w.done.connect(self._on_diff_ready)
-        w.error.connect(self._on_error)
-        w.finished.connect(w.deleteLater)
+        connect_read(self, w, lambda: self._diff_token == token, self._on_diff_ready,
+                     error=self._on_error)
         self._diff_worker = w
         w.start()
 
@@ -735,7 +732,7 @@ class DiffView(QWidget):
         # 낡은 결과(빠른 연속 키 변경/새 비교로 토큰이 밀림) 폐기.
         if token != self._diff_token:
             return
-        self.status.end_progress()
+        self.status.end_progress(owner=self._read_owner)
         self._diff_matrix = matrix
         self._row_masks = row_masks   # 매트릭스와 같은 시점의 파생 상태 — 항상 함께 갱신
         self._diff_row_meta = row_meta
@@ -1663,8 +1660,8 @@ class DiffView(QWidget):
         self._saving_ctx = self._carry_ctx()
         self._saving_gen = getattr(self, "_compare_gen", 0)
         self._set_buttons_enabled(False)
-        self.status.showMessage("저장 중...")
-        self.status.begin_busy()   # 저장은 진행 숫자가 없어 불확정 표시
+        self.status.showMessage("저장 중...", owner=self._save_owner)
+        self.status.begin_busy(owner=self._save_owner)
 
         # 서식 병합용 소스 = 저장 대상의 반대편 파일 (a2b는 A, b2a는 B)
         other = "b" if side == "a" else "a"
@@ -1684,18 +1681,23 @@ class DiffView(QWidget):
         self._staged_merge_worker.finished.connect(self._staged_merge_worker.deleteLater)
         self._staged_merge_worker.start()
 
+    @pyqtSlot(str)
     def _on_save_error(self, msg: str):
         self._save_in_flight = False
-        self._on_error(msg)
-        if getattr(self, "_compare_after_save", False):
+        self._on_error(msg, saving=True)
+        if getattr(self, "_compare_after_save", False) and not self._closing:
             self._run_compare()
 
+    @pyqtSlot(int)
     def _on_staged_saved(self, count: int):
         self._save_in_flight = False
-        self.status.end_progress()
+        self.status.discard_progress(self._save_owner)
         # 저장으로 대상 파일이 바뀌었으니 값 캐시를 무효화(다음 로드가 새 내용을 읽도록).
         # mtime 키만으로도 자동 무효화되지만, 정확성을 위한 명시적 방어.
         clear_values_cache()
+        if self._closing:
+            QMessageBox.information(self, "저장 완료", f"{count}개 셀이 파일에 저장됐습니다.")
+            return
         side = getattr(self, "_saving_side", None)
         ctx, self._saving_ctx = getattr(self, "_saving_ctx", None), None
         gen, self._saving_gen = getattr(self, "_saving_gen", None), None
@@ -1882,9 +1884,9 @@ class DiffView(QWidget):
         return (f"  | 저장한 뒤 다시 비교함 — 병합 준비 {lost}개는 다시 찾지 못해 해제됨"
                 if lost else "  | 저장한 뒤 다시 비교함")
 
-    def _on_error(self, msg: str):
+    def _on_error(self, msg: str, *, saving=False):
         self._post_save_carry = None   # 다시 읽기가 실패했다 — 다음 비교에 옛 결정을 걸지 않는다
-        self.status.end_progress()
+        self.status.end_progress(owner=self._save_owner if saving else self._read_owner)
         self._set_buttons_enabled(True)
         self.status.showMessage(f"오류: {msg}")
         QMessageBox.critical(self, "오류", f"작업 실패:\n{msg}")

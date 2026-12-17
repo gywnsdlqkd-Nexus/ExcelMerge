@@ -15,6 +15,8 @@ from .diff_engine import count_changed_masked, keep_mask, row_change_masks
 from .loaders import load_values_any
 from .merge3_build import build_merge3_patches
 from .xlsx_writer import _is_file_locked, _promote_empty_cols_to_delete, _write_patches_to_file
+from . import native, native_read
+from .logutil import log
 
 _PROGRESS_INTERVAL = 0.1
 _LABELS = ("왼쪽", "가운데", "오른쪽")
@@ -22,7 +24,7 @@ _LABELS = ("왼쪽", "가운데", "오른쪽")
 
 class Load3Worker(QThread):
     """세 파일의 값을 병렬로 읽는다(calamine 은 GIL 을 풀어 실제로 병렬)."""
-    done = pyqtSignal(list, list, list)
+    done = pyqtSignal(object, object, object)   # 세 행렬은 읽기 전용 값 캐시 참조
     error = pyqtSignal(str)
     progress = pyqtSignal(str)
 
@@ -51,13 +53,19 @@ class Load3Worker(QThread):
 
                 def run_one():
                     p = self.paths[i]
-                    return load_values_any(p, on_progress, self.sheet_name) if p else []
+                    return (load_values_any(p, on_progress, self.sheet_name, native_scope=scope)
+                            if p else [])
                 return run_one
 
+            # 네이티브 집계 단위 = 이 읽기 한 번(읽기 설계 v2 8.2).
+            scope = native.Scope("read:load")
             self.progress.emit("세 파일 읽는 중...")
-            with ThreadPoolExecutor(max_workers=3) as ex:
-                futs = [ex.submit(loader(i)) for i in range(3)]
-                data = [f.result() for f in futs]
+            try:
+                with ThreadPoolExecutor(max_workers=3) as ex:
+                    futs = [ex.submit(loader(i)) for i in range(3)]
+                    data = [f.result() for f in futs]
+            finally:
+                log.info(scope.finish())
             self.done.emit(*data)
         except Exception as e:
             self.error.emit(str(e))
@@ -107,20 +115,29 @@ class Sheet3DiffWorker(QThread):
         self.paths = tuple(paths)
         self.sheet_names = list(sheet_names)
 
-    def run(self):
+    def _sheet_changed(self, name) -> bool:
+        """원래 시트 블록 — 네이티브를 안 쓸 때와 네이티브가 거절한 시트에 쓴다."""
         try:
-            changed = set()
-            for name in self.sheet_names:
-                try:
-                    vl, vb, vr = (load_values_any(p, None, name) if p else []
-                                  for p in self.paths)
-                    if vl != vb or vr != vb:
-                        changed.add(name)
-                except Exception:
-                    changed.add(name)        # 판정 실패는 보수적으로 변경
-            self.done.emit(changed)
-        except Exception as e:
-            self.error.emit(str(e))
+            vl, vb, vr = (load_values_any(p, None, name) if p else []
+                          for p in self.paths)
+            return vl != vb or vr != vb
+        except native.NativeRequiredError:
+            raise
+        except Exception:
+            return True                  # 판정 실패는 보수적으로 변경
+
+    def run(self):
+        # 네이티브 집계 단위 = 이 판정 한 번(읽기 설계 v2 8.2). 기준 = 가운데(1).
+        scope = native.Scope("read:sheet3-diff")
+        try:
+            try:
+                changed = native_read.changed_sheets(
+                    list(self.paths), self.sheet_names, scope, 1, self._sheet_changed)
+                self.done.emit(changed)
+            except Exception as e:
+                self.error.emit(str(e))
+        finally:
+            log.info(scope.finish())
 
 
 def write_merge3(template: str, out_path: str, sheets: list, sources: dict) -> int:
@@ -141,6 +158,8 @@ def write_merge3(template: str, out_path: str, sheets: list, sources: dict) -> i
     # 수정 시각이 겹칠 때 지난번 작업 파일의 값을 '저장 전 값'으로 읽을 수 있다.
     stage = f"{target}.em3_{os.getpid()}_{time.monotonic_ns()}"
     total = 0
+    # 네이티브 집계 단위 = 이 3파일 저장 전체 하나(memo 2.1) — 시트마다의 승격과 저장에 넘긴다.
+    scope = native.Scope("three-way")
     try:
         shutil.copyfile(template, stage)
         for name, matrix, row_meta, col_meta, decisions in sheets:
@@ -150,18 +169,20 @@ def write_merge3(template: str, out_path: str, sheets: list, sources: dict) -> i
                 matrix, row_meta, col_meta, decisions)
             insert_list = list(inserts.values())
             patches, delete_rows, del_cols = _promote_empty_cols_to_delete(
-                patches, set(), stage, name, insert_rows=insert_list)
+                patches, set(), stage, name, insert_rows=insert_list, native_scope=scope)
             style_src = {k: v for k, v in style_src.items() if k in patches}
             if patches or insert_list or delete_rows or del_cols:
                 src = {tag: (p, name) for tag, p in sources.items() if p}
                 _write_patches_to_file(stage, patches, insert_list, delete_rows, del_cols,
-                                       name, src, None, style_src)
+                                       name, src, None, style_src, native_scope=scope)
             total += len(patches) + len(insert_list) + len(delete_rows)
         os.replace(stage, target)
     except Exception:
         if os.path.exists(stage):
             os.remove(stage)
         raise
+    finally:
+        log.info(scope.finish())
     return total
 
 

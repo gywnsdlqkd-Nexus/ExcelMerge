@@ -1,7 +1,7 @@
 # ExcelMerge 전용 규칙
 
 이 파일은 `ExcelMerge` 폴더에서 작업할 때 `CLAUDE.md`와 함께 적용되는 규칙입니다.
-아키텍처·빌드·함정 기록은 메모리 `excelmerge-project.md` 참고. 이 문서는 **현재 기능 사양**만 다룹니다.
+아키텍처·개발 규칙은 `CLAUDE.md` 참고. 이 문서는 현재 기능 사양만 다룹니다.
 
 ## 개요
 Excel(xlsx/xls/xlsm/xlsb)·CSV/TSV·JSON·uasset을 A/B로 비교하고 셀 단위로 병합하는 PyQt5 데스크톱 툴.

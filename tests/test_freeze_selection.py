@@ -20,15 +20,7 @@ import pytest
 from PyQt5.QtCore import Qt, QEvent, QItemSelection, QItemSelectionModel, QPoint
 from PyQt5.QtGui import QMouseEvent
 from PyQt5.QtWidgets import QApplication, QMenu
-
-
-def _wait_diff(win, timeout_ms=5000):
-    w = getattr(win, "_diff_worker", None)
-    if w is not None:
-        w.wait(timeout_ms)
-    app = QApplication.instance()
-    if app is not None:
-        app.processEvents()
+from freeze_support import wait_diff as _wait_diff
 
 
 @pytest.fixture
@@ -48,7 +40,7 @@ def frozen_view(qapp):
             [[str(i), "a%d" % i, "p", "q"] for i in range(15)]
         b = [row[:] for row in a]
         b[5][2] = "CH"
-        dv._on_loaded(a, b); _wait_diff(win)
+        dv._on_loaded(a, b); _wait_diff(win, 5000)
         qapp.processEvents(); dv._freeze["a"].refresh(); qapp.processEvents()
         assert dv._freeze["a"].active and dv._freeze["b"].active
         yield dv
