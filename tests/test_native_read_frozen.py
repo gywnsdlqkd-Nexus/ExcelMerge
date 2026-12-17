@@ -14,6 +14,7 @@ Synthetic data only.
 """
 import importlib.util
 import os
+import sys
 
 import pytest
 
@@ -51,11 +52,11 @@ EXPECTED = {"content_equal 같은 값 쌍": {"read_open": 1, "sheet_equal": 2},
 
 @pytest.mark.parametrize("mode", ["0", "", "1", "strict"])
 def test_selfcheck_read_section(tmp_path, monkeypatch, qapp, mode):
+    if mode in ("1", "strict"):
+        need_read()        # 모드를 바꾸기 전에 — 모듈이 없는 환경(CI)에서는 건너뛴다
     monkeypatch.setenv("EXCELMERGE_NATIVE", mode)
     monkeypatch.delenv("EXCELMERGE_NATIVE_OPS_OFF", raising=False)
     monkeypatch.delenv("EXCELMERGE_NATIVE_TEST_FAULT", raising=False)
-    if mode in ("1", "strict"):
-        need_read()
     got = _run_read_checks(tmp_path)
     assert got and all(c for _, c, _ in got), [g for g in got if not g[1]]
     names = [n for n, _, _ in got]
@@ -166,10 +167,14 @@ def test_binding_guard(tmp_path):
     real = b.__file__
     name = os.path.basename(real)
     table = bn.read_pairing_table(ROOT)
+    if sys.version_info[:2] != (3, 14):
+        # 짝 표에는 배포본을 만드는 Python 3.14 바인딩만 있다. 다른 Python(CI 는 3.12)에서는
+        # 설치된 바인딩을 표 사본에 더해 검사 로직만 본다.
+        table = dict(table, **{bn.file_sha256(real): ("test binding", "0.0.0")})
     ok, msg = bn.check_binding_collected([("python_calamine/" + name, real, "EXTENSION"),
                                           ("excelmerge/_native.pyd", "x", "EXTENSION")], table)
     assert ok, msg
-    assert native.READ_PAIRING[bn.file_sha256(real)][1] in msg
+    assert table[bn.file_sha256(real)][1] in msg
     fake = tmp_path / name
     fake.write_bytes(b"not the paired binding")
     ok, msg = bn.check_binding_collected([("python_calamine/" + name, str(fake), "EXTENSION")], table)

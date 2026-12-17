@@ -47,6 +47,17 @@ def _last_scope():
     return rec[-1] if rec else None
 
 
+def _auto_without_native(mode):
+    """자동 모드인데 모듈이 없는 환경(CI 등)인가. 그렇다면 네이티브 거절 대신
+    '모듈 없음'으로 한 번 세고 Python 경로로 갔는지 확인한다."""
+    if mode != "" or S.native_s1() is not None:
+        return False
+    c = _last_scope()["counters"]["order_scan"]
+    assert c["unavailable"] == 1 and c["completions"] == 0, c
+    assert not c["refused"] and not c["error"], c
+    return True
+
+
 # ── R3-01 counterexamples in a later worksheet the merge does not touch ───────
 
 @pytest.mark.parametrize("mode", ["0", "", "1", "strict"])
@@ -68,7 +79,7 @@ def test_counterexample_in_untouched_later_sheet_two_way(name, mode, tmp_path, m
         c = _last_scope()["counters"]["order_scan"]
         assert sum(c["refused"].values()) == 1 and not c["bypass"], c
         assert "native" in err[0]
-    elif mode in ("", "1"):
+    elif mode in ("", "1") and not _auto_without_native(mode):
         c = _last_scope()["counters"]["order_scan"]
         assert sum(c["refused"].values()) == 1 and c["completions"] == 1, c
 
@@ -94,7 +105,7 @@ def test_counterexample_in_untouched_later_sheet_three_way(mode, name, tmp_path,
                      {SRC_LEFT: l, SRC_RIGHT: r})
     assert _bytes(out) == b"preexisting output"
     assert S.leftovers(tmp_path) == []
-    if mode in ("", "1", "strict"):
+    if mode in ("", "1", "strict") and not _auto_without_native(mode):
         c = _last_scope()["counters"]["order_scan"]
         assert sum(c["refused"].values()) == 1, c
 
@@ -127,7 +138,7 @@ def test_v3_registered_second_sheet_two_way(name, mode, tmp_path, monkeypatch):
     if mode == "strict":
         c = _last_scope()["counters"]["order_scan"]
         assert sum(c["refused"].values()) == 1 and not c["bypass"], c
-    elif mode in ("", "1"):
+    elif mode in ("", "1") and not _auto_without_native(mode):
         c = _last_scope()["counters"]["order_scan"]
         assert sum(c["refused"].values()) == 1 and c["completions"] == 1, c
 
@@ -306,7 +317,7 @@ def test_v3_02_untouched_sheet_two_way(mode, name, where, tmp_path, monkeypatch)
     else:
         assert err == [] and done, err
         assert _bytes(b) != before
-        if mode in ("", "1"):
+        if mode in ("", "1") and not _auto_without_native(mode):
             c = _last_scope()["counters"]["order_scan"]
             assert sum(c["refused"].values()) == 1 and c["completions"] == 1 and not c["error"], c
 
@@ -340,7 +351,7 @@ def test_v3_02_untouched_sheet_three_way(mode, name, where, tmp_path, monkeypatc
     else:
         write_merge3(b, out, inputs, {SRC_LEFT: l, SRC_RIGHT: r})
         assert _bytes(out) != b"preexisting output"
-        if mode in ("", "1"):
+        if mode in ("", "1") and not _auto_without_native(mode):
             # members are scanned in sorted order: sheet1, sheet2, then sheet9 (later member)
             first_refused = 2 if where == "later_member" else 1
             c = _last_scope()["counters"]["order_scan"]
