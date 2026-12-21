@@ -2033,9 +2033,17 @@ def _is_3d_start(formula: str, colon: int, sheets=None) -> bool:
         return False
     if k >= 0 and formula[k] == "!":
         return False                          # Data!C2:… — 참조 끝
+    if k >= 0 and formula[k] == "]":
+        # 외부 통합문서의 3D 참조([1]Foo:Data!C8) — 첫 시트는 지금 통합문서의 시트 목록에 없다. 목록만 보면
+        # 'Data!C8' 을 지금 통합문서 참조로 오인해 다른 파일을 가리키는 참조를 당겼다(검수 보완 4회차).
+        return True
+    if _F_CELLISH.match(word):
+        # 셀 좌표처럼 생긴 낱말(RNG3 · Q1)은 시트 목록에 같은 이름이 있어도 셀이다 — Excel 은 그런 시트 이름을
+        # 늘 따옴표로 감싼다('Q1'!C8). 목록만 보면 범위 끝을 3D 로 오인해 당기지 않았다(검수 보완 4회차).
+        return False
     if sheets is not None:
         return word.casefold() in sheets      # Excel 의 시트 이름은 대소문자를 가리지 않는다
-    return not _F_CELLISH.match(word)
+    return True
 
 
 def _formula_tokens(formula: str, sheets=None):

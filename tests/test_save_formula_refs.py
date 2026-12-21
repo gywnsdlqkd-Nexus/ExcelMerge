@@ -565,3 +565,42 @@ def test_3d_start_needs_a_real_sheet_name_when_the_sheet_list_is_known():
     assert rw("SUM(Data2:Sheet1!C8)", {3}, "Sheet1", False, names) == "SUM(Data2:Sheet1!C8)"
     assert rw("SUM(DATA2:Sheet1!C8)", {3}, "Sheet1", False, names) == "SUM(DATA2:Sheet1!C8)"
     assert rw("SUM('A b':Data2!C8)", {3}, "Data2", False, names) == "SUM('A b':Data2!C8)"
+
+
+def test_a_cell_like_sheet_name_or_an_external_3d_ref_keeps_excel_row_deletion(tmp_path):
+    """3D 판정의 두 경계(검수 보완 4회차, 0d5daa6 회귀). 기대값은 Excel 정답지(숨은 Excel 로 Data 5행 삭제)다.
+      · 셀 좌표처럼 생긴 시트 이름(Rng3)이 있어도 따옴표 없는 RNG3 는 셀이다 — Excel 은 그런 시트 이름을 늘
+        따옴표로 감싼다. 시트 목록만 보고 3D 로 오인하자 범위 끝을 당기지 않아 합계가 한 줄 늘었다.
+      · 외부 통합문서의 3D 참조 [1]Foo:Data!C8 은 다른 파일이다 — 첫 시트 Foo 가 지금 통합문서에 없다고 3D 가
+        아니라고 보자 'Data!C8' 을 지금 통합문서 참조로 오인해 당겼다."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Data"
+    for name in ("Rng3", "Q1", "Other"):
+        wb.create_sheet(name)
+    for s in wb.worksheets:
+        for r in range(1, 12):
+            s.cell(row=r, column=3, value=r * 10)
+    cases = {("Data", "G2"): ("SUM(RNG3:Data!C10)", "SUM(RNG3:Data!C9)"),
+             ("Other", "A10"): ("SUM(Q1:Data!C10)", "SUM(Q1:Data!C9)"),
+             ("Other", "A11"): ("SUM('Q1':Data!C8)", "SUM('Q1':Data!C8)"),
+             ("Other", "A2"): ("SUM([1]Foo:Data!C8)", "SUM([1]Foo:Data!C8)"),
+             ("Other", "A3"): ("SUM([1]Data!C2:C10)", "SUM([1]Data!C2:C10)")}
+    for (sheet, ref), (before, _after) in cases.items():
+        wb[sheet][ref] = "=" + before
+    p = str(tmp_path / "c.xlsx")
+    wb.save(p)
+    xw._write_patches_to_file(p, {}, delete_row_nums={5}, sheet_name="Data", allow_ref_breaks=True)
+    out = openpyxl.load_workbook(p)
+    got = {k: out[k[0]][k[1]].value for k in cases}
+    assert got == {k: "=" + after for k, (_b, after) in cases.items()}
+
+
+def test_3d_start_cell_like_word_and_external_workbook_unit():
+    rw = xw._rewrite_formula_rows
+    names = frozenset({"data", "q1", "rng3", "other"})
+    assert rw("SUM(Q1:Data!C10)", {5}, "Data", True, names) == "SUM(Q1:Data!C9)"
+    assert rw("SUM(RNG3:Data!C10)", {5}, "Data", True, names) == "SUM(RNG3:Data!C9)"
+    assert rw("SUM([1]Foo:Data!C8)", {5}, "Data", False, names) == "SUM([1]Foo:Data!C8)"
+    assert rw("SUM([1]Q1:Data!C8)", {5}, "Data", False, names) == "SUM([1]Q1:Data!C8)"
+    assert rw("SUM(Other:Data!C8)", {5}, "Data", False, names) == "SUM(Other:Data!C8)"
