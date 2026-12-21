@@ -58,6 +58,10 @@ class FilePanel(QWidget):
 
         file_row = QHBoxLayout()
         self.path_edit = DropLineEdit()
+        # 이 탭에 새 파일·폴더를 넣기 전에 묻는 함수(뷰가 단다) — False 면 넣지 않고 경로칸을 되돌린다.
+        # 저장하지 않은 병합 준비가 경로칸 Enter·끌어 놓기 한 번에 조용히 사라졌다(검수 tabs_loading-01).
+        self.load_guard = None
+        self._accepted_path = ""     # 마지막으로 받아들인 경로 — 거절하면 경로칸을 이것으로 되돌린다
         self.path_edit.setPlaceholderText("파일/폴더 경로 입력(Enter) 또는 드래그·찾아보기...")
         # 편집 가능 — 파일/폴더 경로를 직접 입력·붙여넣기(Enter로 로드). 표준 편집
         # 컨텍스트 메뉴(붙여넣기)를 쓰도록 CustomContextMenu는 지정하지 않는다.
@@ -184,7 +188,7 @@ class FilePanel(QWidget):
         dpath = _extract_folder_path(mime)
         if dpath:
             # 폴더 → 상위 탭이 폴더 비교로 전환하도록 신호만 방출
-            self.folder_loaded.emit(dpath)
+            self._emit_folder(dpath)
             event.acceptProposedAction()
 
     def _set_drop_highlight(self, active: bool):
@@ -193,7 +197,21 @@ class FilePanel(QWidget):
         else:
             self.setStyleSheet("")
 
+    def _guard_ok(self, kind: str = "file") -> bool:
+        """새 파일·폴더(kind)를 받아도 되나(load_guard). 거절하면 경로칸을 받아들였던 경로로 되돌린다."""
+        if self.load_guard is not None and not self.load_guard(kind):
+            self.path_edit.setText(self._accepted_path)
+            return False
+        return True
+
+    def _emit_folder(self, path: str):
+        if self._guard_ok("folder"):
+            self.folder_loaded.emit(path)
+
     def _on_file_dropped(self, path: str):
+        if not self._guard_ok():
+            return
+        self._accepted_path = path
         self.path_edit.setText(path)
         self.file_loaded.emit(path)
 
@@ -268,7 +286,7 @@ class FilePanel(QWidget):
         if not p:
             return
         if os.path.isdir(p):
-            self.folder_loaded.emit(p)
+            self._emit_folder(p)
         elif os.path.isfile(p):
             self._on_file_dropped(p)
 
@@ -298,16 +316,17 @@ class FilePanel(QWidget):
         if os.path.isfile(path):          # 실제 파일 → 셀 비교
             self._on_file_dropped(path)
         elif os.path.isdir(path):         # 실제 폴더 반환 → 폴더 비교
-            self.folder_loaded.emit(path)
+            self._emit_folder(path)
         else:                             # 비존재 이름(센티넬 등) → 그 상위 폴더 선택으로 간주
             folder = os.path.dirname(path)
             if os.path.isdir(folder):
-                self.folder_loaded.emit(folder)
+                self._emit_folder(folder)
 
     def get_path(self) -> str:
         return self.path_edit.text().strip()
 
     def set_path(self, path: str):
+        self._accepted_path = path
         self.path_edit.setText(path)
 
     def populate(self, diff_matrix: list[list], merged_set: set = None,

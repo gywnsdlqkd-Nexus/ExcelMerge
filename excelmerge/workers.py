@@ -354,6 +354,10 @@ class StagedMergeWorker(QThread):
     행 삭제로 수식이 새로 #REF! 가 되면 쓰지 않고 ref_breaks([...]) 를 낸다(done·error 대신).
     화면이 사용자에게 물은 뒤 allow_ref_breaks=True 로 다시 저장한다. 끝나면 recalc 에
     '통합문서에 수식이 있어 Excel 이 열 때 다시 계산한다' 가 남는다.
+
+    여러 시트(extra_jobs)를 쓸 때는 **아무것도 쓰기 전에** 모든 시트의 #REF! 를 모아 묻는다.
+    시트마다 쓰다가 뒤 시트에서 멈추면 앞 시트는 이미 파일에 들어가 있어, '예' 로 다시 저장하면
+    앞 시트를 한 번 더 쓰게 된다(행 삭제가 두 번 됨).
     """
     done = pyqtSignal(int)
     error = pyqtSignal(str)
@@ -361,10 +365,13 @@ class StagedMergeWorker(QThread):
 
     def __init__(self, path_a, path_b, diff_matrix, row_meta, staged: dict,
                  sheet_name=None, src_path=None, src_sheet_name=None,
-                 col_meta=None, *, allow_ref_breaks=False):
+                 col_meta=None, extra_jobs=None, *, allow_ref_breaks=False):
         # staged:   {(display_r, c): 'a_to_b'|'b_to_a'}
         # row_meta: [(orig_a_row, orig_b_row), ...]
+        # extra_jobs: 같은 파일의 다른 시트들 [(diff_matrix, row_meta, staged, sheet_name, col_meta)] —
+        #   2파일 화면에서 시트를 옮겨 다니며 준비한 것을 한 번에 쓴다(시트마다 차례로 쓴다).
         super().__init__()
+        self.extra_jobs = list(extra_jobs or [])
         self.path_a = path_a
         self.path_b = path_b
         self.diff_matrix = diff_matrix
@@ -381,48 +388,105 @@ class StagedMergeWorker(QThread):
 
     def run(self):
         try:
-            total = 0
-            # a2b는 B 파일에, b2a는 A 파일에 쓴다. 방향별 패치 구성은 순수 모듈에 위임.
-            for direction, path in ((DIR_A2B, self.path_b), (DIR_B2A, self.path_a)):
-                # 한쪽에만 있는 행은 행째로 — 화면 준비도 같은 규칙이라 보통은 그대로다.
-                # 여기서 한 번 더 하는 것은 어떤 경로로 들어온 준비든 반쪽 행을 쓰지 않게.
-                cells = expand_whole_rows(
-                    direction, self.diff_matrix, self.row_meta,
-                    {k for k, v in self.staged.items() if v == direction}, self.col_meta)
-                patches, insert_rows, style_src = build_side_patches(
-                    direction, self.diff_matrix, self.row_meta,
-                    {k: direction for k in cells}, self.col_meta)
-                delete_rows: set[int] = set()   # 1-based 행 번호(빈행 승격 결과)
-                winfo: dict = {}
-                if (patches or insert_rows) and path:
-                    # 네이티브 집계 단위 = 이 방향의 저장 하나(memo 2.1). 승격 전에 만들어
-                    # 승격 · 서식 읽기 · 저장 검증에 그대로 넘긴다. 모드는 여기서 한 번 읽힌다.
-                    scope = native.Scope("two-way " + direction)
-                    try:
-                        # insert_rows 도 넘긴다 — 새 행이 값을 채우는 열은 '빈 열' 이
-                        # 아니다. 안 넘기면 그 열을 지워 놓고 새 행은 값을 갖는 꼴이 돼
-                        # 저장 검증이 막는다.
-                        patches, delete_rows, del_cols = _promote_empty_cols_to_delete(
-                            patches, delete_rows, path, self.sheet_name,
-                            insert_rows=list(insert_rows.values()), native_scope=scope)
-                        # 삭제 승격으로 사라진 patch 키의 서식 매핑 제거
-                        style_src = {k: v for k, v in style_src.items() if k in patches}
-                        if patches or insert_rows or delete_rows or del_cols:
-                            _write_patches_to_file(
-                                path, patches, list(insert_rows.values()),
-                                delete_rows, del_cols, self.sheet_name,
-                                self.src_path, self.src_sheet_name, style_src,
-                                native_scope=scope, allow_ref_breaks=self.allow_ref_breaks,
-                                info=winfo)
-                            self.recalc = self.recalc or bool(winfo.get("recalc"))
-                            # 저장 완료 안내는 **준비한 칸 수** — 화면의 '○개 셀 대기 중' 과
-                            # 같은 단위다. 예전엔 새 행·지운 행을 1 로 세서, 칸 40개를 준비한
-                            # 새 행 2개가 '2개 셀이 저장됐습니다' 로 나왔다.
-                            total += len(cells)
-                    finally:
-                        log.info(scope.finish())
+            jobs = [(self.diff_matrix, self.row_meta, self.staged, self.sheet_name, self.col_meta)]
+            jobs += self.extra_jobs
+            # 계획(패치 구성 · 빈 행 승격)은 쓰기 전에 모두 만든다 — 승격은 그 시트만 읽으므로
+            # 앞 시트를 쓴 뒤와 결과가 같다.
+            plans: list = []
+            try:
+                for job in jobs:
+                    plans += self._plan_sheet(*job)
+                allow = self.allow_ref_breaks
+                if not allow and len(jobs) > 1:
+                    breaks = self._collect_ref_breaks(plans)
+                    if breaks:
+                        raise RefBreaksError(breaks)
+                    allow = True         # 모두 확인했다 — 쓰는 도중에 멈추지 않는다
+                total = 0
+                for plan in plans:
+                    total += self._write_plan(plan, allow)
+            finally:
+                for plan in plans:       # 쓰지 못한 계획의 집계도 닫는다(finish 는 한 번만 남는다)
+                    if not plan[-1].finished:
+                        log.info(plan[-1].finish())
             self.done.emit(total)
         except RefBreaksError as e:
             self.ref_breaks.emit(e.breaks)
         except Exception as e:
             self.error.emit(str(e))
+
+    def _plan_sheet(self, diff_matrix, row_meta, staged, sheet_name, col_meta) -> list:
+        """한 시트의 쓸 것 → [(path, sheet, patches, insert_rows, delete_rows, del_cols,
+        style_src, 준비한 칸 수, scope)] (방향마다 하나, 쓸 것이 없으면 빈 목록)."""
+        plans = []
+        # a2b는 B 파일에, b2a는 A 파일에 쓴다. 방향별 패치 구성은 순수 모듈에 위임.
+        for direction, path in ((DIR_A2B, self.path_b), (DIR_B2A, self.path_a)):
+            # 한쪽에만 있는 행은 행째로 — 화면 준비도 같은 규칙이라 보통은 그대로다.
+            # 여기서 한 번 더 하는 것은 어떤 경로로 들어온 준비든 반쪽 행을 쓰지 않게.
+            cells = expand_whole_rows(
+                direction, diff_matrix, row_meta,
+                {k for k, v in staged.items() if v == direction}, col_meta)
+            patches, insert_rows, style_src = build_side_patches(
+                direction, diff_matrix, row_meta, {k: direction for k in cells}, col_meta)
+            delete_rows: set[int] = set()   # 1-based 행 번호(빈행 승격 결과)
+            if not ((patches or insert_rows) and path):
+                continue
+            # 네이티브 집계 단위 = 이 방향의 저장 하나(memo 2.1). 승격 전에 만들어
+            # 승격 · 서식 읽기 · 저장 검증에 그대로 넘긴다. 모드는 여기서 한 번 읽힌다.
+            scope = native.Scope("two-way " + direction)
+            try:
+                # insert_rows 도 넘긴다 — 새 행이 값을 채우는 열은 '빈 열' 이
+                # 아니다. 안 넘기면 그 열을 지워 놓고 새 행은 값을 갖는 꼴이 돼
+                # 저장 검증이 막는다.
+                patches, delete_rows, del_cols = _promote_empty_cols_to_delete(
+                    patches, delete_rows, path, sheet_name,
+                    insert_rows=list(insert_rows.values()), native_scope=scope)
+            except BaseException:
+                log.info(scope.finish())
+                raise
+            # 삭제 승격으로 사라진 patch 키의 서식 매핑 제거
+            style_src = {k: v for k, v in style_src.items() if k in patches}
+            if not (patches or insert_rows or delete_rows or del_cols):
+                log.info(scope.finish())
+                continue
+            plans.append((path, sheet_name, patches, list(insert_rows.values()),
+                          delete_rows, del_cols, style_src, len(cells), scope))
+        return plans
+
+    def _src_sheet(self, sheet_name):
+        # 서식 소스 시트 — 다른 시트를 쓸 땐 그 시트(같은 이름)에서 가져온다
+        return self.src_sheet_name if sheet_name == self.sheet_name else sheet_name
+
+    def _collect_ref_breaks(self, plans) -> list:
+        """행을 지우는 시트를 임시 파일에 미리 써 보고 새 #REF! 를 모은다(원본은 읽기만)."""
+        import tempfile
+        breaks: list = []
+        for path, sheet, patches, inserts, deletes, del_cols, style_src, _n, scope in plans:
+            if not deletes:
+                continue                 # #REF! 는 행 삭제에서만 생긴다
+            with tempfile.TemporaryDirectory(prefix="em_refcheck_") as td:
+                info: dict = {}
+                _write_patches_to_file(
+                    path, patches, inserts, deletes, del_cols, sheet,
+                    self.src_path, self._src_sheet(sheet), style_src,
+                    out_path=os.path.join(td, os.path.basename(path)),
+                    native_scope=scope, allow_ref_breaks=True, info=info)
+                breaks.extend(info.get("ref_breaks") or [])
+        return breaks
+
+    def _write_plan(self, plan, allow_ref_breaks) -> int:
+        """계획 하나를 파일에 쓴다 → 준비한 칸 수."""
+        path, sheet, patches, inserts, deletes, del_cols, style_src, n_cells, scope = plan
+        winfo: dict = {}
+        try:
+            _write_patches_to_file(
+                path, patches, inserts, deletes, del_cols, sheet,
+                self.src_path, self._src_sheet(sheet), style_src,
+                native_scope=scope, allow_ref_breaks=allow_ref_breaks, info=winfo)
+        finally:
+            log.info(scope.finish())
+        self.recalc = self.recalc or bool(winfo.get("recalc"))
+        # 저장 완료 안내는 **준비한 칸 수** — 화면의 '○개 셀 대기 중' 과
+        # 같은 단위다. 예전엔 새 행·지운 행을 1 로 세서, 칸 40개를 준비한
+        # 새 행 2개가 '2개 셀이 저장됐습니다' 로 나왔다.
+        return n_cells

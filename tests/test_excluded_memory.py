@@ -334,11 +334,14 @@ def test_duplicate_name_exclusion_survives_switching_sheets_back(win, tmp_path):
     a = _xlsx(tmp_path / "a.xlsx", {"S1": DUP_A, "S2": DUP_A})
     b = _xlsx(tmp_path / "b.xlsx", {"S1": DUP_B, "S2": DUP_B})
     view = _open(win, a, b)
+    first = view._current_sheet
+    other = "S2" if first == "S1" else "S1"
     view._on_columns_exclude_set([2], True)
-    for sheet in ("S2", "S1"):
+    # 제외 기억은 시트별이다(검수 keys_columns-12) — 다른 시트에는 번지지 않고, 돌아오면 같은 '#' 열이다.
+    for sheet, want in ((other, set()), (first, {2})):
         view.sheet_tabs.setCurrentIndex(view._sheet_names.index(sheet))
         assert _wait(lambda: view._current_sheet == sheet and _compared(view)), sheet
-        assert view._excluded_cols == {2}, (sheet, sorted(view._excluded_cols))
+        assert view._excluded_cols == want, (sheet, sorted(view._excluded_cols))
 
 
 def test_unnamed_column_exclusion_survives_f5(win, tmp_path):

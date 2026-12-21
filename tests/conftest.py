@@ -101,3 +101,28 @@ def isolated_appdata(tmp_path, monkeypatch):
     monkeypatch.setenv("APPDATA", str(d))
     return d
 
+
+
+@pytest.fixture(autouse=True)
+def discard_answer(monkeypatch):
+    """'저장하지 않은 병합 준비를 버릴까요?' 확인 창(excelmerge.confirm.ask_discard)의 답 — 기본 '예'.
+
+    화면 없는 시험에서 모달 질문은 답할 사람이 없어 멈춘다. 이 확인이 생기기 전의 동작(묻지 않고
+    버림)과 같은 답을 기본으로 준다 — 닫기·F5·키 변경을 거치는 예전 시험들의 기대가 그대로다.
+    묻는 동작 자체를 보는 시험은 `discard_answer.answer = False` 로 바꾸고 `.calls` 로 물음을 본다.
+    """
+    from excelmerge import confirm
+
+    class _Answer:
+        answer = True
+        calls: list = []
+
+    ans = _Answer()
+    ans.calls = []
+
+    def _ask(parent, text, title="병합 준비 버리기"):
+        ans.calls.append((title, text))
+        return ans.answer
+
+    monkeypatch.setattr(confirm, "ask_discard", _ask)
+    return ans

@@ -60,6 +60,9 @@ def on_two_way_ref_breaks(view, side, worker, breaks):
     _wait(worker)
     view._save_in_flight = False
     view._saving_staged = view._saving_ctx = view._saving_gen = None
+    # 함께 쓰려던 다른 시트들 — 아무것도 쓰지 않았으니 저장 오류 때처럼 비운다(다시 저장하면 새로 모은다)
+    view._saving_jobs = []
+    view._saving_rebase = []
     view.status.end_progress(owner=view._save_owner)
     view._set_buttons_enabled(True)
     if view._closing:                        # 닫는 중 — 물을 화면이 없다. 쓰지 않는다.
