@@ -277,3 +277,108 @@ def test_time_and_duration_cells_keep_their_number_across_date_systems(tmp_path,
     assert rows["s"].value == sec
     assert rows["d"].value == dur and rows["nd"].value == dur
     assert rows["w"].value == when
+
+
+@pytest.mark.parametrize("src_1904", [True, False])
+def test_a_timestamp_shown_with_a_time_only_format_moves_across_date_systems(tmp_path, src_1904):
+    """시각 서식(h:mm · hh:mm:ss · h:mm AM/PM · mm:ss.0)으로 보이는 **날짜시각**(일련번호 1 이상)은 날짜 체계에
+    맞춰 옮긴다. Excel 은 '13:45' 로만 보이지만 로더 · Excel 모두 날짜가 있는 값이다 — 옮기지 않자 대상 체계에서
+    4년 어긋난 날짜로 읽혀 저장 검증이 같은 저장의 다른 칸까지 통째로 막았다(검수 보완 4회차, 07404fb 회귀).
+    정수 일 이동이라 Excel 에 보이는 시각은 그대로다. 덮어쓰기와 새 행, 날짜 칸 · 글자 칸도 같이 저장된다."""
+    from openpyxl.utils.datetime import CALENDAR_MAC_1904
+    when = datetime.datetime(2026, 12, 21, 13, 45)
+    fmts = {"hm": "h:mm", "hms": "hh:mm:ss", "ampm": "h:mm AM/PM", "mss": "mm:ss.0",
+            "day": "yyyy-mm-dd", "nhm": "h:mm", "big": "hh:mm"}
+
+    def book(path, rows, is_1904):
+        wb = openpyxl.Workbook()
+        if is_1904:
+            wb.epoch = CALENDAR_MAC_1904
+        ws = wb.active
+        ws.title = "Data"
+        ws.append(["ID", "V"])
+        for k, v in rows:
+            ws.append([k, v])
+            if not isinstance(v, str):
+                ws.cell(ws.max_row, 2).number_format = fmts[k]
+        wb.save(str(path))
+        return str(path)
+
+    rows_a = [("hm", when), ("hms", when), ("ampm", when), ("mss", when), ("day", when),
+              ("txt", "new"), ("nhm", when)]
+    if src_1904:
+        rows_a.append(("big", 1.5))      # 1904 체계 1.5 = 1904-01-02 12:00 — 1900 체계로 옮길 수 있다
+    a = book(tmp_path / "a.xlsx", rows_a, src_1904)
+    b = book(tmp_path / "b.xlsx", [(k, "old") for k, _v in rows_a if k not in ("nhm", "big")]
+             + ([("big", "old")] if src_1904 else []), not src_1904)
+    _two_way_save(a, b)
+    want = {k: v for k, v in rows_a}
+    if src_1904:
+        want["big"] = datetime.datetime(1904, 1, 2, 12, 0)
+    ws = openpyxl.load_workbook(b)["Data"]
+    rows = {ws.cell(r, 1).value: ws.cell(r, 2) for r in range(2, ws.max_row + 1)}
+    for k, v in want.items():
+        assert rows[k].value == v, (k, rows[k].value)
+        if k != "txt":
+            assert rows[k].data_type in ("n", "d"), (k, rows[k].data_type)
+            assert rows[k].number_format == fmts[k], (k, rows[k].number_format)
+
+
+def test_a_1904_date_below_serial_one_is_not_written_as_day_zero(tmp_path):
+    """1904 체계의 일련번호 0 · 0.25 는 1904-01-01 · 1904-01-01 06:00 이라는 실제 날짜다. 날짜 서식 칸이면
+    1900 대상에서도 그 날짜로 옮겨야 한다 — 옮기지 않고 0 · 0.25 를 쓰자 Excel 에서 '1900-01-00' 이 됐고, 로더가
+    양쪽을 시각 '00:00:00' 으로 보여 검증도 못 잡은 채 '저장 완료' 로 끝났다(검수 보완 4회차, 07404fb 회귀).
+    로더는 1 미만을 날짜 체계와 관계없는 시각으로 읽으므로 옮긴 값(1462.25)은 화면 값과 달라 저장 검증이
+    막는다 — 원본을 그대로 두고 알린다. 소리 없이 다른 날짜를 쓰지 않는 것이 요점이다."""
+    from openpyxl.utils.datetime import CALENDAR_MAC_1904
+
+    def book(path, rows, is_1904):
+        wb = openpyxl.Workbook()
+        if is_1904:
+            wb.epoch = CALENDAR_MAC_1904
+        ws = wb.active
+        ws.title = "Data"
+        ws.append(["ID", "V"])
+        for k, v in rows:
+            ws.append([k, v])
+            if not isinstance(v, str):
+                ws.cell(ws.max_row, 2).number_format = "yyyy-mm-dd hh:mm"
+        wb.save(str(path))
+        return str(path)
+
+    for k, serial in (("zero", 0), ("quarter", 0.25)):
+        a = book(tmp_path / f"a_{k}.xlsx", [(k, serial)], True)
+        b = book(tmp_path / f"b_{k}.xlsx", [(k, "old")], False)
+        before = open(b, "rb").read()
+        clear_values_cache()
+        va, vb = load_values_any(a, None, "Data"), load_values_any(b, None, "Data")
+        cm = match_columns(va, vb)
+        m, meta = compute_diff(va, vb, key_col=0, key_row=0, col_meta=cm)
+        cells = set()
+        for r in range(len(m)):
+            cells |= stageable_cells(m, {(r, c) for c in range(len(m[r]))})
+        assert cells, k
+        w = StagedMergeWorker("", b, m, meta, {c: DIR_A2B for c in cells}, "Data", a, "Data", cm)
+        out = {}
+        w.done.connect(lambda n: out.setdefault("done", n))
+        w.error.connect(lambda e: out.setdefault("error", e))
+        w.run()
+        ws = openpyxl.load_workbook(b)["Data"]
+        got = ws.cell(2, 2).value
+        assert got not in (0, 0.25) and not isinstance(got, datetime.time), (k, got, out)
+        if "error" in out:
+            assert "저장 검증 실패" in out["error"], out
+            assert open(b, "rb").read() == before, k
+        else:
+            assert got == datetime.datetime(1904, 1, 1) + datetime.timedelta(days=serial), (k, got)
+
+
+@pytest.mark.parametrize("code, has_date", [
+    ("yyyy-mm-dd", True), ("d-mmm", True), ("m", True), ("d hh:mm", True), ("dd [hh]:mm", True),
+    ("h:mm", False), ("hh:mm:ss", False), ("h:mm AM/PM", False), ("mm:ss.0", False),
+    ("mmss.0", False), ('h"시" mm"분"', False), ("[h]:mm", False), ("[mm]:ss", False)])
+def test_format_date_part_detection(code, has_date):
+    """날짜 부분(y · 월 m · d) 판정 — 내장 47 'mmss.0' 의 mm 은 ss 앞의 분이다(한 조각으로 보면 월로 오인해
+    1 미만 시각까지 옮겨 저장 검증이 막혔다)."""
+    from excelmerge.xlsx_writer import _format_has_date_part
+    assert _format_has_date_part(code) is has_date

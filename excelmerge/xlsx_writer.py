@@ -1598,7 +1598,8 @@ def _workbook_is_1904(zin) -> bool:
 _DATE1904_DELTA = 1462
 
 
-_FMT_PART = re.compile(r'"[^"]*"|\\.|_.|\*.|\[[^\]]*\]|am/pm|a/p|[ymdhs]+', re.I)
+# 같은 글자끼리만 한 조각이다 — 내장 47 'mmss.0' 의 mm 은 ss 앞의 분이다('mmss' 를 한 조각으로 보면 월로 오인).
+_FMT_PART = re.compile(r'"[^"]*"|\\.|_.|\*.|\[[^\]]*\]|am/pm|a/p|y+|m+|d+|h+|s+', re.I)
 
 
 def _format_has_date_part(code: str) -> bool:
@@ -1629,15 +1630,21 @@ def _format_has_date_part(code: str) -> bool:
     return False
 
 
-def _date_style_ids(src_zip) -> set:
-    """cellXfs 번호 가운데 **날짜 부분이 있는 날짜 서식**인 것 — 날짜 체계가 다른 통합문서로 옮길 때 일련번호를
-    고칠 칸. 시각 · 기간 서식(hh:mm · mm:ss · [h]:mm)은 빼야 한다 — 옮기면 시각 12:00 이 1904-01-01 12:00 이
-    되거나 옮길 수 없는 날짜로 보고 글자로 썼다(검수 보완 3회차 F3)."""
-    from openpyxl.styles.numbers import BUILTIN_FORMATS, is_date_format
+def _date_style_ids(src_zip) -> dict:
+    """cellXfs 번호 → 날짜 체계가 다른 통합문서로 옮길 때 일련번호를 고칠 **날짜 · 시각 서식**인가.
+
+    값은 서식에 날짜 부분(y · 월 m · d)이 있는가(_format_has_date_part)다. 기간 서식([h]:mm · [mm]:ss)은
+    빠진다 — 로더가 날짜 체계와 관계없는 기간(timedelta)으로 읽고 Excel 도 그렇게 보인다. 옮기면 1904 → 1900
+    에서 1462일이 더해지거나 1900 → 1904 에서 옮길 수 없는 날짜로 보고 글자로 썼다(검수 보완 3회차 F3).
+
+    시각 서식(hh:mm · h:mm AM/PM · mm:ss)도 여기 든다. 일련번호가 1 이상이면 로더 · Excel 모두 날짜가 있는
+    날짜시각(2026-12-21 13:45 를 '13:45' 로 보이는 칸)이라 옮겨야 한다 — 옮기지 않자 대상 체계에서 4년 어긋난
+    날짜로 읽혀 저장 검증이 저장 전체를 막았다(검수 보완 4회차). 정수 일 이동이라 Excel 에 보이는 시각은 같다."""
+    from openpyxl.styles.numbers import BUILTIN_FORMATS, is_date_format, is_timedelta_format
     try:
         root = etree.fromstring(src_zip.read("xl/styles.xml"))
     except Exception:
-        return set()
+        return {}
     custom = {}
     nf = root.find(f"{{{_NS}}}numFmts")
     if nf is not None:
@@ -1646,7 +1653,7 @@ def _date_style_ids(src_zip) -> set:
                 custom[int(el.get("numFmtId"))] = el.get("formatCode", "")
             except (TypeError, ValueError):
                 pass
-    out = set()
+    out = {}
     xfs = root.find(f"{{{_NS}}}cellXfs")
     if xfs is None:
         return out
@@ -1656,12 +1663,25 @@ def _date_style_ids(src_zip) -> set:
         except ValueError:
             continue
         code = custom.get(fid, BUILTIN_FORMATS.get(fid, ""))
-        if code and is_date_format(code) and _format_has_date_part(code):
-            out.add(i)
+        if not code or not is_date_format(code):
+            continue
+        part = _format_has_date_part(code)
+        # 기간 서식이라도 날짜 부분이 있으면(dd [hh]:mm) 로더(calamine)는 날짜시각으로 읽는다 — 로더를 따른다
+        if part or not is_timedelta_format(code):
+            out[i] = part
     return out
 
 
-def _serial_at_least_one(raw) -> bool:
+def _date_serial_moves(raw, has_date_part: bool) -> bool:
+    """이 날짜 · 시각 서식 칸의 일련번호를 날짜 체계에 맞춰 옮기는가.
+
+    날짜 부분이 있는 서식은 늘 옮긴다 — 1904 체계의 일련번호 0 · 0.25 는 1904-01-01 · 1904-01-01 06:00 이라는
+    실제 날짜다. 옮기지 않자 1900 대상에 0 · 0.25 가 그대로 들어가 Excel 에서 '1900-01-00' 이 됐고, 로더는 양쪽을
+    시각 '00:00:00' 으로 보여 검증도 못 잡았다(검수 보완 4회차). 옮긴 1462.25 는 로더가 날짜시각으로 읽어 화면 값
+    (시각)과 달라지므로 저장 검증이 원본을 지킨다(9afcd35 와 같다). 시각만 있는 서식은 일련번호 1 이상(날짜가 있는
+    날짜시각)일 때만 옮긴다 — 1 미만은 날짜 체계와 관계없는 시각이다."""
+    if has_date_part:
+        return True
     try:
         return float(raw) >= 1
     except (TypeError, ValueError):
@@ -1762,8 +1782,7 @@ def _prepare_source_kinds(src_path, src_sheet_name, patch_style_src, insert_rows
                     delta = _DATE1904_DELTA if src_1904 else -_DATE1904_DELTA
                     dates = _date_style_ids(src_zin)
                     for ref, sid in styles.items():
-                        # 일련번호 1 미만은 날짜 없는 시각이다(날짜 서식이어도) — 옮기지 않는다
-                        if sid in dates and _serial_at_least_one(kinds[ref][1]):
+                        if sid in dates and _date_serial_moves(kinds[ref][1], dates[sid]):
                             fixed = _shift_date_serial(kinds[ref][1], delta)
                             # 옮길 수 없는 날짜(1904 체계에 없는 1900~1903년)는 종류를 모른 채로 —
                             # 글자로 쓴다(값은 잃지 않는다).
