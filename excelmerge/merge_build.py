@@ -71,6 +71,19 @@ def whole_row_unstage(row_meta: list, cells, staged: dict) -> set:
     return out
 
 
+def opposite_on_one_side_rows(direction: str, row_meta: list, cells, staged: dict) -> set:
+    """한쪽에만 있는 행을 direction 으로 준비할 때 **같은 행의 반대 방향 준비** 칸들.
+
+    한쪽 전용 행의 병합은 '행 복사' 아니면 '행 삭제' 둘 중 하나다. 행 삭제(B→A)로 준비했다가 같은 행을
+    행 복사(A→B)로 바꾸면, 대상에 없는 열(그 쪽 전용 열) 칸은 확장에서 빠져 B→A 로 남았다. 저장은 그
+    한 칸을 다시 행 삭제로 넓혀 행이 두 파일 모두에서 사라졌다(검수 보완 2회차 F4). 새 방향으로 준비할
+    때 이 칸들을 함께 푼다."""
+    rows = {r for r, _c in cells if _one_side_row(direction, row_meta, r) is not None}
+    if not rows:
+        return set()
+    return {k for k, v in staged.items() if k[0] in rows and v != direction}
+
+
 def build_side_patches(direction: str, diff_matrix: list, row_meta: list,
                        staged: dict, col_meta: list | None = None):
     """한 방향(direction)에 대한 파일 패치 구성물을 만든다.

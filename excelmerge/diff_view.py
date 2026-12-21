@@ -32,7 +32,7 @@ from .prefs import (load_key_prefs, load_last_key, save_last_key, forget_last_ke
                     load_last_sheet, save_last_sheet, add_path_history)
 from .theme import APP_QSS, DIFF_COLORS, ui_font, ext_tab_icon
 from . import staging
-from .merge_build import expand_whole_rows, whole_row_unstage
+from .merge_build import expand_whole_rows, opposite_on_one_side_rows, whole_row_unstage
 from . import save_guard
 from . import confirm
 from .constants import STATUS_SAME, DIR_A2B, DIR_B2A
@@ -153,7 +153,7 @@ class DiffView(QWidget):
         # 찾기 결과 캐시 — (열쇠, 매트릭스 ref, 셀 목록). _find_cells 참고.
         self._find_cache = None
         # 병합 준비/취소 되돌리기(Ctrl+Z).
-        #   ("stage",   [cell, ...], direction)
+        #   ("stage",   [cell, ...], direction, [(cell, 예전 방향), ...])
         #   ("unstage", [(cell, direction), ...])
         # ★ 항목은 **현재 매트릭스의 좌표**를 가리킨다. 새 비교/키 변경으로 매트릭스가
         #   재계산되면 같은 (r, c) 가 다른 셀을 뜻하므로 그 경로들에서 반드시 함께 비운다
@@ -1874,9 +1874,19 @@ class DiffView(QWidget):
                                   cells, self._diff_col_meta)
         cells -= self._unmergeable_cells(cells, direction)
 
-        # undo 스택에 stage 동작 기록 (셀 목록과 방향을 한 번에 저장)
-        self._undo_stack.append(("stage", list(cells), direction))
+        # 한쪽 전용 행은 복사 아니면 삭제 — 같은 행의 반대 방향 준비는 푼다(검수 보완 2회차 F4).
+        released = opposite_on_one_side_rows(direction, self._diff_row_meta or [], cells,
+                                             self._staged) - cells
+        # undo 스택에 stage 동작 기록 — 덮어쓴 칸 · 푼 칸의 예전 방향도 함께 둬서 Ctrl+Z 가 원래대로
+        # 되돌린다(예전엔 덮어쓴 칸까지 지워, 화면에 남은 칸과 저장이 쓰는 칸이 달라졌다).
+        prev = [(cell, self._staged[cell]) for cell in cells | released
+                if cell in self._staged and self._staged[cell] != direction]
+        self._undo_stack.append(("stage", list(cells), direction, prev))
 
+        for cell in released:
+            del self._staged[cell]
+            self.panel_a._staged_display.pop(cell, None)
+            self.panel_b._staged_display.pop(cell, None)
         for cell in cells:
             self._staged[cell] = direction
 
@@ -1888,7 +1898,7 @@ class DiffView(QWidget):
             self.panel_a._staged_display[r, c] = display
             self.panel_b._staged_display[r, c] = display
 
-        self._notify_cells(cells)
+        self._notify_cells(cells | released)
         self._silent_clear_selection()
         self.panel_a._selected_cell = None
         self.panel_b._selected_cell = None
@@ -1900,6 +1910,8 @@ class DiffView(QWidget):
         note = ""
         if skipped:
             note = f"  | 반대쪽에 없는 열 {len({c for _r, c in skipped})}개는 제외됨"
+        if released:
+            note += f"  | 같은 행의 반대 방향 준비 {len(released)}칸은 풀림"
         self.status.showMessage(
             f"병합 준비 완료 — {len(self._staged)}개 셀 대기 중{note}  "
             "| '저장'을 클릭하면 파일에 저장됩니다."
@@ -2436,12 +2448,20 @@ class DiffView(QWidget):
         entry = self._undo_stack.pop()
         kind = entry[0]
         if kind == "stage":
-            _, cells, _direction = entry
+            cells = list(entry[1])
+            prev = entry[3] if len(entry) > 3 else []
             for cell in cells:
                 self._staged.pop(cell, None)
                 self.panel_a._staged_display.pop(cell, None)
                 self.panel_b._staged_display.pop(cell, None)
-            msg = f"되돌리기 — 병합 준비 {len(cells)}개 취소"
+            # 이 준비가 덮어쓴 · 푼 칸은 예전 방향으로 되살린다
+            for (r, c), old in prev:
+                self._staged[r, c] = old
+                display = staging.staged_display_value(self._diff_matrix, r, c, old)
+                self.panel_a._staged_display[r, c] = display
+                self.panel_b._staged_display[r, c] = display
+            cells += [cell for cell, _d in prev if cell not in set(cells)]
+            msg = f"되돌리기 — 병합 준비 {len(entry[1])}개 취소"
         elif kind == "unstage":
             _, pairs = entry
             cells = [cell for cell, _d in pairs]
