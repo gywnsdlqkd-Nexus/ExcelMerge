@@ -282,3 +282,72 @@ def test_key_row_change_keeps_the_same_file_key_column(win, tmp_path):
     assert _wait(lambda: view._key_row == 1 and _compared(view))
     assert view._diff_col_meta[view._key_col] == (1, 2), (view._key_col, view._diff_col_meta)
 
+
+
+# ── 검수 보완 F7: 옛 버전이 남긴 기억 ───────────────────────────────────────────
+
+def _old_prefs(**fields):
+    """옛 버전(v236 이전)이 남긴 prefs — 전역 키 표시(key_prefs_explicit) 없이 쓴다."""
+    prefs_mod._update_prefs(lambda c: c.update(fields))
+
+
+def test_a_stale_global_key_from_an_old_version_is_not_the_default(win, three_sheets, tmp_path):
+    """옛 버전은 키를 바꿀 때마다 전역 key_col 을 덮어썼다 — 그 값이 기억 없는 모든 시트·새 파일의 키가
+    되고(행 대부분 제외), 되돌릴 화면도 없었다. 표시 없는 전역 키는 읽지 않는다."""
+    _old_prefs(key_row=0, key_col=1)
+    assert load_key_prefs() == (0, 0)
+    a, b = three_sheets
+    view = _open(win, a, b)
+    _goto_sheet(view, "Reward")
+    assert view._key_col == 0, "옛 전역 키(B열)로 열렸다"
+    n_a = _xlsx(tmp_path / "n_a.xlsx", {"S": REW_A})
+    n_b = _xlsx(tmp_path / "n_b.xlsx", {"S": REW_B})
+    v2 = _open(win, n_a, n_b)
+    assert v2._key_col == 0
+    prefs_mod.save_key_prefs(0, 1)                     # 이 버전에서 일부러 쓴 전역 키는 따른다
+    assert load_key_prefs() == (0, 1)
+
+
+def test_legacy_key_goes_to_the_first_data_sheet_not_the_last_viewed(win, three_sheets):
+    """원래 사고 순서(Item 에서 ItemID 키 → Reward 로 이동)가 남긴 기억 — 마지막으로 본 Reward 가 아니라
+    첫 데이터 시트 Item 에 잇는다. Reward 는 자기 기본 키로 열린다."""
+    a, b = three_sheets
+    _old_prefs(last_keys={prefs_mod.os.path.abspath(a): [0, 1, "ItemID"],
+                          prefs_mod.os.path.abspath(b): [0, 1, "ItemID"]},
+               last_sheets={prefs_mod.os.path.abspath(a): "Reward",
+                            prefs_mod.os.path.abspath(b): "Reward"})
+    view = _open(win, a, b)
+    assert view._current_sheet == "Reward"
+    assert view._key_col == 0, "옛 기억이 마지막으로 본 시트(외래 키)에 붙었다"
+    assert load_sheet_key2(a, "Reward") is None
+    _goto_sheet(view, "Item")
+    assert view._key_col == 1
+    assert load_sheet_key2(a, "Item") == (0, 1, "ItemID")
+    assert load_last_key(a) is None, "여러 시트 파일의 파일 단위 기억을 옮긴 뒤에도 남겼다"
+
+
+def test_legacy_key_needs_the_named_column_on_that_sheet(win, tmp_path):
+    a = _xlsx(tmp_path / "a.xlsx", {"Reward": REW_A, "Item": ITEM_A})
+    b = _xlsx(tmp_path / "b.xlsx", {"Reward": REW_B, "Item": ITEM_B})
+    save_last_key(a, 0, 2, "Nope")                     # 첫 시트 머리글에 없는 이름
+    view = _open(win, a, b)
+    assert view._current_sheet == "Reward" and view._key_col == 0
+    assert load_sheet_key2(a, "Reward") is None
+
+
+def test_multi_sheet_file_keeps_no_file_level_memory(win, three_sheets):
+    """여러 시트 파일은 파일 단위 기억을 남기지 않는다 — 시트 기억(상한 300)이 먼저 밀려나면 남은 파일
+    기억(상한 50)이 되살아나 다른 시트로 번졌다."""
+    a, b = three_sheets
+    view = _open(win, a, b)
+    _goto_sheet(view, "Item")
+    view._on_key_col_changed(1)
+    assert _wait(lambda: view._key_col == 1 and _compared(view))
+    view._on_columns_exclude_set([2], True)
+    assert load_sheet_key2(a, "Item") == (0, 1, "ItemID")
+    assert load_last_key(a) is None and prefs_mod.load_last_excluded(a) is None
+    # 시트 기억이 모두 밀려난 뒤에도 다른 시트로 번지지 않는다
+    prefs_mod._update_prefs(lambda c: c.update(last_sheet_keys={}, last_sheet_excluded={}))
+    view2 = _open(win, b, a)
+    _goto_sheet(view2, "Reward")
+    assert view2._key_col == 0

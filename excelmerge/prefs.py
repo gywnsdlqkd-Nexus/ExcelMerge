@@ -201,10 +201,21 @@ def _lru_put(c: dict, field: str, key: str, value, cap: int | None = None) -> No
     c[field] = m
 
 
+# 전역 키를 이 버전 이후에 **일부러** 기록했다는 표시. v236 까지의 2파일은 사용자가 어느 시트에서든 키를
+# 바꿀 때마다 전역 key_row/key_col 을 덮어썼다 — 그래서 키를 한 번이라도 바꾼 사용자의 prefs 에는 A1 이 아닌
+# 전역 키가 남아 있고, 지금은 그것을 되돌릴 화면이 없다. 그 값을 기본값으로 계속 쓰면 기억이 없는 모든
+# 시트·새 파일이 엉뚱한 열(ItemID)을 키로 열려 '변경 0개 | ⚠ 행 제외' 가 됐다(검수 보완 F7). 표시가 없는
+# 전역 키는 옛 버전의 부산물로 보고 읽지 않는다(파일에는 그대로 둔다 — 옛 버전으로 돌아가도 같다).
+_KEY_PREFS_MARK = "key_prefs_explicit"
+
+
 def load_key_prefs() -> tuple[int, int]:
     """저장된 (key_row, key_col) 반환. 파일 없음/깨짐/이상값이면 기본값 (0, 0).
-    key_row >= 0, key_col >= -1(-1 = ROW 순서 모드) 만 유효로 인정한다."""
+    key_row >= 0, key_col >= -1(-1 = ROW 순서 모드) 만 유효로 인정한다.
+    옛 버전이 키를 바꿀 때마다 남긴 값(_KEY_PREFS_MARK 없음)은 읽지 않고 기본값이다."""
     c = _read_prefs()
+    if c.get(_KEY_PREFS_MARK) is not True:
+        return _DEFAULT_KEY_ROW, _DEFAULT_KEY_COL
     kr = c.get("key_row", _DEFAULT_KEY_ROW)
     kc = c.get("key_col", _DEFAULT_KEY_COL)
     if isinstance(kr, int) and isinstance(kc, int) and kr >= 0 and kc >= -1:
@@ -218,6 +229,7 @@ def save_key_prefs(key_row: int, key_col: int) -> None:
     def mutate(c):
         c["key_row"] = int(key_row)
         c["key_col"] = int(key_col)
+        c[_KEY_PREFS_MARK] = True
 
     _update_prefs(mutate)
 
@@ -269,6 +281,36 @@ def save_last_key(path: str, key_row: int, key_col: int, key_name: str = "") -> 
         return
     entry = [int(key_row), int(key_col), str(key_name or "")]
     _update_prefs(lambda c: _lru_put(c, "last_keys", os.path.abspath(path), entry))
+
+
+def forget_last_key(path: str) -> None:
+    """파일 단위 키 기억(last_keys)에서 그 파일을 뺀다 — 시트별 기억으로 옮긴 뒤 다시 번지지 않게."""
+    if not path:
+        return
+    key = os.path.abspath(path)
+
+    def mutate(c):
+        m = c.get("last_keys")
+        if not (isinstance(m, dict) and key in m):
+            return False
+        del m[key]
+
+    _update_prefs(mutate)
+
+
+def forget_last_excluded(path: str) -> None:
+    """파일 단위 제외 기억(last_excluded)에서 그 파일을 뺀다(forget_last_key 와 같은 이유)."""
+    if not path:
+        return
+    key = os.path.abspath(path)
+
+    def mutate(c):
+        m = c.get("last_excluded")
+        if not (isinstance(m, dict) and key in m):
+            return False
+        del m[key]
+
+    _update_prefs(mutate)
 
 
 def _sheet_key_id(path: str, sheet) -> str:

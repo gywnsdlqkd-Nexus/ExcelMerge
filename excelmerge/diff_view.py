@@ -24,8 +24,9 @@ from .diff_engine import (column_tags, count_changed_masked, keep_mask, match_co
                           row_change_masks)
 from .loaders import _EXCEL_EXTS, list_sheet_names, clear_values_cache
 from .panels import FilePanel
-from .prefs import (load_key_prefs, load_last_key, save_last_key,
+from .prefs import (load_key_prefs, load_last_key, save_last_key, forget_last_key,
                     load_last_key_name, load_last_excluded, save_last_excluded,
+                    forget_last_excluded,
                     load_sheet_key2, save_sheet_key2, load_sheet_excluded2,
                     save_sheet_excluded2, has_sheet_memory,
                     load_last_sheet, save_last_sheet, add_path_history)
@@ -478,8 +479,7 @@ class DiffView(QWidget):
         self._current_sheet = names[idx] if names else None
         for p in (path_a, path_b):
             if p and os.path.abspath(p) not in self._legacy_targets:
-                self._legacy_targets[os.path.abspath(p)] = (
-                    names[self._default_sheet_index(names, p, "")] if names else None)
+                self._legacy_targets[os.path.abspath(p)] = self._legacy_target_sheet(names)
 
         blocked = self.sheet_tabs.blockSignals(True)
         try:
@@ -522,6 +522,16 @@ class DiffView(QWidget):
             if not n.startswith("!"):
                 return i
         return 0
+
+    @staticmethod
+    def _legacy_target_sheet(names):
+        """옛 파일 단위 기억을 이어 쓸 시트 — '!' 로 시작하지 않는 첫 시트(없으면 첫 시트).
+
+        '마지막으로 본 시트'(last_sheets)로 하면 안 된다. 원래 사고 순서가 'Item 에서 ItemID 키를 잡고
+        Reward 로 옮김' 이라, 옛 기억(ItemID)이 그 열을 외래 키로 가진 Reward 에 영구히 붙었다(검수 보완 F7)."""
+        if not names:
+            return None
+        return next((n for n in names if not n.startswith("!")), names[0])
 
     def _start_sheet_diff(self, path_a, path_b, names):
         """시트 탭이 여럿이고 A/B 두 파일이 모두 있으면, 각 시트의 변경 여부를
@@ -1020,9 +1030,10 @@ class DiffView(QWidget):
         """옛 **파일 단위** 기억(last_keys · last_excluded)을 지금 시트에 이어 쓸까.
 
         파일 단위 기억은 시트를 가리지 않아 한 시트의 키가 다른 시트로 번졌다(검수 실측). 그래서
-        그 파일에 시트별 기억이 하나도 없을 때만, 그리고 그 파일을 처음 열 때 뜨는 시트(시트가 하나면
-        그 시트)에만 이어 쓴다 — 예전에 키를 고른 곳은 대개 그 시트다. 이어 쓰면 그 시트의 기억으로
-        옮겨 두므로(호출부) 한 번만 일어난다."""
+        그 파일에 시트별 기억이 하나도 없을 때만, 그리고 그 파일의 첫 데이터 시트('!' 로 시작하지 않는 첫
+        시트, 시트가 하나면 그 시트)에만 이어 쓴다(_legacy_target_sheet). 키는 그 이름의 열이 그 시트
+        머리글에 있을 때만 이어 쓴다. 이어 쓰면 그 시트의 기억으로 옮기고 여러 시트 파일이면 파일 단위
+        기억을 지우므로(호출부) 한 번만 일어난다."""
         if has_sheet_memory(path, field):
             return False
         if len(self._sheet_names) <= 1:
@@ -1041,11 +1052,23 @@ class DiffView(QWidget):
             if not self._legacy_applies(p, "last_sheet_keys"):
                 continue
             kk = load_last_key(p)
-            if kk is not None:
-                mem = (kk[0], kk[1], load_last_key_name(p) or "")
-                save_sheet_key2(p, sheet, *mem)        # 이 시트의 기억으로 옮긴다(한 번만)
-                return mem
+            if kk is None:
+                continue
+            mem = (kk[0], kk[1], load_last_key_name(p) or "")
+            if len(self._sheet_names) > 1 and mem[2] and not self._header_has(mem[0], mem[2]):
+                continue                 # 그 이름의 열이 이 시트 머리글에 없다 — 다른 시트에서 고른 키
+            save_sheet_key2(p, sheet, *mem)            # 이 시트의 기억으로 옮긴다(한 번만)
+            if len(self._sheet_names) > 1:
+                forget_last_key(p)       # 여러 시트 파일 — 시트 기억이 밀려나도 다시 번지지 않게
+            return mem
         return None
+
+    def _header_has(self, row: int, name: str) -> bool:
+        """row 행(머리글) 어딘가에 name 이 있나 — A·B 어느 쪽이든(앞뒤 공백 무시)."""
+        for d in (self._raw_data["a"], self._raw_data["b"]):
+            if 0 <= row < len(d) and any(str(v).strip() == name for v in d[row]):
+                return True
+        return False
 
     def _remember_key(self):
         """지금 키 위치를 **파일+시트별로** 기억한다(A/B 각각).
@@ -1059,9 +1082,15 @@ class DiffView(QWidget):
         """
         names = self._display_header_names(self._effective_col_meta())
         name = names[self._key_col] if 0 <= self._key_col < len(names) else ""
+        single = len(self._sheet_names) <= 1
         for path in self._memory_paths():
             save_sheet_key2(path, self._current_sheet, self._key_row, self._key_col, name)
-            save_last_key(path, self._key_row, self._key_col, name)
+            if single:
+                save_last_key(path, self._key_row, self._key_col, name)
+            else:
+                # 여러 시트 파일에는 파일 단위 기억을 남기지 않는다 — 시트 기억(상한 300)이 먼저 밀려나면
+                # 남은 파일 기억(상한 50)이 되살아나 다른 시트로 번졌다(검수 보완 F7).
+                forget_last_key(path)
         self._key_mem_name = name
 
     def _apply_remembered_key(self) -> bool:
@@ -1226,9 +1255,13 @@ class DiffView(QWidget):
         ids = self._display_col_ids(self._diff_col_meta)
         keep = [ids[c] if c < len(ids) else ("", c) for c in sorted(self._excluded_cols)]
         # 시트별로 — 파일 단위면 한 시트에서 뺀 열 이름이 다른 시트의 같은 이름 열까지 가렸다(검수 실측).
+        single = len(self._sheet_names) <= 1
         for path in self._memory_paths():
             save_sheet_excluded2(path, self._current_sheet, keep)
-            save_last_excluded(path, keep)
+            if single:
+                save_last_excluded(path, keep)
+            else:
+                forget_last_excluded(path)      # _remember_key 와 같은 이유
 
     def _sheet_excluded_memory(self):
         """지금 시트에 기억한 제외 열 — A 먼저, 없으면 B, 옛 파일 단위 기억은 _legacy_applies 규칙.
@@ -1245,6 +1278,8 @@ class DiffView(QWidget):
             mem = load_last_excluded(p)
             if mem is not None:
                 save_sheet_excluded2(p, sheet, mem)    # 이 시트의 기억으로 옮긴다(한 번만)
+                if len(self._sheet_names) > 1:
+                    forget_last_excluded(p)
                 return mem
         return None
 
