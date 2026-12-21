@@ -202,3 +202,35 @@ def test_without_source_info_equals_text_is_still_text():
     c = etree.Element(_TAG_C)
     _set_cell_value(c, "12", ("s", None))         # 소스가 글자면 글자
     assert c.get("t") == "inlineStr"
+
+
+@pytest.mark.parametrize("src_1904", [True, False])
+def test_dates_move_between_1900_and_1904_date_systems(tmp_path, src_1904):
+    """소스와 대상의 날짜 체계(workbookPr date1904)가 다르면 날짜 일련번호를 1462 만큼 고친다. 그대로 옮기면
+    날짜가 4년 어긋나 저장 검증이 같은 저장의 다른 칸까지 통째로 막았다(검수 보완 2회차 F3). 숫자 칸은 그대로."""
+    from openpyxl.utils.datetime import CALENDAR_MAC_1904
+    when = datetime.datetime(2026, 12, 21)
+
+    def book(path, rows, is_1904):
+        wb = openpyxl.Workbook()
+        if is_1904:
+            wb.epoch = CALENDAR_MAC_1904
+        ws = wb.active
+        ws.title = "Data"
+        ws.append(["ID", "V"])
+        for k, v in rows:
+            ws.append([k, v])
+            if isinstance(v, datetime.datetime):
+                ws.cell(ws.max_row, 2).number_format = "yyyy-mm-dd"
+        wb.save(str(path))
+        return str(path)
+
+    a = book(tmp_path / "a.xlsx", [("k1", when), ("k2", 5), ("k3", DATE)], src_1904)
+    b = book(tmp_path / "b.xlsx", [("k1", "old"), ("k2", "old")], not src_1904)
+    _two_way_save(a, b)
+    wb = openpyxl.load_workbook(b)
+    ws = wb["Data"]
+    rows = {ws.cell(r, 1).value: ws.cell(r, 2) for r in range(2, ws.max_row + 1)}
+    assert rows["k1"].is_date and rows["k1"].value == when
+    assert rows["k3"].is_date and rows["k3"].value == DATE
+    assert (rows["k2"].value, rows["k2"].data_type) == (5, "n")

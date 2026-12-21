@@ -879,7 +879,8 @@ def _write_patches_to_file(
             # 값 종류 — 소스 칸을 읽어 원래 종류 그대로 쓴다. 서식 pre-pass 가 새 행의 소스
             # 좌표를 대상 서식 번호로 바꾸므로 **그 전에** 읽는다.
             patch_kinds, insert_kinds = _prepare_source_kinds(
-                src_path, src_sheet_name, patch_style_src, insert_rows)
+                src_path, src_sheet_name, patch_style_src, insert_rows,
+                target_1904=_workbook_is_1904(zin))
             # 서식 병합 pre-pass — 실패해도 값 병합은 그대로 진행 (내부 try/except).
             patch_styles, new_styles_bytes, insert_rows = _prepare_style_merge(
                 zin, sheet_path, src_path, src_sheet_name,
@@ -1566,8 +1567,63 @@ def _source_cell_kind(c_el):
     return None
 
 
-def _read_source_cell_kinds(src_zip, sheet_name, refs) -> dict:
-    """소스 시트에서 **요청한 좌표만** 값 종류를 읽는다 — {좌표: (종류, 저장값)}."""
+def _workbook_is_1904(zin) -> bool:
+    """통합문서가 1904 날짜 체계(workbookPr date1904)인가. 못 읽으면 False(1900 체계, Excel 기본)."""
+    try:
+        root = etree.fromstring(zin.read("xl/workbook.xml"))
+    except Exception:
+        return False
+    pr = root.find(f"{{{_NS}}}workbookPr")
+    return pr is not None and (pr.get("date1904") or "").strip().lower() in ("1", "true")
+
+
+# 1904 체계의 일련번호 0(1904-01-01)은 1900 체계의 1462 다.
+_DATE1904_DELTA = 1462
+
+
+def _date_style_ids(src_zip) -> set:
+    """cellXfs 번호 가운데 **날짜 서식**인 것 — 날짜 체계가 다른 통합문서로 옮길 때 일련번호를 고칠 칸."""
+    from openpyxl.styles.numbers import BUILTIN_FORMATS, is_date_format
+    try:
+        root = etree.fromstring(src_zip.read("xl/styles.xml"))
+    except Exception:
+        return set()
+    custom = {}
+    nf = root.find(f"{{{_NS}}}numFmts")
+    if nf is not None:
+        for el in nf:
+            try:
+                custom[int(el.get("numFmtId"))] = el.get("formatCode", "")
+            except (TypeError, ValueError):
+                pass
+    out = set()
+    xfs = root.find(f"{{{_NS}}}cellXfs")
+    if xfs is None:
+        return out
+    for i, xf in enumerate(xfs):
+        try:
+            fid = int(xf.get("numFmtId") or 0)
+        except ValueError:
+            continue
+        code = custom.get(fid, BUILTIN_FORMATS.get(fid, ""))
+        if code and is_date_format(code):
+            out.add(i)
+    return out
+
+
+def _shift_date_serial(raw: str, delta: int) -> str | None:
+    try:
+        f = float(raw) + delta
+    except (TypeError, ValueError):
+        return None
+    if f < 0:
+        return None
+    return str(int(f)) if f == int(f) else repr(f)
+
+
+def _read_source_cell_kinds(src_zip, sheet_name, refs, styles_out=None) -> dict:
+    """소스 시트에서 **요청한 좌표만** 값 종류를 읽는다 — {좌표: (종류, 저장값)}.
+    styles_out 을 주면 숫자 칸의 서식 번호(s)를 {좌표: 번호} 로 채운다(날짜 체계 보정용)."""
     wanted = refs if isinstance(refs, (set, frozenset)) else set(refs)
     if not wanted:
         return {}
@@ -1586,10 +1642,16 @@ def _read_source_cell_kinds(src_zip, sheet_name, refs) -> dict:
                         out.pop(ref, None)
                     else:
                         out[ref] = kind
+                        if styles_out is not None and kind[0] == "n":
+                            try:
+                                styles_out[ref] = int(c_el.get("s") or 0)
+                            except ValueError:
+                                pass
     return out
 
 
-def _prepare_source_kinds(src_path, src_sheet_name, patch_style_src, insert_rows):
+def _prepare_source_kinds(src_path, src_sheet_name, patch_style_src, insert_rows,
+                          target_1904: bool = False):
     """덮어쓸 칸·새 행 칸마다 **소스 칸의 값 종류** — 병합이 값의 종류를 바꾸지 않게 한다.
 
     병합 값은 화면에 보이는 글자로 넘어온다. 그 글자만 보고 종류를 다시 짐작하면 날짜는
@@ -1599,6 +1661,9 @@ def _prepare_source_kinds(src_path, src_sheet_name, patch_style_src, insert_rows
 
     반환: (patch_kinds {대상 좌표: 종류}, insert_kinds [새 행마다 {열: 종류}]).
     소스를 못 읽으면(CSV·JSON·시트 없음) 빈 결과 — 그 칸은 글자로 짐작하되 수식으로는 쓰지 않는다.
+
+    소스와 대상의 날짜 체계(1900 / 1904, target_1904)가 다르면 날짜 서식 칸의 일련번호를 1462 만큼 고친다.
+    그대로 옮기면 날짜가 4년 어긋나 저장 검증이 같은 저장의 다른 칸까지 통째로 막았다(검수 보완 2회차 F3).
     """
     patch_kinds: dict = {}
     insert_kinds = [{} for _ in (insert_rows or ())]
@@ -1633,7 +1698,21 @@ def _prepare_source_kinds(src_path, src_sheet_name, patch_style_src, insert_rows
             continue
         try:
             with zipfile.ZipFile(path, "r") as src_zin:
-                kinds = _read_source_cell_kinds(src_zin, sheet, refs)
+                styles: dict = {}
+                kinds = _read_source_cell_kinds(src_zin, sheet, refs, styles)
+                src_1904 = _workbook_is_1904(src_zin)
+                if src_1904 != bool(target_1904) and styles:
+                    delta = _DATE1904_DELTA if src_1904 else -_DATE1904_DELTA
+                    dates = _date_style_ids(src_zin)
+                    for ref, sid in styles.items():
+                        if sid in dates:
+                            fixed = _shift_date_serial(kinds[ref][1], delta)
+                            # 옮길 수 없는 날짜(1904 체계에 없는 1900~1903년)는 종류를 모른 채로 —
+                            # 글자로 쓴다(값은 잃지 않는다).
+                            if fixed is None:
+                                kinds.pop(ref, None)
+                            else:
+                                kinds[ref] = ("n", fixed)
         except Exception:
             log.warning("소스 칸 종류를 읽지 못했습니다(글자로 짐작해 씁니다): %s",
                         path, exc_info=True)
