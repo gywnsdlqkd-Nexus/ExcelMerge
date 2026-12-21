@@ -66,8 +66,8 @@ def match_columns3(left: list, base: list, right: list, key_row: int = 0) -> lis
     합친다. 한쪽에만 생긴 열은 그 파일에서의 제자리(다음 기준 열 바로 앞)에 끼운다. 양쪽이
     **같은 자리에 같은 이름의 열**을 새로 만들었으면 하나로 합친다(두 번 보이지 않게).
     """
-    bl = match_columns(base, left, key_row)
-    br = match_columns(base, right, key_row)
+    bl = match_columns(base, left, key_row, unnamed_tail=False)
+    br = match_columns(base, right, key_row, unnamed_tail=False)
     if bl is None or br is None:
         return None
     kr = key_row if (key_row and key_row > 0) else 0
@@ -118,8 +118,9 @@ def match_columns3(left: list, base: list, right: list, key_row: int = 0) -> lis
 def _unnamed_tail(left: list, base: list, right: list, kr: int) -> list:
     """이름 있는 헤더 오른쪽의 **이름 없는 열**(값만 있는 꼬리 열)을 위치로 짝지어 덧붙인다.
 
-    match_columns 는 꼬리의 빈 헤더를 열로 보지 않는다. 2파일은 그래도 괜찮다 — 고른 칸만
-    덧쓰므로 비교에서 빠진 열은 대상 파일에 그대로 남는다. 3파일 저장은 '가운데 원본에서
+    3파일은 match_columns 를 unnamed_tail=False 로 불러 꼬리의 빈 헤더를 열로 보지 않고, 세 파일을
+    함께 보고 여기서 붙인다(2파일은 match_columns 가 직접 붙인다 — 안 보이면 차이를 못 본다).
+    3파일 저장은 '가운데 원본에서
     다시 만든다' 라 비교에서 빠진 열의 양쪽 수정이 **기준값으로 되돌아간다**(검토 실측: 이름
     없는 메모 열의 theirs·yours 수정이 둘 다 사라짐). 그래서 보이게 한다 — 이름 있는 마지막
     열 다음부터 k 번째 열끼리 짝짓는다.

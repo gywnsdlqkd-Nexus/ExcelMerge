@@ -120,7 +120,8 @@ def column_tags(names) -> list:
     return out
 
 
-def match_columns(a_data: list, b_data: list, key_row: int = 0) -> list | None:
+def match_columns(a_data: list, b_data: list, key_row: int = 0,
+                  unnamed_tail: bool = True) -> list | None:
     """헤더 이름으로 열을 맞춘 col_meta. 이름으로 맞출 수 없으면 None(= 위치 기준).
 
     **왜 필요한가.** 행은 키로 맞추면서 열은 번호로만 비교했다. 그래서 누가 B 중간에
@@ -149,6 +150,13 @@ def match_columns(a_data: list, b_data: list, key_row: int = 0) -> list | None:
     중복 이름 사이에 같은 이름이 **끼어들면** 그 오른쪽 착은 한 칸씩 밀려 짝이 틀린다
     (A: #a #b / B: #a #새것 #b → A의 2번째가 B의 '#새것' 에 붙는다). 다만 위치 기준은 같은
     어긋남을 저지르면서 **그 오른쪽의 멀줦한 열까지 전부** 밀린다. 더 나빠지지 않는다.
+
+    **이름 없는 꼬리 열.** 헤더 행 꼬리의 빈 칸은 이름이 없어 짝지을 수 없지만, 그 아래에
+    값이 있으면 열이다. 예전엔 통째로 떼어 비교에서 빠졌다 — 1행이 제목 한 칸뿐인 매뉴얼
+    시트는 A열만 남아 '변경 0개'로 보였다(검수 실측). unnamed_tail(기본)이면 이름 있는 마지막
+    열 다음부터 k 번째 열끼리 위치로 짝지어 맨 뒤에 붙인다(양쪽 다 그 자리를 가진다 — 값이
+    없는 쪽도 빈 칸으로 쓸 수 있다). 값이 하나도 없는 꼬리는 열이 아니다.
+    3파일(match_columns3)은 세 파일을 함께 보고 꼬리를 따로 붙이므로 끈다.
     """
     kr = key_row if (key_row and key_row > 0) else 0
     if not a_data or not b_data or kr >= len(a_data) or kr >= len(b_data):
@@ -190,7 +198,27 @@ def match_columns(a_data: list, b_data: list, key_row: int = 0) -> list | None:
         col_meta.append((i, b_index.get(n)))
     for bn in tail:
         col_meta.append((None, b_index[bn]))
+    if unnamed_tail:
+        na, nb = len(a_keys), len(b_keys)
+        extra = max(_last_value_col(a_data, na) - na + 1,
+                    _last_value_col(b_data, nb) - nb + 1, 0)
+        col_meta.extend((na + k, nb + k) for k in range(extra))
     return col_meta
+
+
+def _last_value_col(data: list, start: int) -> int:
+    """start 열부터 오른쪽에서 값이 있는 마지막 열 번호. 없으면 start - 1.
+
+    행 길이가 아니라 **값**으로 본다 — 읽기가 빈 칸으로 행을 채워 두어도 값 없는 꼬리는
+    열이 아니다. 행마다 오른쪽 끝에서 지금까지 찾은 자리까지만 훑는다."""
+    best = start - 1
+    for row in data:
+        for c in range(len(row) - 1, best, -1):
+            v = row[c]
+            if v is not None and v != "":
+                best = c
+                break
+    return best
 
 
 def usable_col_meta(col_meta: list | None, key_col: int) -> list | None:

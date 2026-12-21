@@ -187,15 +187,16 @@ def _update_prefs(mutate) -> None:
         log.debug("prefs 갱신 실패", exc_info=True)
 
 
-def _lru_put(c: dict, field: str, key: str, value) -> None:
+def _lru_put(c: dict, field: str, key: str, value, cap: int | None = None) -> None:
     """파일별 기억(간단 LRU): key 를 맨 뒤로 다시 넣고 상한을 넘는 오래된 항목을 뺀다."""
+    cap = _LAST_SHEETS_MAX if cap is None else cap
     m = c.get(field)
     if not isinstance(m, dict):
         m = {}
     m.pop(key, None)                      # 재삽입으로 최근 항목을 뒤로
     m[key] = value
-    if len(m) > _LAST_SHEETS_MAX:
-        for k in list(m.keys())[: len(m) - _LAST_SHEETS_MAX]:
+    if len(m) > cap:
+        for k in list(m.keys())[: len(m) - cap]:
             del m[k]
     c[field] = m
 
@@ -300,6 +301,73 @@ def save_sheet_key(path: str, sheet, key_row: int, key_col: int, key_name: str =
     _update_prefs(lambda c: _lru_put(c, "sheet_keys", _sheet_key_id(path, sheet), entry))
 
 
+# ── 2파일 시트별 기억(키 · 검사 제외 열) ──────────────────────────────────────
+# 2파일도 키와 검사 제외 열을 **파일+시트** 단위로 기억한다. 파일 단위(last_keys · last_excluded)는
+# 시트를 가리지 않아 한 시트에서 고른 키(ItemID)가 그 열을 외래 키로 가진 다른 시트의 키가 됐고
+# (중복 키로 행 대부분이 빠져 '변경 0개'), 제외 열도 다른 시트의 같은 이름 열을 가렸다(검수 실측).
+# 3파일 기억(sheet_keys)과는 따로 둔다 — 3파일 열 번호는 가운데 파일 기준이라 뜻이 다르다.
+_SHEET_MEMORY_MAX = 300   # 시트 단위라 파일 단위(50)보다 넉넉히
+
+
+def _sheet_prefix(path: str) -> str:
+    return os.path.abspath(path) + "|"
+
+
+def has_sheet_memory(path: str, field: str) -> bool:
+    """그 파일의 어느 시트든 2파일 시트별 기억(field)이 있나 — 옛 파일 단위 기억을 이어 쓸지 가린다."""
+    if not path:
+        return False
+    m = _read_prefs().get(field)
+    if not isinstance(m, dict):
+        return False
+    pre = _sheet_prefix(path)
+    return any(isinstance(k, str) and k.startswith(pre) for k in m)
+
+
+def load_sheet_key2(path: str, sheet):
+    """2파일이 그 파일의 그 시트에서 고른 (key_row, key_col, 헤더이름). 없으면 None."""
+    if not path:
+        return None
+    m = _read_prefs().get("last_sheet_keys")
+    if isinstance(m, dict):
+        v = m.get(_sheet_key_id(path, sheet))
+        if (isinstance(v, list) and len(v) == 3 and all(isinstance(x, int) for x in v[:2])
+                and v[0] >= 0 and v[1] >= -1 and isinstance(v[2], str)):
+            return (v[0], v[1], v[2])
+    return None
+
+
+def save_sheet_key2(path: str, sheet, key_row: int, key_col: int, key_name: str = "") -> None:
+    """2파일 시트별 키 기억(간단 LRU). 실패는 조용히 무시."""
+    if not path:
+        return
+    entry = [int(key_row), int(key_col), str(key_name or "")]
+    _update_prefs(lambda c: _lru_put(c, "last_sheet_keys", _sheet_key_id(path, sheet), entry,
+                                     _SHEET_MEMORY_MAX))
+
+
+def load_sheet_excluded2(path: str, sheet):
+    """2파일이 그 파일의 그 시트에서 지정한 검사 제외 열. 없으면 None(빈 목록 = 전부 해제한 선택).
+    모양은 load_last_excluded 와 같다."""
+    if not path:
+        return None
+    m = _read_prefs().get("last_sheet_excluded")
+    if isinstance(m, dict):
+        return _parse_excluded(m.get(_sheet_key_id(path, sheet)))
+    return None
+
+
+def save_sheet_excluded2(path: str, sheet, cols) -> None:
+    """2파일 시트별 제외 열 기억(간단 LRU). 모양은 save_last_excluded 와 같다."""
+    if not path:
+        return
+    vals = _excluded_values(cols)
+    if vals is None:
+        return
+    _update_prefs(lambda c: _lru_put(c, "last_sheet_excluded", _sheet_key_id(path, sheet), vals,
+                                     _SHEET_MEMORY_MAX))
+
+
 def load_last_excluded(path: str):
     """그 파일에서 사용자가 마지막으로 지정한 '검사 제외 열' 목록. 없으면 None.
 
@@ -321,19 +389,24 @@ def load_last_excluded(path: str):
         return None
     m = _read_prefs().get("last_excluded")
     if isinstance(m, dict):
-        v = m.get(os.path.abspath(path))
-        if isinstance(v, list):
-            if v and all(_is_col_no(x) for x in v):
-                return sorted(set(v))                # 아주 옛 형식 — 화면 열 번호
-            out = []
-            for x in v:
-                if x == "":
-                    continue                         # 빈 이름 — 찾을 수 없다
-                ident = _excluded_ident(x)
-                if ident is None:
-                    return None
-                out.append(x if isinstance(x, str) else ident)
-            return out
+        return _parse_excluded(m.get(os.path.abspath(path)))
+    return None
+
+
+def _parse_excluded(v):
+    """저장된 제외 기억 한 항목 → load_last_excluded 가 돌려주는 모양. 알아볼 수 없으면 None."""
+    if isinstance(v, list):
+        if v and all(_is_col_no(x) for x in v):
+            return sorted(set(v))                # 아주 옛 형식 — 화면 열 번호
+        out = []
+        for x in v:
+            if x == "":
+                continue                         # 빈 이름 — 찾을 수 없다
+            ident = _excluded_ident(x)
+            if ident is None:
+                return None
+            out.append(x if isinstance(x, str) else ident)
+        return out
     return None
 
 
@@ -369,20 +442,26 @@ def save_last_excluded(path: str, cols) -> None:
     """
     if not path:
         return
+    vals = _excluded_values(cols)
+    if vals is None:
+        return
+    _update_prefs(lambda c: _lru_put(c, "last_excluded", os.path.abspath(path), vals))
+
+
+def _excluded_values(cols):
+    """제외 열 목록 → 저장할 모양(save_last_excluded 참조). 알아볼 수 없는 칸이 섞이면 None."""
     cols = list(cols)
     if cols and all(isinstance(c, int) and not isinstance(c, bool) for c in cols):
-        vals = sorted({c for c in cols if c >= 0})
-    else:
-        ids = set()
-        for c in cols:
-            if c == "":
-                continue                             # 빈 이름 — 찾을 수 없다
-            ident = _excluded_ident(c)
-            if ident is None:
-                return
-            ids.add(ident)
-        vals = [n if (n and k == 0) else [n, k] for n, k in sorted(ids)]
-    _update_prefs(lambda c: _lru_put(c, "last_excluded", os.path.abspath(path), vals))
+        return sorted({c for c in cols if c >= 0})
+    ids = set()
+    for c in cols:
+        if c == "":
+            continue                             # 빈 이름 — 찾을 수 없다
+        ident = _excluded_ident(c)
+        if ident is None:
+            return None
+        ids.add(ident)
+    return [n if (n and k == 0) else [n, k] for n, k in sorted(ids)]
 
 
 def load_last_sheet(path: str):

@@ -24,8 +24,10 @@ from .diff_engine import (column_tags, count_changed_masked, keep_mask, match_co
                           row_change_masks)
 from .loaders import _EXCEL_EXTS, list_sheet_names, clear_values_cache
 from .panels import FilePanel
-from .prefs import (load_key_prefs, save_key_prefs, load_last_key, save_last_key,
+from .prefs import (load_key_prefs, load_last_key, save_last_key,
                     load_last_key_name, load_last_excluded, save_last_excluded,
+                    load_sheet_key2, save_sheet_key2, load_sheet_excluded2,
+                    save_sheet_excluded2, has_sheet_memory,
                     load_last_sheet, save_last_sheet, add_path_history)
 from .theme import APP_QSS, DIFF_COLORS, ui_font, ext_tab_icon
 from . import staging
@@ -108,6 +110,10 @@ class DiffView(QWidget):
         self._raw_col_match: list | None = None
         self._sheet_names: list[str] = []       # 현재 시트 탭에 표시 중인 이름 목록(A∪B)
         self._current_sheet: str | None = None  # 현재 비교/미리보기 중인 시트 이름
+        # 옛 파일 단위 기억(키·제외)을 이어 쓸 시트 — 파일 경로 → 그 파일을 처음 열 때 뜨는 시트.
+        # 처음 본 순간에 정해 둔다(시트를 옮기면 마지막 시트 기억이 바뀌어 기억이 따라 번진다).
+        self._legacy_targets: dict = {}
+        self._key_mem_name = ""                 # 이 시트 키 기억의 헤더 이름(_apply_remembered_key)
 
         self._build_ui()
         # 로드한 앵커를 두 패널에 반영(헤더 아이콘/하이라이트). 실제 매칭은 로드 후 compute_diff.
@@ -399,6 +405,10 @@ class DiffView(QWidget):
 
         self._sheet_names = names
         self._current_sheet = names[idx] if names else None
+        for p in (path_a, path_b):
+            if p and os.path.abspath(p) not in self._legacy_targets:
+                self._legacy_targets[os.path.abspath(p)] = (
+                    names[self._default_sheet_index(names, p, "")] if names else None)
 
         blocked = self.sheet_tabs.blockSignals(True)
         try:
@@ -782,39 +792,80 @@ class DiffView(QWidget):
 
     # ── 키 열 변경 ────────────────────────────────────────────────────────────
 
+    def _memory_paths(self) -> list:
+        return [p for p in (self.panel_a.get_path(), self.panel_b.get_path()) if p]
+
+    def _legacy_applies(self, path: str, field: str) -> bool:
+        """옛 **파일 단위** 기억(last_keys · last_excluded)을 지금 시트에 이어 쓸까.
+
+        파일 단위 기억은 시트를 가리지 않아 한 시트의 키가 다른 시트로 번졌다(검수 실측). 그래서
+        그 파일에 시트별 기억이 하나도 없을 때만, 그리고 그 파일을 처음 열 때 뜨는 시트(시트가 하나면
+        그 시트)에만 이어 쓴다 — 예전에 키를 고른 곳은 대개 그 시트다. 이어 쓰면 그 시트의 기억으로
+        옮겨 두므로(호출부) 한 번만 일어난다."""
+        if has_sheet_memory(path, field):
+            return False
+        if len(self._sheet_names) <= 1:
+            return True
+        return self._current_sheet == self._legacy_targets.get(os.path.abspath(path))
+
+    def _sheet_key_memory(self):
+        """지금 시트에 기억한 키 (행, 열, 헤더 이름) — A 파일 먼저, 없으면 B. 없으면 None."""
+        sheet = self._current_sheet
+        paths = self._memory_paths()
+        for p in paths:
+            mem = load_sheet_key2(p, sheet)
+            if mem is not None:
+                return mem
+        for p in paths:
+            if not self._legacy_applies(p, "last_sheet_keys"):
+                continue
+            kk = load_last_key(p)
+            if kk is not None:
+                mem = (kk[0], kk[1], load_last_key_name(p) or "")
+                save_sheet_key2(p, sheet, *mem)        # 이 시트의 기억으로 옮긴다(한 번만)
+                return mem
+        return None
+
     def _remember_key(self):
-        """지금 키 위치를 **파일별로** 기억한다(A/B 각각).
+        """지금 키 위치를 **파일+시트별로** 기억한다(A/B 각각).
 
         키는 오래도록 전역 하나였다 — 한 파일에서 B열을 키로 잡으면 그 뒤 모든 파일이
-        B열로 비교돼, B가 키가 아닌 파일에서 중복 키로 수천 행이 조용히 빠졌다.
+        B열로 비교돼, B가 키가 아닌 파일에서 중복 키로 수천 행이 조용히 빠졌다. 파일 단위로
+        바꾼 뒤에도 같은 일이 시트 사이에서 일어났다 — 한 시트의 키(ItemID)가 그 열을 외래 키로
+        가진 다른 시트의 키가 됐다(검수 실측). 그래서 시트별로 기억한다.
+        파일 단위 기억(last_keys)도 함께 남긴다 — 3파일이 시트 하나뿐인 파일에서 읽는다.
         사용자가 직접 바꾼 경우에만 기록한다(범위 초과 자동 리셋은 기록하지 않는다).
         """
-        names = self._display_header_names(self._diff_col_meta)
+        names = self._display_header_names(self._effective_col_meta())
         name = names[self._key_col] if 0 <= self._key_col < len(names) else ""
-        for panel in (self.panel_a, self.panel_b):
-            path = panel.get_path()
-            if path:
-                save_last_key(path, self._key_row, self._key_col, name)
+        for path in self._memory_paths():
+            save_sheet_key2(path, self._current_sheet, self._key_row, self._key_col, name)
+            save_last_key(path, self._key_row, self._key_col, name)
+        self._key_mem_name = name
 
     def _apply_remembered_key(self) -> bool:
-        """이 파일에 기억된 키가 있으면 적용한다. 적용했으면 True.
+        """이 시트에 기억된 키를 적용한다 — 없으면 전역 기본 키. 키가 바뀌었으면 True.
 
         A/B 중 먼저 기억이 있는 쪽을 따른다 — 같은 이름의 두 빌드를 비교하는 것이
-        보통이라 둘의 기억은 대개 같다.
+        보통이라 둘의 기억은 대개 같다. 기억이 없는 시트는 **앞 시트의 키를 물려받지 않는다**
+        (그 열이 외래 키인 시트에서 행 대부분이 빠졌다).
         """
-        for panel in (self.panel_a, self.panel_b):
-            remembered = load_last_key(panel.get_path())
-            if remembered is None:
-                continue
-            row, col = remembered
-            if (row, col) == (self._key_row, self._key_col):
-                return False
-            self._key_row, self._key_col = row, col
-            for p in (self.panel_a, self.panel_b):
-                p.table.set_key_row(row)
-                p.table.set_key_col(col)
-            return True
-        return False
+        mem = self._sheet_key_memory()
+        self._key_mem_name = mem[2] if mem else ""
+        here = (*self._memory_paths(), self._current_sheet)
+        last, self._key_ctx = getattr(self, "_key_ctx", None), here
+        if mem is None and (last is None or last == here):
+            # 같은 시트를 다시 읽는 것(F5·저장 뒤 다시 비교)이면 지금 키 그대로 — 처음 읽는 것이면
+            # 지금 키가 곧 전역 기본(생성 때 읽음)이다. 다른 시트·파일로 왔을 때만 기본으로 되돌린다.
+            return False
+        row, col = (mem[0], mem[1]) if mem else load_key_prefs()
+        if (row, col) == (self._key_row, self._key_col):
+            return False
+        self._key_row, self._key_col = row, col
+        for p in (self.panel_a, self.panel_b):
+            p.table.set_key_row(row)
+            p.table.set_key_col(col)
+        return True
 
     def _key_anchor_label(self) -> str:
         """상태바에 쓸 키 위치 — 열을 맞춘 비교에서는 두 파일의 키 열 번호가 다르다.
@@ -872,22 +923,18 @@ class DiffView(QWidget):
         한쪽에만 있는 열로는 옮기지 않는다 — 키가 될 수 없다.
         """
         names = self._display_header_names(self._raw_col_match)
-        if not names:
+        want = self._key_mem_name          # 이 시트의 키 기억(_apply_remembered_key 가 읽어 둠)
+        if not names or not want or self._key_col < 0:
             return False
-        for panel in (self.panel_a, self.panel_b):
-            want = load_last_key_name(panel.get_path())
-            if not want:
+        for c, n in enumerate(names):
+            if n != want or c == self._key_col:
                 continue
-            for c, n in enumerate(names):
-                if n != want or c == self._key_col:
-                    continue
-                if self._raw_col_match and None in self._raw_col_match[c]:
-                    continue                 # 한쪽에만 있는 열 — 키가 될 수 없다
-                self._key_col = c
-                for p in (self.panel_a, self.panel_b):
-                    p.table.set_key_col(c)
-                return True
-            return False
+            if self._raw_col_match and None in self._raw_col_match[c]:
+                continue                 # 한쪽에만 있는 열 — 키가 될 수 없다
+            self._key_col = c
+            for p in (self.panel_a, self.panel_b):
+                p.table.set_key_col(c)
+            return True
         return False
 
     def _display_header_names(self, col_meta=None) -> list:
@@ -943,7 +990,7 @@ class DiffView(QWidget):
         return usable_col_meta(self._raw_col_match, self._key_col)
 
     def _remember_excluded(self):
-        """지금 검사 제외 열을 **파일별로** 기억한다(A/B 각각).
+        """지금 검사 제외 열을 **파일+시트별로** 기억한다(A/B 각각).
 
         어떤 열을 안 볼지는 그 테이블의 성질이지 그때의 기분이 아니다 — 주석 열·현지화
         열은 늘 같은 것을 뺀다. 그런데 제외는 비교할 때마다 초기화돼서, 파일을 열 때마다
@@ -957,13 +1004,31 @@ class DiffView(QWidget):
         """
         ids = self._display_col_ids(self._diff_col_meta)
         keep = [ids[c] if c < len(ids) else ("", c) for c in sorted(self._excluded_cols)]
-        for panel in (self.panel_a, self.panel_b):
-            path = panel.get_path()
-            if path:
-                save_last_excluded(path, keep)
+        # 시트별로 — 파일 단위면 한 시트에서 뺀 열 이름이 다른 시트의 같은 이름 열까지 가렸다(검수 실측).
+        for path in self._memory_paths():
+            save_sheet_excluded2(path, self._current_sheet, keep)
+            save_last_excluded(path, keep)
+
+    def _sheet_excluded_memory(self):
+        """지금 시트에 기억한 제외 열 — A 먼저, 없으면 B, 옛 파일 단위 기억은 _legacy_applies 규칙.
+        없으면 None([] 는 '전부 해제' 라는 선택)."""
+        sheet = self._current_sheet
+        paths = self._memory_paths()
+        for p in paths:
+            mem = load_sheet_excluded2(p, sheet)
+            if mem is not None:
+                return mem
+        for p in paths:
+            if not self._legacy_applies(p, "last_sheet_excluded"):
+                continue
+            mem = load_last_excluded(p)
+            if mem is not None:
+                save_sheet_excluded2(p, sheet, mem)    # 이 시트의 기억으로 옮긴다(한 번만)
+                return mem
+        return None
 
     def _apply_remembered_excluded(self, ncols: int = 0) -> bool:
-        """이 파일에 기억된 제외 열을 적용한다. 하나라도 적용했으면 True.
+        """이 시트에 기억된 제외 열을 적용한다. 하나라도 적용했으면 True.
 
         A/B 중 먼저 기억이 있는 쪽을 따른다(_apply_remembered_key 와 같은 규칙 —
         보통 같은 이름의 두 빌드라 둘의 기억은 대개 같다).
@@ -982,23 +1047,21 @@ class DiffView(QWidget):
         ids = self._display_col_ids(meta, ncols)
         where = {ident: c for c, ident in enumerate(ids)}
         width = len(meta) if meta else ncols
-        for panel in (self.panel_a, self.panel_b):
-            remembered = load_last_excluded(panel.get_path())
-            if remembered is None:          # [] 는 "전부 해제" 라는 선택이다
-                continue
-            if remembered and all(isinstance(x, int) for x in remembered):
-                # 아주 옛 형식 — 화면 열 번호
-                cols = [c for c in remembered if not width or c < width]
-            else:
-                idents = ((x, 0) if isinstance(x, str) else tuple(x) for x in remembered)
-                cols = [where[i] for i in idents if i in where]
-            cols = staging.excludable_cols(cols, self._key_col, set())
-            self._excluded_cols.clear()
-            self._excluded_cols.update(cols)
-            for p in (self.panel_a, self.panel_b):
-                p.table.set_excluded_cols(self._excluded_cols)
-            return bool(cols)
-        return False
+        remembered = self._sheet_excluded_memory()
+        if remembered is None:              # [] 는 "전부 해제" 라는 선택이다
+            return False
+        if remembered and all(isinstance(x, int) for x in remembered):
+            # 아주 옛 형식 — 화면 열 번호
+            cols = [c for c in remembered if not width or c < width]
+        else:
+            idents = ((x, 0) if isinstance(x, str) else tuple(x) for x in remembered)
+            cols = [where[i] for i in idents if i in where]
+        cols = staging.excludable_cols(cols, self._key_col, set())
+        self._excluded_cols.clear()
+        self._excluded_cols.update(cols)
+        for p in (self.panel_a, self.panel_b):
+            p.table.set_excluded_cols(self._excluded_cols)
+        return bool(cols)
 
     def _on_key_col_changed(self, col: int):
         if col == self._key_col:
@@ -1016,8 +1079,9 @@ class DiffView(QWidget):
         self._key_col = col
         self.panel_a.table.set_key_col(col)
         self.panel_b.table.set_key_col(col)
-        save_key_prefs(self._key_row, self._key_col)   # 사용자 조작 → 전역 기본값
-        self._remember_key()                           # 이 파일엔 이 키를 기억
+        # 전역 기본값은 고치지 않는다 — 고치면 기억이 없는 다른 시트·파일이 이 키로 열려, 시트별로
+        # 기억하는 뜻이 사라진다(검수 실측: Item 시트의 ItemID 키가 Reward 시트로 번짐).
+        self._remember_key()                           # 이 파일의 이 시트엔 이 키를 기억
         if self._raw_data["a"] or self._raw_data["b"]:
             self._recompute_diff()
 
@@ -1027,10 +1091,40 @@ class DiffView(QWidget):
         self._key_row = row
         self.panel_a.table.set_key_row(row)
         self.panel_b.table.set_key_row(row)
-        save_key_prefs(self._key_row, self._key_col)   # 사용자 조작 → 전역 기본값
-        self._remember_key()                           # 이 파일엔 이 키를 기억
+        # 열 매칭은 헤더 행 이름으로 하므로 키 행이 바뀌면 다시 맞춘다 — 예전엔 옛 헤더 행 기준
+        # 매칭이 남아 같은 열이 'A 전용 + B 전용' 두 열로 갈라졌다(F5 해야 맞았다, 검수 실측).
+        if self._raw_data["a"] or self._raw_data["b"]:
+            old = self._raw_col_match
+            self._raw_col_match = match_columns(self._raw_data["a"], self._raw_data["b"], row)
+            self._follow_key_col(old, self._raw_col_match)
+        self._remember_key()                           # 이 파일의 이 시트엔 이 키를 기억
         if self._raw_data["a"] or self._raw_data["b"]:
             self._recompute_diff()
+
+    def _follow_key_col(self, old_cm, new_cm):
+        """열 매칭이 바뀐 뒤에도 **같은 파일 열**을 키로 둔다(화면 열 번호는 매칭에 따라 바뀐다).
+        옛 화면 열의 (A 열, B 열)을 새 매칭에서 찾는다 — 둘 다 같은 열, 없으면 A 열, 없으면 B 열."""
+        kc = self._key_col
+        if kc < 0:
+            return
+        if old_cm:
+            if not (0 <= kc < len(old_cm)):
+                return
+            a_col, b_col = old_cm[kc]
+        else:
+            a_col = b_col = kc
+        if new_cm:
+            want = next((c for c, t in enumerate(new_cm) if t == (a_col, b_col)), None)
+            if want is None and a_col is not None:
+                want = next((c for c, t in enumerate(new_cm) if t[0] == a_col), None)
+            if want is None and b_col is not None:
+                want = next((c for c, t in enumerate(new_cm) if t[1] == b_col), None)
+        else:
+            want = a_col if a_col is not None else b_col
+        if want is not None and want != kc:
+            self._key_col = want
+            for p in (self.panel_a, self.panel_b):
+                p.table.set_key_col(want)
 
     def _recompute_diff(self):
         self._merged_cells.clear()   # 제자리 비우기 — 선언부 주석 참조
