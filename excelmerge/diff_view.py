@@ -29,6 +29,7 @@ from .prefs import (load_key_prefs, save_key_prefs, load_last_key, save_last_key
                     load_last_sheet, save_last_sheet, add_path_history)
 from .theme import APP_QSS, DIFF_COLORS, ui_font, ext_tab_icon
 from . import staging
+from .merge_build import expand_whole_rows, whole_row_unstage
 from .constants import STATUS_SAME, DIR_A2B, DIR_B2A
 from .compare_toolbar import build_find_box, add_legend, make_find_matcher
 from .widgets import (
@@ -1465,6 +1466,9 @@ class DiffView(QWidget):
         if not cells:
             QMessageBox.information(self, "알림", "선택한 셀 중 변경된 셀이 없습니다.")
             return
+        # 한쪽에만 있는 행은 행째로(반쪽 행 방지) — 규칙은 merge_build.expand_whole_rows.
+        cells = expand_whole_rows(direction, self._diff_matrix, self._diff_row_meta or [],
+                                  cells, self._diff_col_meta)
 
         # 대상 파일에 없는 열(한쪽에만 있는 열)은 준비하지 않는다. 쓰려면 열을 새로
         # 끼워야 하는데, 열 삽입은 그 오른쪽 모든 셀 참조·수식·서식을 밀어서 행 삽입과는
@@ -1520,6 +1524,7 @@ class DiffView(QWidget):
             | self.panel_b.table.get_selected_cells()
         )
         removed = {c for c in cells if c in self._staged}
+        removed = whole_row_unstage(self._diff_row_meta or [], removed, self._staged)
         if not removed:
             QMessageBox.information(self, "알림", "선택한 셀 중 병합 준비된 셀이 없습니다.")
             return

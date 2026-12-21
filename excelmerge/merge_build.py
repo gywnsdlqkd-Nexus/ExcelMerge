@@ -4,8 +4,64 @@ Qt/파일 접근이 없어 단위테스트가 쉽다. 기존엔 StagedMergeWorke
 두 블록이 거의 동일하게 반복됐는데, direction 파라미터로 통합했다.
 파일 쓰기(빈열 승격·XML 패치)는 여전히 xlsx_writer가 담당한다(여기선 '무엇을 쓸지'만 계산).
 """
-from .constants import DIR_A2B
+from .constants import DIR_A2B, STATUS_SAME
 from .xlsx_writer import _cell_ref
+
+
+def _one_side_row(direction: str, row_meta, r: int):
+    """그 행이 한쪽에만 있으면 'insert'(대상에 없음) / 'remove'(소스에 없음), 아니면 None."""
+    a_orig, b_orig = row_meta[r] if r < len(row_meta) else (None, None)
+    tgt, src = (b_orig, a_orig) if direction == DIR_A2B else (a_orig, b_orig)
+    if tgt is None and src is not None:
+        return "insert"
+    if src is None and tgt is not None:
+        return "remove"
+    return None
+
+
+def expand_whole_rows(direction: str, diff_matrix: list, row_meta: list, cells,
+                      col_meta: list | None = None) -> set:
+    """2파일 — **한쪽에만 있는 행**의 칸을 하나라도 고르면 그 행의 바뀐 칸 전부를 함께 고른다.
+
+    · 대상 파일에 없는 행(소스에만 있음) — 칸 하나·열 머리글로 고른 칸만 새 행으로 붙이면 키
+      없는 반쪽 행이 생겼다(검수 2026-12-21). 3파일과 같이 **행째로** 가져온다(ExcelMerge.md
+      '받는 파일에 없는 행은 칸 하나만 골라도 행째로'). 대상에 없는 열은 쓸 자리가 없어 뺀다.
+    · 소스에 없는 행(대상에만 있음) — 이 병합은 곧 '행 삭제' 다. 일부 칸만 비우면 반쪽 행이
+      남으므로 행의 바뀐 칸 전부를 비워 저장 엔진이 행 삭제로 올리게 한다(3파일
+      expand_row_removals 와 같은 규칙).
+    준비 표시·저장 개수 안내가 실제로 쓰는 칸과 같도록 화면의 준비에도 이 결과를 쓴다.
+    """
+    out = set(cells)
+    a2b = (direction == DIR_A2B)
+    for r in {r for r, _c in cells}:
+        if not (0 <= r < len(diff_matrix)):
+            continue
+        kind = _one_side_row(direction, row_meta, r)
+        if kind is None:
+            continue
+        for c, cell in enumerate(diff_matrix[r]):
+            if cell[0] == STATUS_SAME:
+                continue
+            if col_meta:
+                if not (0 <= c < len(col_meta)):
+                    continue
+                a_col, b_col = col_meta[c]
+                if (b_col if a2b else a_col) is None:
+                    continue            # 대상에 없는 열 — 쓸 자리가 없다(열 삽입 미지원)
+            out.add((r, c))
+    return out
+
+
+def whole_row_unstage(row_meta: list, cells, staged: dict) -> set:
+    """준비를 풀 때도 행째로 — 한쪽에만 있는 행의 칸 하나를 풀면 그 행의 같은 방향 준비를
+    모두 푼다(남기면 다시 반쪽 행이 된다). 3파일의 '새 행의 칸 하나를 풀면 행째 풀림' 과 같다."""
+    out = set(cells)
+    for (r, c) in cells:
+        d = staged.get((r, c))
+        if d is None or _one_side_row(d, row_meta, r) is None:
+            continue
+        out.update(k for k, v in staged.items() if k[0] == r and v == d)
+    return out
 
 
 def build_side_patches(direction: str, diff_matrix: list, row_meta: list,

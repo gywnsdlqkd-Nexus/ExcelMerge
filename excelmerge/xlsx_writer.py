@@ -25,6 +25,8 @@ _TAG_F = f"{{{_NS}}}f"
 _TAG_V = f"{{{_NS}}}v"
 _TAG_IS = f"{{{_NS}}}is"
 _TAG_T = f"{{{_NS}}}t"
+_TAG_R = f"{{{_NS}}}r"
+_TAG_SI = f"{{{_NS}}}si"
 _XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 
 # 저장하며 패키지에서 빼는 부품. 여기 넣은 것은 그것을 가리키는 **선언·관계까지** 함께
@@ -35,6 +37,63 @@ _DROP_PARTS = frozenset({"xl/calcChain.xml"})
 
 def _cell_ref(r: int, c: int) -> str:
     return f"{get_column_letter(c + 1)}{r + 1}"
+
+
+def _inline_text(is_el) -> str:
+    """인라인 문자열 <is> / 공유 문자열 <si> 의 보이는 글자 — 바로 아래 <t> 와 서식 조각 <r><t>.
+    발음 표기(<rPh>)는 보이는 글자가 아니다(Excel 과 같다)."""
+    parts = []
+    for child in is_el:
+        if child.tag == _TAG_T:
+            parts.append(child.text or "")
+        elif child.tag == _TAG_R:
+            parts.extend(t.text or "" for t in child.findall(_TAG_T))
+    return "".join(parts)
+
+
+def _shared_strings_path(zin):
+    """통합문서의 공유 문자열 부품 경로. 없으면 None."""
+    rp = "xl/_rels/workbook.xml.rels"
+    try:
+        for rel in _child_elements(etree.fromstring(zin.read(rp))):
+            if (rel.get("Type") or "").endswith("/sharedStrings"):
+                part = _rel_target_part(rp, rel)
+                if part:
+                    return part
+    except Exception:
+        log.warning("공유 문자열 관계를 읽지 못했습니다", exc_info=True)
+    return "xl/sharedStrings.xml" if "xl/sharedStrings.xml" in zin.namelist() else None
+
+
+def _shared_strings_of(path):
+    """공유 문자열 목록(보이는 글자). 읽지 못하면 None — 부르는 쪽이 '값이 있다'로 본다(안전)."""
+    try:
+        with zipfile.ZipFile(path, "r") as zin:
+            part = _shared_strings_path(zin)
+            if not part or part not in zin.namelist():
+                return None
+            root = etree.fromstring(zin.read(part))
+        return [_inline_text(si) for si in root if si.tag == _TAG_SI]
+    except Exception:
+        log.warning("공유 문자열을 읽지 못했습니다(빈 행 승격을 보수적으로): %s", path, exc_info=True)
+        return None
+
+
+class _SstIndex:
+    """공유 문자열 칸의 번호 — 그 칸이 보이는 값이 있는지는 실제 글자로 판단한다."""
+    __slots__ = ("idx",)
+
+    def __init__(self, idx: str):
+        self.idx = idx
+
+    def shows_value(self, sst) -> bool:
+        try:
+            i = int(self.idx)
+        except ValueError:
+            return True
+        if sst is None or not (0 <= i < len(sst)):
+            return True                       # 모르면 값이 있다고 본다 — 승격하지 않는다
+        return sst[i] != ""
 
 
 def _promote_empty_cols_to_delete_py(
@@ -54,6 +113,11 @@ def _promote_empty_cols_to_delete_py(
     수식**(`<f>…</f><v/>`)이면 수식 원문을 값으로 쳤을 때 '이 행엔 아직 내용이 있다'로
     읽혀 행 삭제 승격이 막히고, 나머지 열만 빈값으로 덮여 **빈 행**이 남았다.
     (실제 사례: Data_HelpPopUp_C.xlsx 의 TID 245102 — L열 `#Desc` 가 결과가 빈 VLOOKUP.)
+
+    ★ 글자 칸도 **보이는 글자**로 본다. 공유 문자열(t="s")의 <v> 는 글자가 아니라 번호다.
+    번호를 값으로 치면 빈 글자('')를 가리키는 칸 하나 때문에 승격이 막혀 빈 행이 남았다
+    (실측: 44차 Data_EventMain_CS 의 ID 201003 행 — Q40 이 빈 글자 1176번). 인라인 문자열도
+    서식 조각(<r><t>)까지 이어 본다. 공백 한 칸(' ')은 보이는 값이다(지금 규칙 그대로).
 
     2단계(열 삭제)는 그대로 수식 원문을 값으로 본다 — 지금 결과가 비어 있다고 해서
     수식이 든 열을 통째로 지우면 안 되기 때문이다.
@@ -75,7 +139,7 @@ def _promote_empty_cols_to_delete_py(
         ns = _NS
         sheetdata = tree.find(f"{{{ns}}}sheetData")
         file_cells: dict[str, str] = {}
-        file_disp: dict[str, str] = {}
+        file_disp: dict = {}
         file_row_refs: dict[int, set[str]] = defaultdict(set)
         if sheetdata is not None:
             for row_el in sheetdata:
@@ -87,16 +151,18 @@ def _promote_empty_cols_to_delete_py(
                     v_el  = c_el.find(f"{{{ns}}}v")
                     f_el  = c_el.find(f"{{{ns}}}f")
                     is_el = c_el.find(f"{{{ns}}}is")
+                    shown = None
                     if v_el is not None and v_el.text:
                         disp = v_el.text
+                        if c_el.get("t") == "s" and f_el is None:
+                            shown = _SstIndex(v_el.text)   # 공유 문자열 — 번호가 아니라 그 글자
                     elif is_el is not None:
-                        t_el = is_el.find(f"{{{ns}}}t")
-                        disp = t_el.text if (t_el is not None and t_el.text) else ""
+                        disp = _inline_text(is_el)
                     else:
                         disp = ""
                     val = ("=" + f_el.text) if (f_el is not None and f_el.text) else disp
                     file_cells[ref] = val
-                    file_disp[ref] = disp
+                    file_disp[ref] = disp if shown is None else shown
                     file_row_refs[rn].add(ref)
     except Exception:
         # 빈 열/행 감지 실패 → 승격 없이 진행(안전). 원인은 진단 로그로만 남긴다.
@@ -106,7 +172,16 @@ def _promote_empty_cols_to_delete_py(
     merged: dict[str, str] = {**file_cells, **patches}
     # 행이 비었는지 볼 때만 쓰는 '보이는 값' 시야 — 수식은 **계산 결과**로 본다.
     # (열 삭제 판정은 아래 merged 를 계속 쓴다 — 수식이 든 열은 지우지 않는다.)
-    merged_disp: dict[str, str] = {**file_disp, **patches}
+    merged_disp: dict = {**file_disp, **patches}
+    sst_cache: list = []
+
+    def shows_value(ref) -> bool:
+        d = merged_disp.get(ref, "")
+        if isinstance(d, _SstIndex):
+            if not sst_cache:
+                sst_cache.append(_shared_strings_of(path))
+            return d.shows_value(sst_cache[0])
+        return d != ""
 
     new_patches = dict(patches)
     new_deletes = set(delete_row_nums)
@@ -127,7 +202,7 @@ def _promote_empty_cols_to_delete_py(
         # 파일의 이 행에 패치 외 다른 값이 있는지 확인
         all_refs_in_row = file_row_refs.get(row_num, set())
         non_patched_refs = all_refs_in_row - patched_refs
-        if any(merged_disp.get(ref, "") != "" for ref in non_patched_refs):
+        if any(shows_value(ref) for ref in non_patched_refs):
             continue
         # 행 전체가 빈값 → 행 삭제로 전환
         for ref in patched_refs:

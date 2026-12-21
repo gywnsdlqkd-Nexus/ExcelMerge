@@ -16,7 +16,7 @@ from . import native_read
 from .xlsx_writer import _promote_empty_cols_to_delete, _write_patches_to_file
 from . import native
 from .logutil import log
-from .merge_build import build_side_patches
+from .merge_build import build_side_patches, expand_whole_rows
 from .constants import DIR_A2B, DIR_B2A
 
 _PROGRESS_INTERVAL = 0.1   # 진행률 emit 최소 간격 (초) — 상태바 스팸 방지
@@ -376,9 +376,14 @@ class StagedMergeWorker(QThread):
             total = 0
             # a2b는 B 파일에, b2a는 A 파일에 쓴다. 방향별 패치 구성은 순수 모듈에 위임.
             for direction, path in ((DIR_A2B, self.path_b), (DIR_B2A, self.path_a)):
+                # 한쪽에만 있는 행은 행째로 — 화면 준비도 같은 규칙이라 보통은 그대로다.
+                # 여기서 한 번 더 하는 것은 어떤 경로로 들어온 준비든 반쪽 행을 쓰지 않게.
+                cells = expand_whole_rows(
+                    direction, self.diff_matrix, self.row_meta,
+                    {k for k, v in self.staged.items() if v == direction}, self.col_meta)
                 patches, insert_rows, style_src = build_side_patches(
-                    direction, self.diff_matrix, self.row_meta, self.staged,
-                    self.col_meta)
+                    direction, self.diff_matrix, self.row_meta,
+                    {k: direction for k in cells}, self.col_meta)
                 delete_rows: set[int] = set()   # 1-based 행 번호(빈행 승격 결과)
                 if (patches or insert_rows) and path:
                     # 네이티브 집계 단위 = 이 방향의 저장 하나(memo 2.1). 승격 전에 만들어
@@ -399,9 +404,12 @@ class StagedMergeWorker(QThread):
                                 delete_rows, del_cols, self.sheet_name,
                                 self.src_path, self.src_sheet_name, style_src,
                                 native_scope=scope)
+                            # 저장 완료 안내는 **준비한 칸 수** — 화면의 '○개 셀 대기 중' 과
+                            # 같은 단위다. 예전엔 새 행·지운 행을 1 로 세서, 칸 40개를 준비한
+                            # 새 행 2개가 '2개 셀이 저장됐습니다' 로 나왔다.
+                            total += len(cells)
                     finally:
                         log.info(scope.finish())
-                total += len(patches) + len(insert_rows) + len(delete_rows)
             self.done.emit(total)
         except Exception as e:
             self.error.emit(str(e))
