@@ -522,9 +522,14 @@ class Diff3View(QWidget):
         return n
 
     def result_unsaved(self) -> bool:
-        """P4V 병합(결과 파일 있음)인데 결과를 아직 쓰지 않았거나 쓴 뒤 다시 바꿨다 — 닫으면
-        P4V 병합이 끝나지 않는다(검수 tabs_loading-01)."""
-        return bool(self._result_path) and (not self._result_saved or self._dirty_t[ROLE_BASE])
+        """P4V 병합(결과 파일 있음)인데 결과를 아직 한 번도 쓰지 않았다 — 닫으면 P4V 병합이 끝나지
+        않는다(검수 tabs_loading-01).
+
+        한 번 쓴 뒤에는 결과 파일이 있으므로 이 경고는 사실이 아니다. 그 뒤의 준비는 다른 탭처럼 '저장하지
+        않은 병합 준비 N칸' 으로 묻는다(pending_cells). 예전엔 쓴 뒤 다시 바뀌어도 이 문구를 썼는데, 결과를
+        저장한 뒤 F5 를 누르면 자동 병합 준비가 다시 걸려 이미 같은 내용이 든 결과 파일을 두고 'P4V 병합이
+        끝나지 않습니다' 라고 했다(검수 보완 F1)."""
+        return bool(self._result_path) and not self._result_saved
 
     def _confirm_discard(self) -> bool:
         n = self.pending_cells()

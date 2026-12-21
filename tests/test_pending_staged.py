@@ -334,3 +334,93 @@ def test_three_way_f5_and_path_entry_ask(win, tmp_path, discard_answer):
     view.panel_b.path_edit.setText(str(tmp_path))     # 폴더는 3파일이 받지 않는다 — 묻지 않는다
     view.panel_b._on_path_entered()
     assert len(discard_answer.calls) == 2 and view._staged
+
+
+# ── 검수 보완 F1 ──────────────────────────────────────────────────────────────
+
+def test_multi_sheet_save_writes_all_sheets_or_none(win, tmp_path):
+    """여러 시트를 함께 저장하다 뒤 시트가 실패하면 앞 시트도 쓰지 않는다(사본에 모아 한 번에 바꾼다).
+    예전엔 앞 시트가 이미 파일에 들어간 채 '작업 실패' 로 끝나, 다음 저장이 '밖에서 바뀜' 으로 막혔다."""
+    a = _xlsx(tmp_path / "a.xlsx", {"S1": S1_A, "OnlyA": [["K", "V"], ["x", "1"], ["y", "2"]]})
+    b = _xlsx(tmp_path / "b.xlsx", {"S1": S1_B})
+    view = _open(win, a, b)
+    _goto(view, "OnlyA")
+    for r, row in enumerate(view._diff_matrix):
+        for c in range(len(row)):
+            view._staged[(r, c)] = DIR_A2B            # B 에 없는 시트 — 쓸 수 없다
+    _goto(view, "S1")
+    view._staged[(_row_of(view, "1"), 1)] = DIR_A2B
+    with open(b, "rb") as f:
+        before = f.read()
+    view._save_staged("b")
+    assert _wait(lambda: not view._saving_now() and not view._save_in_flight)
+    with open(b, "rb") as f:
+        assert f.read() == before, "뒤 시트가 실패했는데 앞 시트를 파일에 썼다"
+    import os
+    assert not [n for n in os.listdir(tmp_path) if "em_sheets" in n or "tmp_merge" in n]
+    assert view._staged and view.pending_cells() > 1, "실패했는데 준비가 사라졌다"
+    assert not view._changed_outside("b"), "앱 자신의 쓰기 때문에 다음 저장이 막힌다"
+
+
+def test_multi_sheet_save_success_replaces_once(win, pair):
+    a, b = pair
+    view = _open(win, a, b)
+    view._staged[(_row_of(view, "1"), 1)] = DIR_A2B
+    _goto(view, "S2")
+    view._staged[(_row_of(view, "k1"), 1)] = DIR_A2B
+    view._save_staged("b")
+    assert _wait(lambda: not view._saving_now() and view._post_save_carry is None and _compared(view))
+    assert _vals(b, "S1")[1] == ["1", "a1"] and _vals(b, "S2")[1] == ["k1", "x1"]
+
+
+def test_carried_other_direction_keeps_save_button_and_ctrl_s_reopens_the_sheet(win, pair, monkeypatch):
+    """저장 뒤 '다시 찾을 것' 으로 옮겨진 반대 방향 준비 — 저장 버튼이 켜진 채 남고(3파일과 같다), Ctrl+S 는
+    말없이 아무것도 안 하는 대신 그 시트를 다시 열어 준비를 되살린다. 닫을 때 묻는 준비와 같은 것을 센다."""
+    from excelmerge import diff_view as dv
+    shown = []
+    monkeypatch.setattr(dv.QMessageBox, "information",
+                        staticmethod(lambda *a, **k: shown.append(a[2] if len(a) > 2 else "")))
+    a, b = pair
+    view = _open(win, a, b)
+    view._staged[(_row_of(view, "1"), 1)] = DIR_A2B
+    view._staged[(_row_of(view, "3"), 1)] = DIR_B2A      # A 에 쓸 것
+    _goto(view, "S2")
+    view._staged[(_row_of(view, "k1"), 1)] = DIR_A2B
+    view._save_staged("b")
+    assert _wait(lambda: not view._saving_now() and view._post_save_carry is None and _compared(view))
+    assert view.pending_cells() == 1
+    assert view._sides_with_staged() == ["a"]
+    assert view.panel_a.save_btn.isEnabled(), "닫을 때는 묻는 준비인데 저장 버튼이 꺼졌다"
+    shown.clear()
+    _shortcut(view, "Ctrl+S").activated.emit()
+    assert shown and "다시 읽어야" in shown[-1], shown
+    assert _wait(lambda: view._current_sheet == "S1" and _compared(view))
+    assert view._staged == {(_row_of(view, "3"), 1): DIR_B2A}
+    _shortcut(view, "Ctrl+S").activated.emit()
+    assert _wait(lambda: not view._saving_now() and view._post_save_carry is None and _compared(view))
+    assert _vals(a, "S1")[3] == ["3", "b3"]
+    assert view.pending_cells() == 0
+
+
+def test_p4v_after_saving_result_f5_does_not_claim_result_unsaved(win, tmp_path, discard_answer):
+    """결과를 저장한 뒤 F5 로 자동 병합 준비가 다시 걸려도 'P4V 병합이 끝나지 않습니다' 라고 하지 않는다
+    (결과 파일은 이미 있다). 남은 준비는 다른 탭처럼 칸 수로 묻는다."""
+    base = [["ID", "V"], ["1", "a"], ["2", "b"]]
+    l = _xlsx(tmp_path / "l.xlsx", {"S": [["ID", "V"], ["1", "L"], ["2", "b"]]})
+    b = _xlsx(tmp_path / "b.xlsx", {"S": base})
+    r = _xlsx(tmp_path / "r.xlsx", {"S": [["ID", "V"], ["1", "a"], ["2", "R"]]})
+    view = win.open_merge3(l, b, r, str(tmp_path / "res.xlsx"))
+    assert _wait(lambda: _compared3(view))
+    assert view.result_unsaved()
+    view._save()
+    assert _wait(lambda: not view._saving_now())
+    assert not view.result_unsaved()
+    view._run_refresh()
+    assert _wait(lambda: _compared3(view))
+    assert view.pending_cells() > 0
+    assert not view.result_unsaved(), "결과 파일을 썼는데 아직 저장하지 않았다고 한다"
+    win._new_tab()
+    discard_answer.answer = False
+    win._close_view(view)
+    assert "P4V" not in discard_answer.calls[-1][1]
+    assert "병합 준비" in discard_answer.calls[-1][1]

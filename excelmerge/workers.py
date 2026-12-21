@@ -13,7 +13,8 @@ from .diff_engine import (
 )
 from .folder_compare import compare_folders, refine_modified
 from . import native_read
-from .xlsx_writer import RefBreaksError, _promote_empty_cols_to_delete, _write_patches_to_file
+from .xlsx_writer import (RefBreaksError, _is_file_locked, _promote_empty_cols_to_delete,
+                          _write_patches_to_file)
 from . import native
 from .logutil import log
 from .merge_build import build_side_patches, expand_whole_rows
@@ -408,9 +409,7 @@ class StagedMergeWorker(QThread):
                     if breaks:
                         raise RefBreaksError(breaks)
                     allow = True         # 모두 확인했다 — 쓰는 도중에 멈추지 않는다
-                total = 0
-                for plan in plans:
-                    total += self._write_plan(plan, allow)
+                total = self._write_plans(plans, allow)
             finally:
                 for plan in plans:       # 쓰지 못한 계획의 집계도 닫는다(finish 는 한 번만 남는다)
                     if not plan[-1].finished:
@@ -480,13 +479,44 @@ class StagedMergeWorker(QThread):
                 breaks.extend(info.get("ref_breaks") or [])
         return breaks
 
-    def _write_plan(self, plan, allow_ref_breaks) -> int:
-        """계획 하나를 파일에 쓴다 → 준비한 칸 수."""
+    def _write_plans(self, plans, allow_ref_breaks) -> int:
+        """계획들을 파일에 쓴다 → 준비한 칸 수 합.
+
+        한 파일에 시트 여럿을 쓰면 **모두 되거나 하나도 안 되게** 한다 — 사본에 차례로 쓰고, 다
+        성공하면 그 사본으로 원본을 한 번에 바꾼다(3파일 Merge3Worker 처럼). 예전엔 원본에 시트마다
+        차례로 써서, 뒤 시트가 실패하면(예: 받는 파일에 그 시트가 없음) 앞 시트는 이미 파일에 들어간 채
+        '작업 실패' 로 끝났다. 화면은 저장 안 된 준비로 남고, 다음 저장은 앱이 쓴 변경 때문에 '파일이
+        이 화면 밖에서 바뀌었습니다' 로 막혔다(검수 보완 F1)."""
+        by_path: dict = {}
+        for plan in plans:
+            by_path.setdefault(plan[0], []).append(plan)
+        total = 0
+        for path, group in by_path.items():
+            if len(group) == 1:
+                total += self._write_plan(group[0], allow_ref_breaks)
+                continue
+            if _is_file_locked(path):
+                raise PermissionError(f"파일을 저장할 수 없습니다.\n{path}")
+            work = path + ".em_sheets"
+            try:
+                shutil.copyfile(path, work)     # 내용만 — 원본의 속성은 원본 자리에 남는다
+                n = 0
+                for plan in group:
+                    n += self._write_plan(plan, allow_ref_breaks, base=work)
+                os.replace(work, path)
+            finally:
+                if os.path.exists(work):
+                    os.remove(work)
+            total += n
+        return total
+
+    def _write_plan(self, plan, allow_ref_breaks, base=None) -> int:
+        """계획 하나를 파일에 쓴다 → 준비한 칸 수. base 를 주면 원본 대신 그 사본을 고친다."""
         path, sheet, patches, inserts, deletes, del_cols, style_src, n_cells, scope = plan
         winfo: dict = {}
         try:
             _write_patches_to_file(
-                path, patches, inserts, deletes, del_cols, sheet,
+                base or path, patches, inserts, deletes, del_cols, sheet,
                 self.src_path, self._src_sheet(sheet), style_src,
                 native_scope=scope, allow_ref_breaks=allow_ref_breaks, info=winfo)
         finally:

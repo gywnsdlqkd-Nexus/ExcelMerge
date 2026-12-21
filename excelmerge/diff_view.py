@@ -1964,13 +1964,18 @@ class DiffView(QWidget):
             st = {k: v for k, v in snap["staged"].items() if v == relevant_direction}
             if st:
                 jobs.append((name, snap, st))
+        # 함께 쓴 저장으로 파일이 바뀐 시트의 남은 준비 — 둔 좌표가 낡아 그 시트를 다시 읽어야 쓸 수 있다.
+        carried = [name for name, c in self._sheet_carry.items()
+                   if name != self._current_sheet
+                   and any(d == relevant_direction for _i, d in c["staged"])]
+        self._saving_carried = carried
 
-        # 직접 편집 기능이 제거되어 저장할 내용은 병합 준비 셀뿐 — diff 필수
-        if not self._diff_matrix and not jobs:
-            return
-
-        staged_for_side = {k: v for k, v in self._staged.items() if v == relevant_direction}
+        staged_for_side = ({k: v for k, v in self._staged.items() if v == relevant_direction}
+                           if self._diff_matrix else {})
         if not staged_for_side and not jobs:
+            if carried:
+                self._reopen_carried_sheet(carried)
+            # 직접 편집 기능이 제거되어 저장할 내용은 병합 준비 셀뿐
             return
 
         if not path:
@@ -2046,6 +2051,18 @@ class DiffView(QWidget):
         self._staged_merge_worker.error.connect(self._on_save_error)
         self._staged_merge_worker.finished.connect(self._staged_merge_worker.deleteLater)
         self._staged_merge_worker.start()
+
+    def _reopen_carried_sheet(self, names):
+        """저장할 준비가 '다시 찾을 것'(앞 저장으로 파일이 바뀐 시트)에만 있다 — 그 시트를 다시 열어
+        준비를 되살린다. 예전엔 저장 버튼이 꺼지고 Ctrl+S 가 아무 말 없이 아무것도 하지 않았는데, 닫을
+        때는 그 준비를 세어 물었다(검수 보완 F1)."""
+        name = names[0]
+        QMessageBox.information(
+            self, "시트를 다시 읽어야 합니다",
+            f"'{', '.join(names)}' 시트의 병합 준비는 앞 저장으로 파일이 바뀌어 다시 읽어야 저장할 수 "
+            f"있습니다.\n'{name}' 시트를 다시 열어 준비를 되살립니다 — 확인한 뒤 다시 저장하세요.")
+        if name in self._sheet_names:
+            self.sheet_tabs.setCurrentIndex(self._sheet_names.index(name))
 
     def _changed_outside(self, side: str) -> bool:
         """side 파일이 비교할 때(읽기 직전)와 다른가 — 수정 시각·크기로 본다(3파일 _out_stats 와 같다).
@@ -2215,7 +2232,12 @@ class DiffView(QWidget):
             if self._sheet_cache.get(name) is snap:
                 del self._sheet_cache[name]
                 self._sheet_carry[name] = _carry_from_snap(name, snap, saved)
-        return f" (다른 시트 {len(names)}개 포함: {', '.join(names)})" if names else ""
+        note = f" (다른 시트 {len(names)}개 포함: {', '.join(names)})" if names else ""
+        carried, self._saving_carried = getattr(self, "_saving_carried", []), []
+        if carried:
+            note += (f"  | {', '.join(carried)} 시트의 준비는 앞 저장으로 파일이 바뀌어 이번에 쓰지 "
+                     "않았습니다 — 그 시트를 다시 열면 되살아나고 저장할 수 있습니다")
+        return note
 
     def _col_identity(self, c: int):
         cm = self._diff_col_meta
@@ -2532,6 +2554,10 @@ class DiffView(QWidget):
         dirs = set(self._staged.values())
         for snap in self._sheet_cache.values():
             dirs.update(snap["staged"].values())
+        # 저장으로 파일이 바뀌어 '다시 찾을 것'으로 옮긴 시트의 남은 준비도 — 닫을 때 묻는 준비(pending_cells)와
+        # 같은 것을 센다. 3파일도 다른 대상의 결정은 저장 버튼이 켜진 채 남는다(검수 보완 F1).
+        for carry in self._sheet_carry.values():
+            dirs.update(d for _i, d in carry["staged"])
         if DIR_B2A in dirs:
             out.append("a")
         if DIR_A2B in dirs:
