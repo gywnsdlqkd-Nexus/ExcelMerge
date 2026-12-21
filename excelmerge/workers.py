@@ -295,7 +295,13 @@ def copy_pairs(pairs, progress=None):
     """폴더 병합의 물리 복사 — 순수 함수(UI/Qt 비의존, 단위테스트 가능).
 
     pairs: [(src, dst, rel_path), ...]  — 호출부(UI 스레드)에서 미리 해결한 복사 목록.
-    각 항목마다 대상 디렉터리를 만들고 shutil.copy2 로 덮어쓴다(백업 .bak 은 만들지 않음).
+    각 항목마다 대상 디렉터리를 만들고 shutil.copyfile 로 **내용만** 덮어쓴다(백업 .bak 은
+    만들지 않음). copy2 를 쓰면 원본의 읽기 전용 속성(P4 동기화만 된 파일)까지 대상에 옮겨져,
+    체크아웃해 둔 대상이 병합 뒤 읽기 전용이 되고 다음 병합 · 저장이 막혔다(diff3_view 의
+    템플릿 복사와 같은 이유). 그래서 이미 있는 대상은 자기 속성을 그대로 두고, 새로 만드는
+    대상은 쓰기 가능으로 생긴다. 대상이 읽기 전용(P4 미체크아웃)이면 쓰기가 막혀 실패 목록에
+    들어간다(내용은 건드리지 않음). 수정 시각도 원본에서 가져오지 않는다 — 폴더 비교 판정은
+    바이트 · 내용으로 하고 mtime 은 각 파일 자기 캐시 키로만 쓰므로, 지금 시각이 오히려 안전하다.
     반환: (done, fails, merged_rels)
       done        : 성공 복사 수
       fails        : ["<rel>: <오류>", ...]
@@ -311,7 +317,7 @@ def copy_pairs(pairs, progress=None):
             continue
         try:
             os.makedirs(os.path.dirname(dst), exist_ok=True)
-            shutil.copy2(src, dst)   # 덮어쓰기(백업 .bak 은 만들지 않음)
+            shutil.copyfile(src, dst)   # 내용만 덮어쓰기 — 속성(읽기 전용)은 따라오지 않게
             done += 1
             merged_rels.append(rel)
         except OSError as ex:
