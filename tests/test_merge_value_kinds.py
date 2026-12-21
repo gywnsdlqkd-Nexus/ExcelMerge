@@ -142,11 +142,17 @@ def test_no_formula_is_written_and_spaces_are_preserved(pair):
     _two_way_save(a, b)
     cells = _cells(b)
     assert not [r for r, c in cells.items() if c.find("{*}f") is not None], "병합이 수식을 만들었다"
-    # 공백·줄바꿈 글자는 인라인 문자열 + xml:space="preserve"
-    for ref in ("B11", "B12", "B13"):
+    # 앞뒤 공백 글자는 인라인 문자열 + xml:space="preserve"
+    xml_space = "{http://www.w3.org/XML/1998/namespace}space"
+    for ref in ("B11", "B12"):
         t = cells[ref].find("{*}is/{*}t")
         assert cells[ref].get("t") == "inlineStr" and t is not None, ref
-        assert t.get("{http://www.w3.org/XML/1998/namespace}space") == "preserve", ref
+        assert t.get(xml_space) == "preserve", ref
+    # 가운데 줄바꿈만 있는 글자는 xml:space 없이 그대로 — Excel 은 그대로 읽고(숨은 Excel 실측),
+    # 붙이면 네이티브 저장 검사가 거절해 strict 자체 점검이 실패했다(Data_MailBox_CS).
+    t = cells["B13"].find("{*}is/{*}t")
+    assert cells["B13"].get("t") == "inlineStr" and t is not None
+    assert t.text == "줄\n바꿈" and t.get(xml_space) is None
     # 날짜는 일련번호(숫자) + 날짜 서식, 오류값은 t="e"
     assert cells["B8"].get("t") is None and cells["B8"].findtext("{*}v") == "401769"
     assert cells["B10"].get("t") == "e" and cells["B10"].findtext("{*}v") == "#N/A"

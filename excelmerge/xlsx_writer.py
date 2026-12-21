@@ -1643,8 +1643,14 @@ def _writes_value(new_val: str, src=None) -> bool:
 
 
 def _needs_space_preserve(text: str) -> bool:
-    """앞뒤 공백·줄바꿈·탭이 있는 글자 — xml:space="preserve" 없이 쓰면 Excel 이 잘라 낸다."""
-    return text != text.strip() or any(ch in text for ch in "\n\r\t")
+    """**앞뒤**에 공백·줄바꿈·탭이 있는 글자 — xml:space="preserve" 없이 쓰면 Excel 이 잘라 낸다.
+
+    가운데의 줄바꿈·탭만 있는 글자에는 붙이지 않는다(Excel · openpyxl 과 같은 규칙). Excel 은
+    그런 글자를 xml:space 없이도 그대로 읽는다(숨은 Excel 실측: '줄\n바꿈' · 'a\tb'). 붙이면 네이티브
+    저장 검사(order_scan)가 xml: 속성을 보수적으로 거절해, 줄바꿈 글자가 흔한 게임 데이터
+    (Data_MailBox_CS)에서 네이티브 저장이 매번 Python 으로 넘어가고 strict 자체 점검이 실패했다.
+    """
+    return text != text.strip()
 
 
 def _set_cell_value(c_el, new_val: str, src=None):
