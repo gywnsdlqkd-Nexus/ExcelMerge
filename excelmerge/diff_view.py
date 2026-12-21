@@ -22,7 +22,7 @@ from .colref import get_column_letter
 from .diff_engine import (column_tags, count_changed_masked, keep_mask, match_columns,
                           usable_col_meta,
                           row_change_masks)
-from .loaders import _EXCEL_EXTS, list_sheet_names, clear_values_cache
+from .loaders import _EXCEL_EXTS, list_sheet_names, clear_values_cache, text_decode_note
 from .panels import FilePanel
 from .prefs import (load_key_prefs, load_last_key, save_last_key, forget_last_key,
                     load_last_key_name, load_last_excluded, save_last_excluded,
@@ -1008,7 +1008,7 @@ class DiffView(QWidget):
             matched = self._matched_cols_label()
             self.status.showMessage(
                 f"비교 완료 — {rows}행 × {cols}열 | 변경된 셀: {changed}개"
-                f"{warn}{matched}{excl}{carry_note}  "
+                f"{warn}{matched}{excl}{carry_note}{self._decode_notes_label()}  "
                 "| 셀 선택 후 우클릭 → 병합 준비 → 선택 병합 저장"
             )
             self._focus_grid()
@@ -1018,7 +1018,8 @@ class DiffView(QWidget):
             # 바꾼 사용자가 빠진 행을 몰랐다(검수 보완 F8).
             warn = f"  | ⚠ {dropped}개 행이 키 중복/공백으로 비교에서 제외됨" if dropped else ""
             self.status.showMessage(
-                f"키 헤더: {anchor}  |  {rows}행 × {cols}열  |  변경된 셀: {changed}개{warn}  "
+                f"키 헤더: {anchor}  |  {rows}행 × {cols}열  |  변경된 셀: {changed}개{warn}"
+                f"{self._decode_notes_label()}  "
                 "| 셀 선택 후 우클릭 → 병합 준비 → 선택 병합 저장"
             )
         # 첫 결과가 화면에 떴으니 미뤄둔 시트 탭 색칠을 이제 시작(임계 경로 밖).
@@ -1159,6 +1160,11 @@ class DiffView(QWidget):
                 parts.append(f"B 전용 {only_b}열")
             tail = " (" + ", ".join(parts) + ")"
         return f"  | 열을 이름으로 맞춤{tail}"
+
+    def _decode_notes_label(self) -> str:
+        """CSV · JSON 을 읽으며 바꾼 글자 안내(짝 없는 UTF-16 서로게이트 등) — 조용히 바꾸지 않게 알린다."""
+        notes = [text_decode_note(p) for p in self._memory_paths()]
+        return "".join(f"  | {n}" for n in notes if n)
 
     def _excluded_cols_label(self) -> str:
         """상태 메시지에 붙일 " | 검사 제외 열: C, D" — 제외가 없으면 빈 문자열."""

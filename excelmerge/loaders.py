@@ -433,6 +433,41 @@ def _utf16_broken(path: str) -> ValueError:
         f"글자가 있음: 파일 중간에 바이트가 끼었거나 끝이 잘림). 원본 파일을 확인하세요.\n{path}")
 
 
+# 글자 파일을 읽으며 바꾼 글자 안내 {경로(normcase): 문구} — 화면이 '비교 완료' 에 덧붙인다(text_decode_note).
+_text_notes: dict = {}
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
+
+
+def _note_key(path: str) -> str:
+    return os.path.normcase(os.path.abspath(path))
+
+
+def text_decode_note(path: str) -> str:
+    """그 파일을 마지막으로 읽을 때 남긴 안내(없으면 ""). 예: 짝 없는 서로게이트를 대체 문자로 읽음."""
+    if not path:
+        return ""
+    return _text_notes.get(_note_key(path), "")
+
+
+def _decode_utf16_lenient(body: bytes, enc: str, path: str) -> str:
+    """길이가 맞는 UTF-16 — 짝 없는 서로게이트(U+D800~DFFF)만 대체 문자로 바꿔 읽고 안내를 남긴다.
+
+    UTF-16 길이로 문자열을 자르다 이모지가 반쪽만 남은 파일(언리얼 FString · .NET)이 그 한 글자 때문에
+    통째로 '깨져 있음' 으로 거절됐다(검수 보완 3회차 F8). 바이트 수가 맞으면 디코드 구조는 온전하므로
+    그 글자만 바꾼다."""
+    text = body.decode(enc, errors="surrogatepass")
+    n = len(_LONE_SURROGATE.findall(text))
+    if not n:
+        return text
+    text = _LONE_SURROGATE.sub("\ufffd", text)
+    name = os.path.basename(path) if path else "파일"
+    note = f"⚠ {name}: 짝 없는 UTF-16 서로게이트 {n}자를 대체 문자(\ufffd)로 읽음"
+    log.warning("%s (%s)", note, path)
+    if path:
+        _text_notes[_note_key(path)] = note
+    return text
+
+
 def _decode_text_bytes(data: bytes, path: str = "") -> str:
     """CSV/TSV · JSON 파일 바이트 → 문자열. 인코딩 판별 순서:
     1) BOM — UTF-8(EF BB BF) · UTF-16 LE(FF FE) · UTF-16 BE(FE FF). BOM 이 있으면 그 인코딩으로
@@ -444,7 +479,11 @@ def _decode_text_bytes(data: bytes, path: str = "") -> str:
 
     UTF-16 으로 확정했는데 엄격히 풀리지 않으면(BOM 이 있거나, BOM 없이 NUL 패턴이 맞고 끝 바이트 하나만
     남는 홀수 길이) BrokenUtf16Error 를 낸다. 예전엔 대체 문자로 풀어, 중간에 바이트가 낀 작은 파일이 행이
-    빠진 채 경고 없이 '비교 완료' 로 나왔다(검수 보완 2회차 F8)."""
+    빠진 채 경고 없이 '비교 완료' 로 나왔다(검수 보완 2회차 F8). 다만 BOM 으로 확정한 UTF-16 의 바이트 수가
+    맞으면(짝수) 짝 없는 서로게이트만 대체 문자로 바꿔 읽고 안내를 남긴다(_decode_utf16_lenient, 3회차).
+    UTF-32 LE BOM 처럼 보여도 UTF-32 로 풀리지 않으면 첫 글자가 U+0000 인 UTF-16 LE 로 다시 본다."""
+    if path:
+        _text_notes.pop(_note_key(path), None)
     if data[:3] == _UTF8_BOM:
         return data[3:].decode("utf-8", errors="replace")
     sniff = _sniff_utf16(data)
@@ -454,7 +493,18 @@ def _decode_text_bytes(data: bytes, path: str = "") -> str:
             try:
                 return data[skip:].decode(enc)
             except UnicodeDecodeError:
-                raise _utf16_broken(path) from None
+                pass
+            if enc == "utf-32-le":
+                # FF FE 00 00 — UTF-16 LE BOM 뒤 첫 글자가 U+0000 인 파일과 같다
+                enc, skip = "utf-16-le", 2
+                try:
+                    return data[skip:].decode(enc)
+                except UnicodeDecodeError:
+                    pass
+            body = data[skip:]
+            if enc.startswith("utf-16") and len(body) % 2 == 0:
+                return _decode_utf16_lenient(body, enc, path)
+            raise _utf16_broken(path) from None
         try:
             return data.decode(enc)
         except UnicodeDecodeError:

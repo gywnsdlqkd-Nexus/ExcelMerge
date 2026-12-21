@@ -188,3 +188,93 @@ def test_utf32_bom_is_not_read_as_utf16(tmp_path):
         p = tmp_path / f"{enc}.csv"
         p.write_bytes(bom + "ID,이름\r\n1,가\r\n".encode(enc))
         assert load_csv_as_matrix(str(p)) == [["ID", "이름"], ["1", "가"]]
+
+
+# ── 검수 보완 3회차 F8 ────────────────────────────────────────────────────────
+
+def _lone_rows():
+    rows = [["ID", "Name", "V"]] + [[str(i), f"name{i}", f"val{i}"] for i in range(1, 41)]
+    rows[6][2] = "잘린 이모지 \ud83d 끝"
+    return rows, "".join(",".join(r) + "\r\n" for r in rows)
+
+
+@pytest.mark.parametrize("enc,bom", [("utf-16-le", b"\xff\xfe"), ("utf-16-be", b"\xfe\xff")])
+def test_a_lone_surrogate_in_a_bom_utf16_csv_is_replaced_with_a_note(tmp_path, enc, bom):
+    """BOM 이 있는 정상 UTF-16(바이트 수 짝수)에 짝 없는 서로게이트 한 글자만 있으면 그 글자만 대체 문자로
+    읽고 안내를 남긴다 — 예전엔 파일 전체를 '깨져 있음' 으로 거절했다(검수 보완 3회차 F8)."""
+    from excelmerge.loaders import load_csv_as_matrix, text_decode_note
+    rows, text = _lone_rows()
+    p = tmp_path / "lone.csv"
+    p.write_bytes(bom + text.encode(enc, "surrogatepass"))
+    m = load_csv_as_matrix(str(p))
+    assert len(m) == 41
+    assert m[6][2] == "잘린 이모지 \ufffd 끝"
+    assert [r for i, r in enumerate(m) if i != 6] == [r for i, r in enumerate(rows) if i != 6]
+    note = text_decode_note(str(p))
+    assert "서로게이트 1자" in note and "lone.csv" in note
+    # 정상 파일로 바뀌면 안내도 사라진다
+    p.write_bytes(bom + "ID,V\r\n1,a\r\n".encode(enc))
+    assert load_csv_as_matrix(str(p)) == [["ID", "V"], ["1", "a"]]
+    assert text_decode_note(str(p)) == ""
+
+
+def test_a_lone_surrogate_in_a_bom_utf16_json_is_replaced(tmp_path):
+    from excelmerge.loaders import load_json_as_matrix, text_decode_note
+    p = tmp_path / "lone.json"
+    body = '[{"ID": "1", "T": "a\ud83d"}, {"ID": "2", "T": "b"}]'
+    p.write_bytes(b"\xff\xfe" + body.encode("utf-16-le", "surrogatepass"))
+    m = load_json_as_matrix(str(p))
+    assert m[1][1] == "a\ufffd" and m[2][1] == "b"
+    assert "서로게이트 1자" in text_decode_note(str(p))
+
+
+def test_odd_length_bom_utf16_is_still_refused(tmp_path):
+    """바이트 수가 홀수면(중간에 바이트가 낌 · 끝이 잘림) 짝 없는 서로게이트가 섞여도 그대로 거절한다."""
+    from excelmerge.loaders import BrokenUtf16Error, load_csv_as_matrix
+    _rows, text = _lone_rows()
+    raw = b"\xff\xfe" + text.encode("utf-16-le", "surrogatepass")
+    p = tmp_path / "odd.csv"
+    p.write_bytes(raw[:101] + b"X" + raw[101:])
+    with pytest.raises(BrokenUtf16Error):
+        load_csv_as_matrix(str(p))
+
+
+def test_utf16_le_whose_first_char_is_nul_is_not_refused_as_utf32(tmp_path):
+    """UTF-16 LE 의 첫 글자가 U+0000 이면 앞 4바이트가 UTF-32 LE BOM 과 같다 — UTF-32 로 풀리지 않으면 UTF-16 LE
+    로 읽는다(예전엔 'UTF-16 파일이 깨져 있습니다' 로 거절했다, 검수 보완 3회차 F8)."""
+    from excelmerge.loaders import load_csv_as_matrix
+    p = tmp_path / "nul.csv"
+    p.write_bytes(b"\xff\xfe" + "\x00ID,V\r\n1,a\r\n".encode("utf-16-le"))
+    assert load_csv_as_matrix(str(p)) == [["\x00ID", "V"], ["1", "a"]]
+
+
+def test_compare_status_shows_the_lone_surrogate_note(qapp, tmp_path, monkeypatch):
+    """화면은 '비교 완료' 상태바에 바꾼 글자 안내를 덧붙인다 — 조용히 바꾸지 않는다."""
+    import time
+    from PyQt5.QtWidgets import QApplication
+    from excelmerge import diff_view as dv
+    from excelmerge.main_window import MainWindow
+    for name in ("information", "warning", "critical"):
+        monkeypatch.setattr(dv.QMessageBox, name, staticmethod(lambda *a, **k: None))
+    rows, text = _lone_rows()
+    a = tmp_path / "a.csv"
+    a.write_bytes(b"\xff\xfe" + "".join(",".join(r) + "\r\n" for r in
+                                        [r if i != 6 else [r[0], r[1], "ok"]
+                                         for i, r in enumerate(rows)]).encode("utf-16-le"))
+    b = tmp_path / "b.csv"
+    b.write_bytes(b"\xff\xfe" + text.encode("utf-16-le", "surrogatepass"))
+    w = MainWindow()
+    w.show()
+    try:
+        v = w.open_file_compare(str(a), str(b))
+        end = time.time() + 20
+        while time.time() < end and not v.status.currentMessage().startswith("비교 완료"):
+            QApplication.instance().processEvents()
+            time.sleep(0.01)
+        msg = v.status.currentMessage()
+        assert msg.startswith("비교 완료") and "b.csv: 짝 없는 UTF-16 서로게이트 1자" in msg, msg
+        assert "a.csv:" not in msg
+    finally:
+        w.close()
+        w.deleteLater()
+        qapp.processEvents()
