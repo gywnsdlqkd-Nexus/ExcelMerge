@@ -26,6 +26,7 @@ _TAB_CLOSE_QSS = (
 )
 
 from . import __version__
+from . import confirm
 from .diff_view import DiffView
 from .logutil import log
 from .statusbar import StatusBar
@@ -444,6 +445,8 @@ class MainWindow(QMainWindow):
         if self.tabs.count() <= 1:
             return
         w = self.tabs.widget(index)
+        if w is not None and not self._confirm_close([w]):
+            return                     # 아니요 — 탭과 병합 준비를 그대로 둔다
         self.tabs.removeTab(index)
         if w is not None:
             if hasattr(w, "shutdown"):
@@ -457,6 +460,9 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         """앱 종료 시 모든 탭의 실행 중 워커를 정리한 뒤 닫는다(QThread 파괴 크래시 방지)."""
         views = [self.tabs.widget(i) for i in range(self.tabs.count())]
+        if not self._confirm_close(views, window=True):
+            event.ignore()             # 아니요 — 창을 닫지 않는다
+            return
         # 한 탭의 저장 결과 대화상자가 다른 탭의 대기 신호를 처리할 수 있다.
         for w in views:
             if hasattr(w, "_closing"):
@@ -475,6 +481,30 @@ class MainWindow(QMainWindow):
                 except RuntimeError:
                     pass
         super().closeEvent(event)
+
+    def _confirm_close(self, views, window: bool = False) -> bool:
+        """저장하지 않은 병합 준비(시트를 옮겨 둔 것 포함)나 P4V 결과가 있으면 닫기 전에 묻는다.
+        예전엔 Ctrl+W·✕·창 닫기가 묻지 않고 버렸다(검수 tabs_loading-01). 창을 닫을 땐 한 번만 묻는다."""
+        cells = tabs = 0
+        p4v = 0
+        for v in views:
+            n = v.pending_cells() if hasattr(v, "pending_cells") else 0
+            if n:
+                cells += n
+                tabs += 1
+            if hasattr(v, "result_unsaved") and v.result_unsaved():
+                p4v += 1
+        if not cells and not p4v:
+            return True
+        lines = []
+        if p4v:
+            lines.append(confirm.P4V_UNSAVED)
+        if cells:
+            where = f"탭 {tabs}개에 " if window else ""
+            lines.append(f"{where}저장하지 않은 병합 준비 {cells}칸이 있습니다.")
+        lines.append("버리고 닫을까요?")
+        return confirm.ask_discard(self, "\n".join(lines),
+                                   title="창 닫기" if window else "탭 닫기")
 
     def _update_tab_title(self, view: QWidget):
         # 탭 스트립의 라벨만 갱신 (타이틀바는 'ExcelMerge v<버전>'으로 고정).

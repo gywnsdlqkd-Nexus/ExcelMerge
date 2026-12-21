@@ -35,6 +35,7 @@ from PyQt5.QtWidgets import (
 )
 
 from .colref import get_column_letter
+from . import confirm
 from .compare_toolbar import add_legend, build_find_box, make_find_matcher
 from .diff3_engine import (S3_BOTH, S3_CONFLICT, S3_LEFT, S3_RIGHT, S3_SAME, SRC_LEFT,
                            SRC_RIGHT, auto_merge_plan, match_columns3, perspective,
@@ -216,6 +217,7 @@ class Diff3View(QWidget):
         self._sheet_token = 0
         self._load_ctx = None
         self._result_path = ""
+        self._result_saved = False         # P4V 병합 — 결과 파일을 이 화면에서 한 번이라도 썼나
         self._auto_on_load = False         # P4V 병합(결과 파일 있음) — 처음 여는 시트는 자동 병합 준비
         self._tmpdir = None
         self._template = ""                # 가운데 원본 사본 — 비교 기준이자 저장의 바탕
@@ -417,6 +419,7 @@ class Diff3View(QWidget):
             p.folder_loaded.connect(lambda _p: self.status.showMessage(
                 "3파일 비교는 파일만 다룹니다 — 폴더는 '＋ 새 비교' 탭에 넣으세요."))
             p.status_message.connect(self.status.showMessage)
+            p.load_guard = self._confirm_new_files
 
         self._update_result_label()
         self.status.showMessage(
@@ -433,6 +436,7 @@ class Diff3View(QWidget):
                 if record:
                     add_path_history(_HISTORY_SIDE[role], path)
         self._result_path = result or ""
+        self._result_saved = False
         self._auto_on_load = bool(result)
         self._update_result_label()
         self._start_session()
@@ -507,7 +511,37 @@ class Diff3View(QWidget):
         if self.refresh_btn.isEnabled():
             self._run_refresh()
 
+    def pending_cells(self) -> int:
+        """저장하지 않은 병합 준비 칸 수 — 모든 대상 파일, 떠나 둔 시트 포함."""
+        n = sum(len(st) for st, _mg in self._targets.values())
+        if not n and self._carry is not None:          # 키를 바꿔 다시 비교하는 중 — 되살릴 것
+            n = sum(len(v["staged"]) for v in self._carry.values())
+        for s in self._sheet_cache.values():
+            n += len(s["staged"]) + sum(len(st) for st, _mg in s.get("side", {}).values())
+        return n
+
+    def result_unsaved(self) -> bool:
+        """P4V 병합(결과 파일 있음)인데 결과를 아직 쓰지 않았거나 쓴 뒤 다시 바꿨다 — 닫으면
+        P4V 병합이 끝나지 않는다(검수 tabs_loading-01)."""
+        return bool(self._result_path) and (not self._result_saved or self._dirty_t[ROLE_BASE])
+
+    def _confirm_discard(self) -> bool:
+        n = self.pending_cells()
+        return not n or confirm.ask_discard(self, confirm.discard_text(n))
+
+    def _confirm_new_files(self, kind: str = "file") -> bool:
+        """경로칸 Enter·끌어 놓기·찾아보기로 새 파일을 넣기 전(FilePanel.load_guard).
+        폴더는 이 화면이 받지 않으므로(안내만) 묻지 않는다."""
+        if kind == "folder" or self._confirm_discard():
+            return True
+        self.status.showMessage("병합 준비를 그대로 두었습니다 — 경로칸을 되돌렸습니다.")
+        return False
+
     def _run_refresh(self):
+        # 다시 읽으면 결정이 사라진다 — 있으면 먼저 묻는다(검수 merge_save-05).
+        if not self._confirm_discard():
+            self.status.showMessage("새로고침하지 않았습니다 — 병합 준비를 그대로 두었습니다.")
+            return
         for p in self.panels.values():
             p.table._user_col_widths.clear()
             p.table._user_row_heights.clear()
@@ -2008,6 +2042,8 @@ class Diff3View(QWidget):
 
     def _on_saved(self, count: int, out: str, session=None, role: str = ROLE_BASE):
         self._save_in_flight = False
+        if role == ROLE_BASE:
+            self._result_saved = True      # 결과 파일을 썼다(P4V 병합 닫기 확인)
         self.status.discard_progress(self._save_owner)
         clear_values_cache()
         if self._closing:

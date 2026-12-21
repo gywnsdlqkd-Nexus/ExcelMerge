@@ -355,10 +355,13 @@ class StagedMergeWorker(QThread):
 
     def __init__(self, path_a, path_b, diff_matrix, row_meta, staged: dict,
                  sheet_name=None, src_path=None, src_sheet_name=None,
-                 col_meta=None):
+                 col_meta=None, extra_jobs=None):
         # staged:   {(display_r, c): 'a_to_b'|'b_to_a'}
         # row_meta: [(orig_a_row, orig_b_row), ...]
+        # extra_jobs: 같은 파일의 다른 시트들 [(diff_matrix, row_meta, staged, sheet_name, col_meta)] —
+        #   2파일 화면에서 시트를 옮겨 다니며 준비한 것을 한 번에 쓴다(시트마다 차례로 쓴다).
         super().__init__()
+        self.extra_jobs = list(extra_jobs or [])
         self.path_a = path_a
         self.path_b = path_b
         self.diff_matrix = diff_matrix
@@ -373,35 +376,45 @@ class StagedMergeWorker(QThread):
 
     def run(self):
         try:
-            total = 0
-            # a2b는 B 파일에, b2a는 A 파일에 쓴다. 방향별 패치 구성은 순수 모듈에 위임.
-            for direction, path in ((DIR_A2B, self.path_b), (DIR_B2A, self.path_a)):
-                patches, insert_rows, style_src = build_side_patches(
-                    direction, self.diff_matrix, self.row_meta, self.staged,
-                    self.col_meta)
-                delete_rows: set[int] = set()   # 1-based 행 번호(빈행 승격 결과)
-                if (patches or insert_rows) and path:
-                    # 네이티브 집계 단위 = 이 방향의 저장 하나(memo 2.1). 승격 전에 만들어
-                    # 승격 · 서식 읽기 · 저장 검증에 그대로 넘긴다. 모드는 여기서 한 번 읽힌다.
-                    scope = native.Scope("two-way " + direction)
-                    try:
-                        # insert_rows 도 넘긴다 — 새 행이 값을 채우는 열은 '빈 열' 이
-                        # 아니다. 안 넘기면 그 열을 지워 놓고 새 행은 값을 갖는 꼴이 돼
-                        # 저장 검증이 막는다.
-                        patches, delete_rows, del_cols = _promote_empty_cols_to_delete(
-                            patches, delete_rows, path, self.sheet_name,
-                            insert_rows=list(insert_rows.values()), native_scope=scope)
-                        # 삭제 승격으로 사라진 patch 키의 서식 매핑 제거
-                        style_src = {k: v for k, v in style_src.items() if k in patches}
-                        if patches or insert_rows or delete_rows or del_cols:
-                            _write_patches_to_file(
-                                path, patches, list(insert_rows.values()),
-                                delete_rows, del_cols, self.sheet_name,
-                                self.src_path, self.src_sheet_name, style_src,
-                                native_scope=scope)
-                    finally:
-                        log.info(scope.finish())
-                total += len(patches) + len(insert_rows) + len(delete_rows)
+            total = self._write_sheet(self.diff_matrix, self.row_meta, self.staged,
+                                      self.sheet_name, self.col_meta)
+            for matrix, row_meta, staged, sheet, col_meta in self.extra_jobs:
+                total += self._write_sheet(matrix, row_meta, staged, sheet, col_meta)
             self.done.emit(total)
         except Exception as e:
             self.error.emit(str(e))
+
+    def _write_sheet(self, diff_matrix, row_meta, staged, sheet_name, col_meta) -> int:
+        """한 시트의 준비를 쓴다 → 쓴 칸·행 수."""
+        total = 0
+        # a2b는 B 파일에, b2a는 A 파일에 쓴다. 방향별 패치 구성은 순수 모듈에 위임.
+        for direction, path in ((DIR_A2B, self.path_b), (DIR_B2A, self.path_a)):
+            patches, insert_rows, style_src = build_side_patches(
+                direction, diff_matrix, row_meta, staged, col_meta)
+            delete_rows: set[int] = set()   # 1-based 행 번호(빈행 승격 결과)
+            if (patches or insert_rows) and path:
+                # 네이티브 집계 단위 = 이 방향의 저장 하나(memo 2.1). 승격 전에 만들어
+                # 승격 · 서식 읽기 · 저장 검증에 그대로 넘긴다. 모드는 여기서 한 번 읽힌다.
+                scope = native.Scope("two-way " + direction)
+                try:
+                    # insert_rows 도 넘긴다 — 새 행이 값을 채우는 열은 '빈 열' 이
+                    # 아니다. 안 넘기면 그 열을 지워 놓고 새 행은 값을 갖는 꼴이 돼
+                    # 저장 검증이 막는다.
+                    patches, delete_rows, del_cols = _promote_empty_cols_to_delete(
+                        patches, delete_rows, path, sheet_name,
+                        insert_rows=list(insert_rows.values()), native_scope=scope)
+                    # 삭제 승격으로 사라진 patch 키의 서식 매핑 제거
+                    style_src = {k: v for k, v in style_src.items() if k in patches}
+                    if patches or insert_rows or delete_rows or del_cols:
+                        # 서식 소스 시트 — 다른 시트를 쓸 땐 그 시트(같은 이름)에서 가져온다
+                        src_sheet = (self.src_sheet_name if sheet_name == self.sheet_name
+                                     else sheet_name)
+                        _write_patches_to_file(
+                            path, patches, list(insert_rows.values()),
+                            delete_rows, del_cols, sheet_name,
+                            self.src_path, src_sheet, style_src,
+                            native_scope=scope)
+                finally:
+                    log.info(scope.finish())
+            total += len(patches) + len(insert_rows) + len(delete_rows)
+        return total
