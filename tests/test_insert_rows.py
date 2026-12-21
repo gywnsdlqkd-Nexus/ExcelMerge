@@ -243,7 +243,7 @@ def test_insert_with_deletion_anywhere_is_sound(tmp_path, dead):
     assert [r[0] for r in grid[8:10]] == ["새키1", "새키2"]
 
 
-def _buggy_append(sheetdata, insert_rows):
+def _buggy_append(sheetdata, insert_rows, insert_kinds=None):
     """예전 _append_rows — 빈 <row> 를 무시하고 새로 만든다."""
     from excelmerge.xlsx_writer import _TAG_C, _TAG_ROW, _cell_ref, _set_cell_value
     if not insert_rows:
