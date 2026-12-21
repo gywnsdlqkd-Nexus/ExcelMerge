@@ -413,8 +413,8 @@ class FolderCompareView(QWidget):
         # 백그라운드 스캔 — UI가 얼지 않도록. 최신 스캔만 반영(토큰).
         self._scan_token += 1
         token = self._scan_token
-        self.status.showMessage("폴더 비교 중…")
-        self.status.begin_busy()
+        self._say("폴더 비교 중…")
+        self._progress(0, 0)
         w = FolderScanWorker(self._root_a, self._root_b)
         w.done.connect(lambda es, t=token, cb=after: self._on_scan_done(es, t, cb))
         w.refined.connect(lambda ix, t=token: self._on_scan_refined(ix, t))
@@ -425,28 +425,52 @@ class FolderCompareView(QWidget):
         self._scan_worker = w
         w.start()
 
+    # ── 공유 상태바 — 숨은 탭은 덮지 않는다 ─────────────────────────────────────
+    # 폴더 병합 뒤 다시 스캔하는 2단계(정밀 확인)는 탭이 숨어 있어도 끝난다. 그 문구가 공유 상태바에
+    # 바로 쓰이면, 그사이 앞에 놓인 파일 탭의 '파일이 바뀌어 다시 비교가 필요합니다' 안내를 폴더 요약이
+    # 덮었다(검수 보완 3회차 F2). 숨어 있는 동안의 문구는 들고 있다가 이 탭을 다시 볼 때 띄운다.
+
+    def _shown(self) -> bool:
+        win = self.window()
+        return win is self or self.isVisibleTo(win)
+
+    def _say(self, msg: str):
+        if self._shown():
+            self._held_msg = ""
+            self.status.showMessage(msg)
+        else:
+            self._held_msg = msg
+
+    def _progress(self, done: int, total: int):
+        # 막대는 이 탭 것으로 표시해 두어, 숨은 뒤 끝날 때 다른 탭이 켠 막대를 끄지 않는다
+        if self._shown():
+            self.status.set_progress(done, total, owner=self)
+
+    def _end_progress(self):
+        self.status.end_progress(owner=self)
+
     def _on_scan_progress(self, done: int, total: int):
-        self.status.showMessage(f"폴더 비교 중… {done:,}/{total:,}")
-        self.status.set_progress(done, total)
+        self._say(f"폴더 비교 중… {done:,}/{total:,}")
+        self._progress(done, total)
 
     def _on_refine_progress(self, done: int, total: int):
         """2단계(내용 비교) 진행 — 목록은 이미 보이므로 상태바만 갱신한다."""
-        self.status.showMessage(f"변경 항목 정밀 확인 중… {done:,}/{total:,}")
-        self.status.set_progress(done, total)
+        self._say(f"변경 항목 정밀 확인 중… {done:,}/{total:,}")
+        self._progress(done, total)
 
     def _on_scan_error(self, msg: str):
-        self.status.end_progress()
-        self.status.showMessage(f"폴더 비교 오류: {msg}")
+        self._end_progress()
+        self._say(f"폴더 비교 오류: {msg}")
 
     def _on_scan_done(self, entries, token, after=None):
         # 더 새 스캔이 시작됐으면(낡은 결과) 무시 — 낡은 after 콜백도 폐기.
         if token != self._scan_token:
             return
-        self.status.end_progress()
+        self._end_progress()
         self._entries = entries
         self._set_nav_enabled(bool(self._entries))
         self._populate_trees()
-        self.status.showMessage(self._scan_summary_message())
+        self._say(self._scan_summary_message())
         self.title_changed.emit()
         if after:
             after()
@@ -463,7 +487,7 @@ class FolderCompareView(QWidget):
         정정이 없으면 트리를 다시 만들지 않는다(대형 폴더에서 헛일 방지)."""
         if token != self._scan_token:
             return   # 더 새 스캔이 시작됨 — 낡은 결과 폐기
-        self.status.end_progress()
+        self._end_progress()
         fixed = 0
         for i in indices or ():
             if 0 <= i < len(self._entries) and self._entries[i].status == MODIFIED:
@@ -472,7 +496,7 @@ class FolderCompareView(QWidget):
         if fixed:
             self._populate_trees()
             self.title_changed.emit()
-        self.status.showMessage(self._scan_summary_message())
+        self._say(self._scan_summary_message())
 
     def _populate_trees(self):
         self.tree_a.clear()
@@ -885,11 +909,11 @@ class FolderCompareView(QWidget):
 
         self.merge_btn_a.setEnabled(False)
         self.merge_btn_b.setEnabled(False)
-        self.status.showMessage(f"병합 중… ({dest} 폴더)")
-        self.status.begin_busy()
+        self._say(f"병합 중… ({dest} 폴더)")
+        self._progress(0, 0)
 
         w = FolderMergeWorker(pairs)
-        w.progress.connect(self.status.set_progress)
+        w.progress.connect(self._progress)
         w.done.connect(lambda d, f, m, dest=dest, rem=remaining:
                        self._on_merge_done(d, f, m, dest, rem))
         w.error.connect(self._on_merge_error)
@@ -898,7 +922,7 @@ class FolderCompareView(QWidget):
         w.start()
 
     def _on_merge_done(self, done, fails, merged_rels, dest, remaining):
-        self.status.end_progress()
+        self._end_progress()
         self._merged_files.update(merged_rels)   # 연파랑 '병합' 표시 유지
         root = self._root_a if dest == "A" else self._root_b
         written = [os.path.join(root, rel.replace("/", os.sep)) for rel in merged_rels]
@@ -916,20 +940,21 @@ class FolderCompareView(QWidget):
                     if i is not None:
                         self._staged_files[i] = d
                         self._restyle_entry(i)
+                self._apply_filter()       # 준비를 되살렸으니 다시 거른다(숨은 준비 파일 방지)
                 self._update_merge_btn()
             if fails:
                 QMessageBox.warning(
                     self, "병합 일부 실패",
                     f"{done}개 복사됨.\n실패 {len(fails)}개:\n" + "\n".join(fails[:10]))
             else:
-                self.status.showMessage(f"병합 완료 — {done}개 파일 복사됨 ({dest} 폴더)")
+                self._say(f"병합 완료 — {done}개 파일 복사됨 ({dest} 폴더)")
 
         self._rescan(after=_after)   # 상태 갱신(복사된 파일은 동일로) — _staged_files 초기화됨
 
     def _on_merge_error(self, msg: str):
-        self.status.end_progress()
+        self._end_progress()
         self._update_merge_btn()
-        self.status.showMessage(f"병합 오류: {msg}")
+        self._say(f"병합 오류: {msg}")
         QMessageBox.critical(self, "병합 오류", f"파일 복사 실패:\n{msg}")
 
     # ── 파일 비교 탭의 저장 반영(gaps-04) ─────────────────────────────────────────
@@ -962,6 +987,10 @@ class FolderCompareView(QWidget):
         if getattr(self, "_rescan_when_shown", False):
             self._rescan_when_shown = False
             self.rescan_keep_staged()
+            return
+        held = getattr(self, "_held_msg", "")
+        if held:
+            self._say(held)
 
     def rescan_keep_staged(self):
         """다시 스캔하되 파일 병합 준비(주황)와 병합 표시(연파랑)는 그대로 둔다(경로 기준으로 되살린다).
@@ -983,6 +1012,9 @@ class FolderCompareView(QWidget):
                     if i is not None:
                         self._staged_files[i] = d
                         self._restyle_entry(i)
+                # 1단계가 바로 '동일'로 낸 파일은 준비 없이 거른 트리에서 이미 숨었다 — 준비를 되살린
+                # 뒤 다시 걸러야 보인다(파일 탭 저장으로 바이트까지 같아진 경우, 검수 보완 3회차 F2).
+                self._apply_filter()
                 self._update_merge_btn()
 
         self._rescan(after=_after)

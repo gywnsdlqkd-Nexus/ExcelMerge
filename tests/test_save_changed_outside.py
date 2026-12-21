@@ -15,7 +15,7 @@ import openpyxl
 import pytest
 from PyQt5.QtWidgets import QApplication, QMessageBox
 
-from excelmerge.constants import DIR_A2B
+from excelmerge.constants import DIR_A2B, DIR_B2A
 from excelmerge.loaders import clear_values_cache, load_values_any
 
 
@@ -171,6 +171,14 @@ def _folder_merge(win, fv, eidx):
         fv.status.currentMessage()
 
 
+def _scanning(fv):
+    w = fv._scan_worker
+    try:
+        return w is not None and w.isRunning()
+    except RuntimeError:
+        return False
+
+
 def test_folder_merge_refreshes_an_open_file_tab_without_staged_cells(win, folders):
     fv, view, eidx = _folder_and_file(win, folders)
     assert view._count_changed() > 0
@@ -188,6 +196,13 @@ def test_folder_merge_keeps_staged_cells_but_blocks_the_save(win, folders, dialo
     win.tabs.setCurrentWidget(view)
     QApplication.instance().processEvents()
     assert view._staged, "준비가 있는데 마음대로 다시 비교해 준비를 버렸다"
+    assert "다시 비교가 필요" in view.status.currentMessage(), view.status.currentMessage()
+    # 숨은 폴더 탭의 다시 스캔(2단계 정밀 확인)이 끝나도 이 탭의 안내를 덮지 않는다 — 예전엔 늦게 온
+    # 폴더 요약이 안내를 덮어 이 시험이 가끔 실패했다(검수 보완 3회차 F2). 2단계가 끝날 때까지 기다려
+    # 경쟁을 매번 재현한다.
+    assert _wait(lambda: not _scanning(fv))
+    for _ in range(5):
+        QApplication.instance().processEvents()
     assert "다시 비교가 필요" in view.status.currentMessage(), view.status.currentMessage()
     view._save_staged("b")
     assert _values(b) == after_merge, "폴더 병합으로 바뀐 파일에 옛 좌표로 썼다"
@@ -319,3 +334,71 @@ def test_staged_folder_file_stays_visible_after_file_save_makes_it_same(win, fol
     assert fv._staged_files == {s: DIR_A2B}
     ia, ib = fv._pair_for_entry(s)
     assert not ia.isHidden() and not ib.isHidden(), "준비된 파일이 '변경점만 보기'에 가려졌다"
+
+
+# ── 검수 보완 3회차 F2 ────────────────────────────────────────────────────────
+
+def test_hidden_folder_tab_messages_do_not_overwrite_the_file_tab_note(win, folders, dialogs):
+    """숨은 폴더 탭의 늦은 스캔 문구(2단계 진행 · 요약)는 공유 상태바를 덮지 않고, 폴더 탭을 다시 볼 때
+    띄운다(검수 보완 3회차 F2)."""
+    fv, view, eidx = _folder_and_file(win, folders)
+    view._staged[(_row_of(view, "3"), 1)] = DIR_A2B
+    _folder_merge(win, fv, eidx)
+    win.tabs.setCurrentWidget(view)
+    QApplication.instance().processEvents()
+    note = view.status.currentMessage()
+    assert "다시 비교가 필요" in note, note
+    fv._on_refine_progress(1, 2)           # 숨은 탭에 2단계 문구가 늦게 온다
+    fv._on_scan_refined([], fv._scan_token)
+    assert view.status.currentMessage() == note
+    win.tabs.setCurrentWidget(fv)
+    QApplication.instance().processEvents()
+    assert fv.status.currentMessage().startswith("폴더 비교 —"), fv.status.currentMessage()
+
+
+def _settle(fv, rel, status="same"):
+    assert _wait(lambda: not _scanning(fv) and
+                 {e.rel_path: e.status for e in fv._entries}.get(rel) == status), \
+        [(e.rel_path, e.status) for e in fv._entries]
+    for _ in range(5):
+        QApplication.instance().processEvents()
+
+
+def test_staged_folder_file_stays_visible_when_it_becomes_byte_identical(win, folders):
+    """폴더에서 준비한 파일이 밖에서 저장돼 A 와 바이트까지 같아져도(1단계가 바로 '동일') '변경점만
+    보기'에 숨기지 않는다 — 예전엔 준비를 되살리기 전에 거른 트리가 그대로 남아 숨었다(검수 보완
+    3회차 F2)."""
+    import shutil
+    fa, fb = folders
+    fv = win.open_folder_compare(fa, fb)
+    assert _wait(lambda: bool(fv._entries) and not _scanning(fv))
+    assert fv._diff_only
+    s = next(i for i, e in enumerate(fv._entries) if e.rel_path == "s.xlsx")
+    fv._staged_files = {s: DIR_A2B}
+    fv._restyle_entry(s)
+    shutil.copyfile(os.path.join(fa, "s.xlsx"), os.path.join(fb, "s.xlsx"))
+    _bump_mtime(os.path.join(fb, "s.xlsx"))
+    assert fv.note_file_changed(os.path.join(fb, "s.xlsx"))
+    _settle(fv, "s.xlsx")
+    s = next(i for i, e in enumerate(fv._entries) if e.rel_path == "s.xlsx")
+    assert fv._staged_files == {s: DIR_A2B}
+    ia, ib = fv._pair_for_entry(s)
+    assert not ia.isHidden() and not ib.isHidden(), "준비된 파일이 '변경점만 보기'에 가려졌다"
+
+
+def test_remaining_staged_file_stays_visible_after_folder_merge(win, folders):
+    """폴더 병합 뒤 되살린 반대 방향 준비 파일도 '동일'이면 숨기지 않는다(같은 경로, 검수 보완 3회차 F2)."""
+    import shutil
+    fa, fb = folders
+    shutil.copyfile(os.path.join(fa, "s.xlsx"), os.path.join(fb, "s.xlsx"))
+    fv = win.open_folder_compare(fa, fb)
+    assert _wait(lambda: bool(fv._entries) and not _scanning(fv))
+    idx = {e.rel_path: i for i, e in enumerate(fv._entries)}
+    assert fv._entries[idx["s.xlsx"]].status == "same"
+    fv._staged_files = {idx["r.xlsx"]: DIR_A2B, idx["s.xlsx"]: DIR_B2A}
+    fv._merge_execute("b")
+    _settle(fv, "r.xlsx")
+    s = next(i for i, e in enumerate(fv._entries) if e.rel_path == "s.xlsx")
+    assert fv._staged_files == {s: DIR_B2A}
+    ia, ib = fv._pair_for_entry(s)
+    assert not ia.isHidden() and not ib.isHidden(), "남은 준비 파일이 '변경점만 보기'에 가려졌다"
