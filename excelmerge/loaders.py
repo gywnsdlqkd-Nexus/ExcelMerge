@@ -495,12 +495,17 @@ def _decode_text_bytes(data: bytes, path: str = "") -> str:
             except UnicodeDecodeError:
                 pass
             if enc == "utf-32-le":
-                # FF FE 00 00 — UTF-16 LE BOM 뒤 첫 글자가 U+0000 인 파일과 같다
-                enc, skip = "utf-16-le", 2
-                try:
-                    return data[skip:].decode(enc)
-                except UnicodeDecodeError:
-                    pass
+                # FF FE 00 00 — UTF-16 LE BOM 뒤 첫 글자가 U+0000 인 파일과 같다. 다만 UTF-16 LE 로 읽은 글이
+                # 첫 글자 뒤에도 NUL 을 품으면 깨진 UTF-32 다(끝 2바이트 잘림 · 2바이트 삽입 · 범위 밖 코드포인트) —
+                # 그대로 받으면 모든 칸에 NUL 이 낀 표가 조용히 열렸다(검수 보완 4회차). 그때는 거절한다.
+                alt = data[2:]
+                if (len(alt) % 2 == 0
+                        and "\x00" not in alt.decode("utf-16-le", errors="surrogatepass")[1:]):
+                    enc, skip = "utf-16-le", 2
+                    try:
+                        return data[skip:].decode(enc)
+                    except UnicodeDecodeError:
+                        pass
             body = data[skip:]
             if enc.startswith("utf-16") and len(body) % 2 == 0:
                 return _decode_utf16_lenient(body, enc, path)

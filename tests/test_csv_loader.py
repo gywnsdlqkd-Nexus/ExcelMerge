@@ -248,6 +248,29 @@ def test_utf16_le_whose_first_char_is_nul_is_not_refused_as_utf32(tmp_path):
     assert load_csv_as_matrix(str(p)) == [["\x00ID", "V"], ["1", "a"]]
 
 
+@pytest.mark.parametrize("damage", ["trunc2", "insert2", "badcp"])
+def test_a_broken_utf32_le_file_is_refused_not_read_as_utf16(tmp_path, damage):
+    """깨진 UTF-32 LE(바이트 수는 짝수 — 끝 2바이트 잘림 · 2바이트 삽입 · 범위 밖 코드포인트)는 UTF-16 LE 로 다시
+    읽지 않고 거절한다. 다시 읽으면 'I\\x00D\\x00' 처럼 모든 칸에 NUL 이 낀 표가 경고 없이 열렸다(검수 보완 4회차,
+    0752811 회귀). 첫 글자가 U+0000 인 진짜 UTF-16 LE 는 위 시험처럼 계속 열린다."""
+    from excelmerge.loaders import BrokenUtf16Error, load_csv_as_matrix
+    raw = b"\xff\xfe\x00\x00" + ("ID,Name,V\r\n" + _u16_rows()).encode("utf-32-le")
+    ok = tmp_path / "ok.csv"
+    ok.write_bytes(raw)
+    assert len(load_csv_as_matrix(str(ok))) == 41
+    if damage == "trunc2":
+        bad = raw[:-2]
+    elif damage == "insert2":
+        bad = raw[:400] + b"XY" + raw[400:]
+    else:
+        bad = raw[:400] + (0x110000).to_bytes(4, "little") + raw[404:]
+    assert len(bad) % 2 == 0
+    p = tmp_path / f"{damage}.csv"
+    p.write_bytes(bad)
+    with pytest.raises(BrokenUtf16Error):
+        load_csv_as_matrix(str(p))
+
+
 def test_compare_status_shows_the_lone_surrogate_note(qapp, tmp_path, monkeypatch):
     """화면은 '비교 완료' 상태바에 바꾼 글자 안내를 덧붙인다 — 조용히 바꾸지 않는다."""
     import time
