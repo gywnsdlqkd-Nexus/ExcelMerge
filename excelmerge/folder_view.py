@@ -551,8 +551,11 @@ class FolderCompareView(QWidget):
             if eidx is not None and eidx >= 0:
                 e = self._entries[eidx]
                 # 병합됨(연파랑) 파일은 동일이 됐어도 계속 표시 — 병합 결과 확인용.
+                # 병합 준비(주황)한 파일도 — 파일 탭 저장으로 값이 같아져 숨으면, 보이지 않는 파일을
+                # '폴더로 병합'이 통째로 덮어썼다(검수 보완 2회차 F2).
                 hide = (self._diff_only and e.status == SAME
-                        and e.rel_path not in self._merged_files)
+                        and e.rel_path not in self._merged_files
+                        and eidx not in self._staged_files)
                 ia.setHidden(hide)
                 ib.setHidden(hide)
         # 보이는 파일이 하나도 없는 폴더 노드는 숨김(양쪽 동일 구조라 각각 계산해도 일치).

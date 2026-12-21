@@ -289,3 +289,33 @@ def test_saving_one_tab_rechecks_another_tab_with_the_same_file(win, tmp_path, d
     QApplication.instance().processEvents()
     assert v3._staged, "준비가 있는 탭을 마음대로 다시 비교했다"
     assert "다시 비교가 필요" in v3.status.currentMessage(), v3.status.currentMessage()
+
+
+def test_staged_folder_file_stays_visible_after_file_save_makes_it_same(win, folders):
+    """폴더에서 병합 준비(주황)한 파일을 파일 탭에서 저장해 값이 같아져도 '변경점만 보기'에 숨기지 않는다.
+    예전엔 숨은 채 준비와 병합 버튼이 살아 있어, 다른 파일만 보고 병합을 누르면 보이지 않는 파일을 통째로
+    덮어썼다(검수 보완 2회차 F2)."""
+    fv, view, eidx_s = _folder_and_file(win, folders, "s.xlsx")
+    assert fv._diff_only
+    fv._staged_files = {eidx_s: DIR_A2B}
+    fv._restyle_entry(eidx_s)
+    view._staged[(_row_of(view, "1"), 1)] = DIR_A2B
+    view._save_staged("b")
+    assert _wait(lambda: not view._saving_now() and _compared(view))
+    win.tabs.setCurrentWidget(fv)
+
+    def settled():
+        w = fv._scan_worker
+        try:
+            running = w is not None and w.isRunning()
+        except RuntimeError:
+            running = False
+        return (not running and
+                {e.rel_path: e.status for e in fv._entries}.get("s.xlsx") == "same")
+    assert _wait(settled), [(e.rel_path, e.status) for e in fv._entries]
+    for _ in range(5):
+        QApplication.instance().processEvents()
+    s = next(i for i, e in enumerate(fv._entries) if e.rel_path == "s.xlsx")
+    assert fv._staged_files == {s: DIR_A2B}
+    ia, ib = fv._pair_for_entry(s)
+    assert not ia.isHidden() and not ib.isHidden(), "준비된 파일이 '변경점만 보기'에 가려졌다"
