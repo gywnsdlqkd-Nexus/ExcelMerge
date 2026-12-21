@@ -267,7 +267,7 @@ class MainWindow(QMainWindow):
         view.panel_b.file_loaded.connect(lambda _p, v=view: self._update_tab_title(v))
         view.folder_requested.connect(
             lambda side, p, v=view: self._convert_to_folder(v, side, p))
-        view.file_saved.connect(self._on_file_saved)
+        view.file_saved.connect(lambda path, v=view: self._on_file_saved(path, v))
 
     def open_file_compare(self, path_a: str = "", path_b: str = "",
                           record: bool = True) -> DiffView:
@@ -398,13 +398,18 @@ class MainWindow(QMainWindow):
             if isinstance(w, DiffView):
                 w.on_files_changed_outside(norm)
 
-    def _on_file_saved(self, path: str):
-        """파일 비교 탭이 저장했다 — 그 파일이 든 폴더 비교 탭이 목록을 다시 판정한다(검수 gaps-04)."""
+    def _on_file_saved(self, path: str, sender=None):
+        """파일 비교 탭이 저장했다 — 그 파일이 든 폴더 비교 탭이 목록을 다시 판정하고(검수 gaps-04),
+        같은 파일을 연 **다른** 파일 비교 탭은 폴더 병합 때와 같이 다시 비교하거나 다시 비교가 필요하다고
+        알린다. 예전엔 그 탭이 낡은 값을 그대로 보여 주다 저장할 때에야 막혔다(검수 보완 F2)."""
         from .folder_view import FolderCompareView
+        norm = {self._norm(path)} if path else set()
         for i in range(self.tabs.count()):
             w = self.tabs.widget(i)
             if isinstance(w, FolderCompareView):
                 w.note_file_changed(path)
+            elif isinstance(w, DiffView) and w is not sender and norm:
+                w.on_files_changed_outside(norm)
 
     # ── 중복 탭 탐색 ──────────────────────────────────────────────────────────
 

@@ -60,6 +60,8 @@ def _file_stat(path: str):
 
 _CHANGED_OUTSIDE = ("저장할 파일이 이 화면 밖에서 바뀌었습니다 — 덮어쓰지 않았습니다.\n"
                     "새로고침(F5)으로 다시 읽은 뒤 병합하세요.\n\n")
+_SRC_CHANGED_OUTSIDE = ("값을 가져올 파일이 이 화면 밖에서 바뀌었습니다 — 저장하지 않았습니다.\n"
+                        "새로고침(F5)으로 다시 읽은 뒤 병합하세요.\n\n")
 
 
 def _identity_in(matrix, col_meta, key_row, key_col, r: int, c: int):
@@ -2004,6 +2006,18 @@ class DiffView(QWidget):
             # 함께 쓸 다른 시트도 그 시트를 읽을 때의 상태와 같아야 한다.
             self.status.showMessage("파일이 바뀌어 다시 비교가 필요합니다 — 새로고침(F5)으로 다시 비교하세요.")
             QMessageBox.warning(self, "저장하지 않음", _CHANGED_OUTSIDE + path)
+            return
+        # 값을 가져올 쪽(소스)도 — 쓰기는 소스 파일을 비교 때의 행 번호로 다시 열어 값의 종류·서식을 가져온다.
+        # 소스에 행이 끼면 다른 행의 종류가 붙어 숫자 30 이 글자 '30' 으로 조용히 저장되거나, 원인을 알 수 없는
+        # '저장 검증 실패' 로 막혔다(검수 보완 F2 · F3).
+        src_side = "b" if side == "a" else "a"
+        src_file = self.panels[src_side].get_path()
+        src_stat = _file_stat(src_file) if src_file else None
+        if self._changed_outside(src_side) or any(
+                snap["stats"] is not None and snap["stats"][1 - i_side] != src_stat
+                for _n, snap, _st in jobs):
+            self.status.showMessage("파일이 바뀌어 다시 비교가 필요합니다 — 새로고침(F5)으로 다시 비교하세요.")
+            QMessageBox.warning(self, "저장하지 않음", _SRC_CHANGED_OUTSIDE + src_file)
             return
 
         # 저장하지 않는 쪽 경로를 빈 문자열로 전달 → Worker가 해당 파일은 건드리지 않음

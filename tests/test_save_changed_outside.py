@@ -205,3 +205,87 @@ def test_saving_in_a_file_tab_updates_the_folder_list(win, folders):
     assert _wait(lambda: {e.rel_path: e for e in fv._entries}["s.xlsx"].status == "same"), \
         [(e.rel_path, e.status) for e in fv._entries]
     assert rel  # 목록이 있다
+
+
+# ── 검수 보완 F2 ──────────────────────────────────────────────────────────────
+
+def test_file_save_keeps_the_folder_staged_color_after_the_refine_pass(win, folders):
+    """파일 탭 저장 뒤 폴더 탭이 다시 판정할 때 2단계(값 정밀 확인)가 트리를 다시 그려도 다른 파일의 병합
+    준비(주황)가 남는다 — 예전엔 노랑으로 덮여, 보이지 않는 준비 파일까지 병합 버튼이 덮어썼다."""
+    from excelmerge.folder_view import DIFF_COLORS
+    fv, view, eidx_s = _folder_and_file(win, folders, "s.xlsx")
+    eidx_r = next(i for i, e in enumerate(fv._entries) if e.rel_path == "r.xlsx")
+    fv._staged_files = {eidx_r: DIR_A2B}
+    fv._restyle_entry(eidx_r)
+    view._staged[(_row_of(view, "1"), 1)] = DIR_A2B
+    view._save_staged("b")
+    assert _wait(lambda: not view._saving_now() and _compared(view))
+    win.tabs.setCurrentWidget(fv)
+
+    def settled():
+        w = fv._scan_worker
+        try:
+            running = w is not None and w.isRunning()
+        except RuntimeError:
+            running = False
+        return (not running and
+                {e.rel_path: e.status for e in fv._entries}.get("s.xlsx") == "same")
+    assert _wait(settled), [(e.rel_path, e.status) for e in fv._entries]
+    for _ in range(5):
+        QApplication.instance().processEvents()
+    r = next(i for i, e in enumerate(fv._entries) if e.rel_path == "r.xlsx")
+    assert fv._staged_files == {r: DIR_A2B}
+    ia, ib = fv._pair_for_entry(r)
+    want = DIFF_COLORS["staged"].name()
+    assert ia.background(0).color().name() == want and ib.background(0).color().name() == want, \
+        "준비는 살아 있는데 주황 표시가 사라졌다"
+
+
+def test_save_refuses_when_the_source_file_changed_after_the_compare(win, tmp_path, dialogs):
+    """값을 가져올 쪽(소스)이 밖에서 바뀌어도 막는다 — 소스 칸의 종류·서식을 비교 때 행 번호로 읽기 때문에,
+    소스에 행이 끼면 숫자 30 이 다른 행의 글자 종류로 조용히 '30' 이 됐다."""
+    a = _xlsx(tmp_path / "a.xlsx", [["ID", "Val"], [1, 10], [2, "n/a"], [3, 30], [4, 40]])
+    b = _xlsx(tmp_path / "b.xlsx", [["ID", "Val"], [1, 10], [2, "n/a"], [3, 333], [4, 40]])
+    view = win.open_file_compare(a, b)
+    assert _wait(lambda: _compared(view))
+    view._staged[(_row_of(view, "3"), 1)] = DIR_A2B
+    wb = openpyxl.load_workbook(a)
+    wb.active.insert_rows(2)
+    wb.active["A2"], wb.active["B2"] = 0, 0
+    wb.save(a)
+    _bump_mtime(a)
+    before = _values(b)
+    view._save_staged("b")
+    assert not view._saving_now()
+    assert _values(b) == before
+    assert any(k == "warning" and "값을 가져올 파일" in t for k, _ti, t in dialogs), dialogs
+    assert view._staged
+
+
+def test_saving_one_tab_rechecks_another_tab_with_the_same_file(win, tmp_path, dialogs):
+    """같은 파일을 연 다른 파일 탭 — 준비가 없으면 다시 볼 때 다시 비교하고, 있으면 준비를 두고 안내한다."""
+    a = _xlsx(tmp_path / "a.xlsx", [["ID", "V"], ["1", "x"], ["3", "30"]])
+    c = _xlsx(tmp_path / "c.xlsx", [["ID", "V"], ["1", "z"], ["3", "333"]])
+    b = _xlsx(tmp_path / "b.xlsx", [["ID", "V"], ["1", "y"], ["3", "333"]])
+    v1 = win.open_file_compare(a, b)
+    assert _wait(lambda: _compared(v1))
+    v2 = win.open_file_compare(c, b)
+    assert _wait(lambda: _compared(v2))
+    v3 = win.open_file_compare(b, a)
+    assert _wait(lambda: _compared(v3))
+    v3._staged[(_row_of(v3, "1"), 1)] = DIR_A2B          # 준비가 있는 탭
+    win.tabs.setCurrentWidget(v1)
+    v1._staged[(_row_of(v1, "3"), 1)] = DIR_A2B
+    v1._save_staged("b")
+    assert _wait(lambda: not v1._saving_now() and v1._post_save_carry is None and _compared(v1))
+    win.tabs.setCurrentWidget(v2)
+
+    def b_val_of_3():
+        if not _compared(v2):
+            return None
+        return v2._diff_matrix[_row_of(v2, "3")][1][2]
+    assert _wait(lambda: b_val_of_3() == "30"), "같은 파일을 연 다른 탭이 낡은 값을 보여 준다"
+    win.tabs.setCurrentWidget(v3)
+    QApplication.instance().processEvents()
+    assert v3._staged, "준비가 있는 탭을 마음대로 다시 비교했다"
+    assert "다시 비교가 필요" in v3.status.currentMessage(), v3.status.currentMessage()

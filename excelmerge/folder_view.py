@@ -491,6 +491,13 @@ class FolderCompareView(QWidget):
             self.tree_b.expandAll()
         finally:
             self._syncing = False
+        # 병합 준비(주황)는 상태색으로 다시 칠하면 사라진다 — 준비는 살아 있는데 안 보여, 병합을 누르면
+        # 보이지 않는 파일까지 덮어썼다(검수 보완 F2: 파일 탭 저장 뒤 다시 판정의 2단계가 트리를 다시 그림).
+        if self._staged_files:
+            pair_of = {ia.data(0, _ROLE_ENTRY): (ia, ib) for ia, ib in self._pairs}
+            for e in list(self._staged_files):
+                if e in pair_of and 0 <= e < len(self._entries):
+                    self._restyle_entry(e, pair_of[e])
         self._apply_filter()
 
     def _add_children(self, node: _Node, parent_a, parent_b):
@@ -821,8 +828,8 @@ class FolderCompareView(QWidget):
                 self._restyle_entry(e)
         self._update_merge_btn()
 
-    def _restyle_entry(self, eidx: int):
-        pair = self._pair_for_entry(eidx)
+    def _restyle_entry(self, eidx: int, pair=None):
+        pair = pair or self._pair_for_entry(eidx)
         if not pair:
             return
         ia, ib = pair
