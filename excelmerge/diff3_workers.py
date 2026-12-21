@@ -155,7 +155,7 @@ def write_merge3(template: str, out_path: str, sheets: list, sources: dict, *,
 
     allow_ref_breaks=False 면 모든 시트를 쓴 뒤 행 삭제로 새로 #REF! 가 된 수식을 모아
     RefBreaksError 로 알리고 결과 파일은 바꾸지 않는다(한 번에 묻도록 시트마다 멈추지 않는다).
-    info 를 주면 {"recalc", "ref_breaks"} 를 채운다(_write_patches_to_file).
+    info 를 주면 {"recalc", "manual_calc", "ref_breaks"} 를 채운다(_write_patches_to_file).
     """
     info = {} if info is None else info
     target = out_path
@@ -208,12 +208,14 @@ class Merge3Worker(QThread):
         self.args = (template, out_path, sheets, sources)
         self.allow_ref_breaks = allow_ref_breaks
         self.recalc = False
+        self.manual_calc = False
 
     def run(self):
         try:
             info: dict = {}
             n = write_merge3(*self.args, allow_ref_breaks=self.allow_ref_breaks, info=info)
             self.recalc = bool(info.get("recalc"))
+            self.manual_calc = bool(info.get("manual_calc"))
             self.done.emit(n)
         except RefBreaksError as e:
             self.ref_breaks.emit(e.breaks)

@@ -11,13 +11,20 @@
 from PyQt5.QtWidgets import QMessageBox
 
 RECALC_NOTE = "수식 칸은 Excel 에서 열 때 다시 계산됩니다."
+# 수동 계산 통합문서는 Excel 이 fullCalcOnLoad 를 따르지 않는다 — 열어도 수식 결과가 옛 값이다(숨은 Excel 실측,
+# 44차 Data_AttendanceReward_CS). 계산 방식은 기획자가 큰 표의 속도를 위해 고른 설정이라 바꾸지 않고 알린다.
+MANUAL_CALC_NOTE = ("이 통합문서는 수동 계산이라 Excel 에서 열어도 수식 칸이 다시 계산되지 않습니다 — "
+                    "Excel 에서 F9(모두 계산)를 누른 뒤 저장해야 수식 결과가 맞습니다. "
+                    "그 전에 데이터 변환기를 돌리면 옛 값이 들어갑니다.")
 _EXAMPLES = 3
 
 
 def recalc_note(worker) -> str:
     """저장을 마친 워커가 '수식이 있는 통합문서' 를 썼으면 안내 한 줄(앞에 빈 줄), 아니면 ''."""
     try:
-        return "\n\n" + RECALC_NOTE if getattr(worker, "recalc", False) else ""
+        if not getattr(worker, "recalc", False):
+            return ""
+        return "\n\n" + (MANUAL_CALC_NOTE if getattr(worker, "manual_calc", False) else RECALC_NOTE)
     except RuntimeError:                     # 워커 C++ 객체가 이미 지워졌다
         return ""
 
@@ -33,6 +40,8 @@ def ref_breaks_text(breaks) -> str:
     ex = ", ".join(_example(b) for b in breaks[:_EXAMPLES])
     more = " …" if len(breaks) > _EXAMPLES else ""
     return (f"행 삭제로 수식 {len(breaks)}개가 #REF! 가 됩니다(예: {ex}{more}).\n"
+            "그 칸을 가리키는 다른 수식(예: 아래로 이어지는 ID =윗칸+1)도 Excel 에서 다시 계산하면 "
+            "연쇄로 #REF! 가 됩니다.\n"
             "그래도 저장할까요?")
 
 

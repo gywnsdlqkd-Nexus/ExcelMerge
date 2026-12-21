@@ -528,11 +528,16 @@ def _self_referencing(path: str, self_sheet=None) -> set:
     """
     out = set()
     with zipfile.ZipFile(path) as zf:
+        # 자기 셀인지는 **그 수식이 든 시트**의 이름으로 가린다. 고친 시트(self_sheet) 이름으로 모든 시트를
+        # 보면, 다른 시트 Calc!B3 의 'Data!B3'(행을 당긴 정상 참조)을 자기 셀로 오판해 저장이 통째로
+        # 막혔다(검수 보완 F5). 이름을 못 읽으면 접두 없는 참조만 자기 시트로 본다.
+        name_of = {part: name for name, part in _worksheet_parts(zf)}
         for sp in sorted(n for n in zf.namelist()
                          if n.startswith("xl/worksheets/") and n.endswith(".xml")):
             sd = etree.fromstring(zf.read(sp)).find(_TAG_SHEETDATA)
             if sd is None:
                 continue
+            here = name_of.get(sp)
             for c_el in sd.iter(_TAG_C):
                 f_el = c_el.find(_TAG_F)
                 if f_el is None:
@@ -542,7 +547,7 @@ def _self_referencing(path: str, self_sheet=None) -> set:
                 if not body or _ref_parts(own) is None:
                     continue
                 if any(tok[0] == "ref"
-                       and _prefix_targets_self(tok[1], self_sheet)
+                       and _prefix_targets_self(tok[1], here)
                        and _ref_covers(tok[2], own)
                        for tok in _formula_tokens(body)):
                     out.add(f"{sp}!{own}")
@@ -921,8 +926,10 @@ def _write_patches_to_file(
                                             self_sheet, breaks, has_formula)
                 if new is not None:
                     replaced[wb_part] = new
+            manual = has_formula and wb_part in names_in_zip and _calc_mode_manual(zin.read(wb_part))
             if info is not None:
                 info["recalc"] = bool(info.get("recalc")) or has_formula
+                info["manual_calc"] = bool(info.get("manual_calc")) or manual
                 info.setdefault("ref_breaks", []).extend(breaks)
             if breaks and not allow_ref_breaks:
                 raise RefBreaksError(breaks)
@@ -960,6 +967,16 @@ _F_ELEM_RE = re.compile(rb"<(?:[A-Za-z_][\w.-]*:)?f[\s>/]")
 _AFTER_CALCPR = frozenset({"oleSize", "customWorkbookViews", "pivotCaches", "smartTagPr",
                            "smartTagTypes", "webPublishing", "fileRecoveryPr",
                            "webPublishObjects", "extLst"})
+
+
+_CALC_MANUAL_RE = re.compile(
+    rb"""<(?:[A-Za-z_][\w.-]*:)?calcPr\b[^>]*\bcalcMode\s*=\s*["']manual["']""")
+
+
+def _calc_mode_manual(workbook_xml: bytes) -> bool:
+    """workbook.xml 의 calcPr 가 수동 계산(calcMode="manual")인가. Excel 은 수동 계산 통합문서에서
+    fullCalcOnLoad 를 따르지 않아, 저장 뒤 열어도 수식 결과가 옛 값이다(F9 를 눌러야 맞는다)."""
+    return _CALC_MANUAL_RE.search(workbook_xml or b"") is not None
 
 
 def _has_formula_bytes(data: bytes) -> bool:
@@ -1857,6 +1874,12 @@ def _formula_tokens(formula: str):
             continue
         if i == 0 or not (formula[i - 1].isalnum() or formula[i - 1] in "_.$!"):
             m = _F_TOKEN.match(formula, i)
+            if m and m.group("prefix") and i > 0 and formula[i - 1] == ":":
+                # 3D 참조(Data:Data2!C8)의 끝 시트 — Excel 은 시트 묶음 참조를 행 삭제로 고치지 않는다.
+                # 'Data2!C8' 만 떼어 보면 Data2 참조로 오인해 당겼다(검수 보완 F5, 정답지 대조).
+                buf.append(m.group(0))
+                i = m.end()
+                continue
             if m:
                 if buf:
                     yield ("text", "".join(buf))

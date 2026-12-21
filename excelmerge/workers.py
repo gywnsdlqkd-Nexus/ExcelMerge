@@ -392,6 +392,7 @@ class StagedMergeWorker(QThread):
         self.src_sheet_name = src_sheet_name
         self.allow_ref_breaks = allow_ref_breaks
         self.recalc = False
+        self.manual_calc = False     # 수식이 있는 그 통합문서가 수동 계산(calcMode="manual")이다
 
     def run(self):
         try:
@@ -522,6 +523,7 @@ class StagedMergeWorker(QThread):
         finally:
             log.info(scope.finish())
         self.recalc = self.recalc or bool(winfo.get("recalc"))
+        self.manual_calc = self.manual_calc or bool(winfo.get("manual_calc"))
         # 저장 완료 안내는 **준비한 칸 수** — 화면의 '○개 셀 대기 중' 과
         # 같은 단위다. 예전엔 새 행·지운 행을 1 로 세서, 칸 40개를 준비한
         # 새 행 2개가 '2개 셀이 저장됐습니다' 로 나왔다.

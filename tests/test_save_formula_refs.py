@@ -397,3 +397,88 @@ def test_two_way_multi_sheet_asks_once_before_writing_any_sheet(qapp, tmp_path, 
         assert _formulas(b, "S2")[2] == ["4", "=#REF!"]
     finally:
         win.close(); win.deleteLater(); qapp.processEvents()
+
+
+# ── 검수 보완 F5 ──────────────────────────────────────────────────────────────
+
+def test_a_manual_calc_book_says_f9_instead_of_recalc_on_open(tmp_path):
+    """수동 계산 통합문서는 Excel 이 fullCalcOnLoad 를 따르지 않는다 — '열 때 다시 계산됩니다' 는 사실이
+    아니다. 계산 방식은 그대로 두고 F9 를 안내한다."""
+    from excelmerge import save_guard
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Data"
+    for r in DATA + [[6, "=A6+1"]]:
+        ws.append(r)
+    wb.calculation.calcMode = "manual"
+    p = str(tmp_path / "m.xlsx")
+    wb.save(p)
+    info = {}
+    xw._write_patches_to_file(p, {"B2": "x"}, info=info)
+    calc, _ = _calcpr(p)
+    assert calc.get("calcMode") == "manual", "사용자가 고른 계산 방식을 바꿨다"
+    assert info["recalc"] and info["manual_calc"]
+
+    class W:
+        recalc, manual_calc = True, True
+    note = save_guard.recalc_note(W())
+    assert "F9" in note and "열 때 다시 계산됩니다" not in note
+    W.manual_calc = False
+    assert save_guard.recalc_note(W()).strip() == save_guard.RECALC_NOTE
+    auto = _book(tmp_path / "a.xlsx", DATA + [[6, "=A6+1"]])
+    info = {}
+    xw._write_patches_to_file(auto, {"B2": "x"}, info=info)
+    assert info["recalc"] and not info["manual_calc"]
+
+
+def test_another_sheet_pointing_one_row_off_is_not_a_false_circular_ref(tmp_path):
+    """다른 시트 Calc!B4 = Data!B5 를 행 삭제로 Data!B4 로 당기면, 고친 시트 이름으로 모든 시트를 보던 순환
+    검사가 '자기 셀' 로 오판해 저장을 통째로 막았다(수정 전 코드로는 저장됐다)."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Data"
+    for r in [["ID", "V"]] + [[i, i * 10] for i in range(1, 7)]:
+        ws.append(r)
+    calc = wb.create_sheet("Calc")
+    for i in range(1, 7):
+        calc.cell(row=i, column=2, value=f"=Data!B{i + 1}")
+    p = str(tmp_path / "c.xlsx")
+    wb.save(p)
+    xw._write_patches_to_file(p, {}, delete_row_nums={4}, sheet_name="Data", allow_ref_breaks=True)
+    got = [r[1] for r in _formulas(p, "Calc")]
+    assert got == ["=Data!B2", "=Data!B3", "=Data!#REF!", "=Data!B4", "=Data!B5", "=Data!B6"], got
+
+
+def test_a_real_self_reference_on_another_sheet_is_still_caught(tmp_path):
+    """다른 시트 안의 진짜 순환(그 시트 자신을 이름으로 가리킴)은 그대로 잡는다."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Calc"
+    ws["B3"] = "=Calc!B4+1"
+    p = str(tmp_path / "s.xlsx")
+    wb.save(p)
+    out = str(tmp_path / "s2.xlsx")
+    wb2 = openpyxl.load_workbook(p)
+    wb2["Calc"]["B3"] = "=Calc!B3+1"
+    wb2.save(out)
+    assert xw._self_referencing(out, "Data") == {"xl/worksheets/sheet1.xml!B3"}
+    assert xw._self_referencing(p, "Data") == set()
+
+
+def test_a_3d_reference_is_left_alone_like_excel():
+    """Data:Data2!C8 — Excel 은 시트 묶음 참조를 행 삭제로 고치지 않는다(정답지 대조). 끝 시트만 떼어 당겼다."""
+    assert xw._rewrite_formula_rows("SUM(Data:Data2!C8)", {3}, "Data2", bare_self=False) == \
+        "SUM(Data:Data2!C8)"
+    assert xw._rewrite_formula_rows("SUM(Data:Data2!C8)", {3}, "Data", bare_self=False) == \
+        "SUM(Data:Data2!C8)"
+    assert xw._rewrite_formula_rows("SUM('A b:C d'!C8)", {3}, "C d", bare_self=False) == \
+        "SUM('A b:C d'!C8)"
+    assert xw._rewrite_formula_rows("Data2!C8+SUM(A1:A9)", {3}, "Data2", bare_self=False) == \
+        "Data2!C7+SUM(A1:A9)"
+    assert xw._rewrite_formula_rows("SUM(A1:A9)", {3}, "Data2") == "SUM(A1:A8)"
+
+
+def test_ref_break_question_warns_about_chained_ids():
+    from excelmerge import save_guard
+    text = save_guard.ref_breaks_text([{"sheet": "E", "cell": "A22", "formula": "=A21+1"}])
+    assert "수식 1개" in text and "연쇄" in text
