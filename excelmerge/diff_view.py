@@ -1014,8 +1014,11 @@ class DiffView(QWidget):
             self._focus_grid()
         else:
             anchor = self._key_anchor_label()
+            # 키를 바꿔 다시 비교해도 빠진 행은 알린다 — 예전엔 처음 비교에서만 알려, 중복 많은 열로 키를
+            # 바꾼 사용자가 빠진 행을 몰랐다(검수 보완 F8).
+            warn = f"  | ⚠ {dropped}개 행이 키 중복/공백으로 비교에서 제외됨" if dropped else ""
             self.status.showMessage(
-                f"키 헤더: {anchor}  |  {rows}행 × {cols}열  |  변경된 셀: {changed}개  "
+                f"키 헤더: {anchor}  |  {rows}행 × {cols}열  |  변경된 셀: {changed}개{warn}  "
                 "| 셀 선택 후 우클릭 → 병합 준비 → 선택 병합 저장"
             )
         # 첫 결과가 화면에 떴으니 미뤄둔 시트 탭 색칠을 이제 시작(임계 경로 밖).

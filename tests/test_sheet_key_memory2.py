@@ -351,3 +351,14 @@ def test_multi_sheet_file_keeps_no_file_level_memory(win, three_sheets):
     view2 = _open(win, b, a)
     _goto_sheet(view2, "Reward")
     assert view2._key_col == 0
+
+
+def test_key_change_still_reports_dropped_rows(win, tmp_path):
+    """키를 바꿔 다시 비교해도 키 중복으로 빠진 행을 상태바에 알린다(검수 보완 F8 — 처음 비교에서만 알렸다)."""
+    a = _xlsx(tmp_path / "a.xlsx", {"S": REW_A})
+    b = _xlsx(tmp_path / "b.xlsx", {"S": REW_B})
+    view = _open(win, a, b)
+    view._on_key_col_changed(1)                      # ItemID — 중복(100 두 번)
+    assert _wait(lambda: view._key_col == 1 and _compared(view))
+    msg = view.status.currentMessage()
+    assert msg.startswith("키 헤더") and "키 중복/공백으로 비교에서 제외" in msg, msg

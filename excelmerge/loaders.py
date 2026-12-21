@@ -508,7 +508,14 @@ def load_csv_as_matrix(path: str, progress=None) -> list[list[str]]:
     with open(path, "rb") as f:
         text = _decode_text_bytes(f.read())
     # newline="" — 파일을 newline="" 로 연 것과 같다(따옴표 안 줄바꿈을 csv 가 그대로 받는다).
-    rows = list(csv.reader(io.StringIO(text, newline=""), delimiter=delim))
+    try:
+        rows = list(csv.reader(io.StringIO(text, newline=""), delimiter=delim))
+    except csv.Error as e:
+        # 예: BOM 은 UTF-16 인데 중간에 바이트가 하나 끼어 정렬이 깨진 파일 — 줄바꿈·쉼표가 엉뚱한 글자로
+        # 풀려 나머지 전부가 한 칸이 된다. 예전엔 'field larger than field limit (131072)' 만 떴다.
+        raise ValueError(
+            f"CSV 를 읽지 못했습니다 — 칸 하나가 너무 길거나 따옴표가 닫히지 않았습니다. 파일 인코딩이 "
+            f"깨졌을 수 있습니다(UTF-16 파일 중간이 잘렸거나 다른 인코딩이 섞임).\n{path}\n({e})") from e
     width = max((len(r) for r in rows), default=0)
     matrix = [r + [""] * (width - len(r)) for r in rows]
     if progress is not None:

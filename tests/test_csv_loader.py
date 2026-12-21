@@ -138,3 +138,18 @@ def test_compare_two_csv(tmp_path):
     m, meta = compute_diff(ma, mb, key_col=0, key_row=0)
     # 2행(ID=2)의 V열이 modified
     assert m[2][1][0] == "modified"
+
+
+def test_a_broken_utf16_csv_says_why_in_korean(tmp_path):
+    """BOM 은 UTF-16 인데 중간에 바이트 하나가 끼어 정렬이 깨진 파일 — 나머지가 한 칸이 돼 csv 가 거절한다.
+    예전엔 영어 내부 메시지('field larger than field limit')만 떴다(검수 보완 F8)."""
+    import pytest as _pytest
+    from excelmerge.loaders import load_csv_as_matrix
+    rows = "\r\n".join(f"K{i},{'가' * 40},{i}" for i in range(4000))
+    data = ("ID,Text,N\r\n" + rows).encode("utf-16")
+    half = len(data) // 3
+    p = tmp_path / "broken.csv"
+    p.write_bytes(data[:half] + b"_QA" + data[half:])
+    with _pytest.raises(ValueError) as ei:
+        load_csv_as_matrix(str(p))
+    assert "CSV 를 읽지 못했습니다" in str(ei.value) and "인코딩" in str(ei.value)
