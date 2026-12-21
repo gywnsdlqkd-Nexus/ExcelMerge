@@ -482,3 +482,29 @@ def test_ref_break_question_warns_about_chained_ids():
     from excelmerge import save_guard
     text = save_guard.ref_breaks_text([{"sheet": "E", "cell": "A22", "formula": "=A21+1"}])
     assert "수식 1개" in text and "연쇄" in text
+
+
+def test_a_sheet_prefixed_range_end_is_still_pulled_like_excel():
+    """범위 끝에 시트 이름이 붙은 꼴(Data!C2:'Data'!C10 · INDEX(…):Data!C10)은 3D 참조가 아니다 — Excel 은 행을
+    지우면 끝을 당긴다. 3D 를 가리려던 규칙이 이것까지 글자로 남겨 합계 범위가 한 줄 늘었다(검수 보완 2회차 F5,
+    Excel 정답지 대조)."""
+    rw = xw._rewrite_formula_rows
+    assert rw("SUM(Data!C2:'Data'!C10)", {3}, "Data", bare_self=True) == "SUM(Data!C2:'Data'!C9)"
+    assert rw("SUM(Data!C2:Data!C10)", {3}, "Data", bare_self=False) == "SUM(Data!C2:Data!C9)"
+    assert rw("SUM('My D'!C2:'My D'!C10)", {3}, "My D", bare_self=False) == "SUM('My D'!C2:'My D'!C9)"
+    assert rw("SUM(INDEX(C:C,2):Data!C10)", {3}, "Data", bare_self=True) == "SUM(INDEX(C:C,2):Data!C9)"
+    assert rw("SUM(OFFSET(A1,1,0):Data!C10)", {3}, "Data", bare_self=False) == \
+        "SUM(OFFSET(A1,1,0):Data!C9)"
+    assert rw("SUM(C2:Data!C10)", {3}, "Data", bare_self=True) == "SUM(C2:Data!C9)"
+    # 3D 는 그대로
+    assert rw("SUM(Data:Data2!C8)", {3}, "Data2", bare_self=False) == "SUM(Data:Data2!C8)"
+    assert rw("SUM('A b':Data2!C8)", {3}, "Data2", bare_self=False) == "SUM('A b':Data2!C8)"
+
+
+def test_recalc_note_warns_about_an_excel_already_in_manual_mode():
+    """Excel 의 계산 방식은 Excel 전체에 걸린다 — 수동 계산 통합문서를 먼저 열어 둔 Excel 은 fullCalcOnLoad 를
+    따르지 않는다. 자동 계산 저장본의 안내도 그 경우와 F9 를 알린다(검수 보완 2회차 F5)."""
+    from excelmerge import save_guard
+    assert "열 때 다시 계산됩니다" in save_guard.RECALC_NOTE
+    assert "수동 계산" in save_guard.RECALC_NOTE and "F9" in save_guard.RECALC_NOTE
+    assert "되지 않을 수 있습니다" in save_guard.MANUAL_CALC_NOTE

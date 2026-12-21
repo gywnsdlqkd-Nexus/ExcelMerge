@@ -1849,6 +1849,31 @@ def _rewrite_formula_rows(formula: str, deleted, self_sheet=None, bare_self: boo
     return "".join(out)
 
 
+_F_CELLISH = re.compile(r"^(?:\$?[A-Za-z]{1,3}\$?\d+|\$?\d+)$")
+
+
+def _is_3d_start(formula: str, colon: int) -> bool:
+    """formula[colon] 의 ':' 앞이 **시트 이름**(3D 참조 Data:Data2!C8 의 첫 시트)인가.
+
+    Excel 은 Data!C2:Data!C10 을 Data!C2:'Data'!C10 으로, INDEX(…):Data!C10 은 그대로 저장한다 — 이때 ':' 뒤
+    참조는 범위의 끝이라 행 삭제로 당겨야 한다. ':' 앞이 '!' 로 이어진 참조 끝이거나 ')' 같은 연산 결과면
+    3D 가 아니다. 따옴표로 끝나면('A b':…) 시트 이름이다(참조는 따옴표로 끝나지 않는다). 따옴표 없는 낱말은
+    셀 좌표(C2 · 5)처럼 생기지 않았고 앞에 '!' 가 없을 때만 시트 이름으로 본다(Excel 은 좌표처럼 생긴
+    시트 이름을 따옴표로 감싼다)(검수 보완 2회차 F5)."""
+    j = colon - 1
+    if j >= 0 and formula[j] == "'":
+        return True
+    k = j
+    while k >= 0 and (formula[k].isalnum() or formula[k] in "_.$"):
+        k -= 1
+    word = formula[k + 1:j + 1]
+    if not word:
+        return False
+    if k >= 0 and formula[k] == "!":
+        return False                          # Data!C2:… — 참조 끝
+    return not _F_CELLISH.match(word)
+
+
 def _formula_tokens(formula: str):
     """수식을 (종류, 조각) 으로 훑는다 — ('text', 글자들) 또는 ('ref', 접두, 참조).
 
@@ -1875,9 +1900,11 @@ def _formula_tokens(formula: str):
             continue
         if i == 0 or not (formula[i - 1].isalnum() or formula[i - 1] in "_.$!"):
             m = _F_TOKEN.match(formula, i)
-            if m and m.group("prefix") and i > 0 and formula[i - 1] == ":":
+            if (m and m.group("prefix") and i > 0 and formula[i - 1] == ":"
+                    and _is_3d_start(formula, i - 1)):
                 # 3D 참조(Data:Data2!C8)의 끝 시트 — Excel 은 시트 묶음 참조를 행 삭제로 고치지 않는다.
                 # 'Data2!C8' 만 떼어 보면 Data2 참조로 오인해 당겼다(검수 보완 F5, 정답지 대조).
+                # ':' 앞이 참조(Data!C2)나 함수 결과(INDEX(…))면 범위 연산이라 3D 가 아니다 — 끝을 당긴다.
                 buf.append(m.group(0))
                 i = m.end()
                 continue
