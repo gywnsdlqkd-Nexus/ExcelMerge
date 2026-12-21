@@ -309,3 +309,91 @@ def test_three_way_view_asks_before_writing(qapp, tmp_path, monkeypatch, yes):
             assert same and not shown
     finally:
         win.close(); win.deleteLater(); qapp.processEvents()
+
+
+# ── 화면: 2파일에서 여러 시트를 한 번에 저장할 때 ──────────────────────────────
+
+def _two_sheets(path, s1, s2):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "S1"
+    for r in s1:
+        ws.append(r)
+    ws2 = wb.create_sheet("S2")
+    for r in s2:
+        ws2.append(r)
+    wb.save(str(path))
+    return str(path)
+
+
+@pytest.mark.parametrize("yes", [False, True])
+def test_two_way_multi_sheet_asks_once_before_writing_any_sheet(qapp, tmp_path, monkeypatch, yes):
+    """두 시트에 행 삭제 준비가 있고 둘 다 #REF! 를 만든다 — 쓰기 전에 한 번만 묻는다.
+    (시트마다 쓰다가 뒤 시트에서 멈추면 앞 시트가 이미 쓰여, '예' 로 다시 저장할 때 앞 시트 행이
+    두 번 지워지거나 '밖에서 바뀜' 가드에 막혔다 — 두 갈래를 합칠 때 생긴 경우.)"""
+    from excelmerge import diff_view as dv_mod
+    from excelmerge.constants import DIR_A2B
+    from excelmerge.main_window import MainWindow
+    shown, asked = [], []
+    monkeypatch.setattr(dv_mod.QMessageBox, "information",
+                        staticmethod(lambda *a, **k: shown.append(a[2])))
+    monkeypatch.setattr(dv_mod.QMessageBox, "warning",
+                        staticmethod(lambda *a, **k: shown.append("경고: " + a[2])))
+
+    def question(*a, **k):
+        asked.append(a[2])
+        return dv_mod.QMessageBox.Yes if yes else dv_mod.QMessageBox.No
+    monkeypatch.setattr(dv_mod.QMessageBox, "question", staticmethod(question))
+    a = _two_sheets(tmp_path / "a.xlsx",
+                    [["K", "V"], ["1", "x"], ["2", "y"], ["4", "z"]],
+                    [["K", "V"], ["1", "x"], ["4", "z"]])
+    b = _two_sheets(tmp_path / "b.xlsx",
+                    [["K", "V"], ["1", "x"], ["2", "y"], ["3", "w"], ["4", "=B4"]],
+                    [["K", "V"], ["1", "x"], ["3", "w"], ["4", "=B3"]])
+    with open(b, "rb") as f:
+        before = f.read()
+
+    def compared():
+        return bool(view._diff_matrix) and view.status.currentMessage().startswith("비교 완료")
+
+    def stage_b_only_row():
+        r = next(i for i, (x, y) in enumerate(view._diff_row_meta) if x is None)
+        view.panel_b.table._select_range(r, 1, r, 1)
+        qapp.processEvents()
+        view._stage_selected(DIR_A2B)
+        assert (r, 0) in view._staged and (r, 1) in view._staged, view._staged
+
+    win = MainWindow()
+    win.show()
+    try:
+        view = win.open_file_compare(a, b)
+        assert _wait(compared)
+        if view._current_sheet != "S1":
+            view.sheet_tabs.setCurrentIndex(view._sheet_names.index("S1"))
+            assert _wait(lambda: view._current_sheet == "S1" and compared())
+        stage_b_only_row()
+        view.sheet_tabs.setCurrentIndex(view._sheet_names.index("S2"))
+        assert _wait(lambda: view._current_sheet == "S2" and compared())
+        stage_b_only_row()
+        view._save_staged("b")
+        assert _wait(lambda: not view._saving_now() and not view._save_in_flight
+                     and (shown or view.status.currentMessage().startswith("저장하지 않음"))), \
+            view.status.currentMessage()
+        assert len(asked) == 1, asked
+        assert "수식 2개가 #REF!" in asked[0], asked
+        if not yes:
+            with open(b, "rb") as f:
+                assert f.read() == before, "묻기 전에 어느 시트도 쓰지 않는다"
+            assert view._staged, "취소했으니 병합 준비는 그대로"
+            return
+        assert not any(s.startswith("경고: ") for s in shown), shown
+        assert "다시 계산됩니다" in shown[-1], shown
+        clear_values_cache()
+        assert [r[0] for r in load_values_any(b, None, "S1")] == ["K", "1", "2", "4"]
+        clear_values_cache()
+        assert [r[0] for r in load_values_any(b, None, "S2")] == ["K", "1", "4"], \
+            "행이 한 번만 지워져야 한다"
+        assert _formulas(b, "S1")[3] == ["4", "=#REF!"]
+        assert _formulas(b, "S2")[2] == ["4", "=#REF!"]
+    finally:
+        win.close(); win.deleteLater(); qapp.processEvents()
