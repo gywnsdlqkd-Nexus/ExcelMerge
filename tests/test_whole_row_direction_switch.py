@@ -112,3 +112,28 @@ def test_undo_after_switching_restores_the_previous_direction(view):
     assert v._staged == before, "Ctrl+Z 가 바꾸기 전 준비(행 삭제 4칸)로 되돌리지 않았다"
     v._undo()
     assert not v._staged
+
+
+def test_restaging_the_same_row_in_the_same_direction_undoes_one_step_at_a_time(view):
+    """같은 전용 행의 다른 칸을 같은 방향으로 다시 준비하면(행째 확장으로 칸 묶음이 같다) Ctrl+Z 한 번은
+    그 동작만 되돌린다 — 앞 동작의 준비까지 풀지 않는다. 바뀐 칸이 없던 동작을 되돌릴 때는 칸 수를 부풀려
+    말하지 않는다(검수 보완 3회차 F4)."""
+    v = view
+    r = _row5(v)
+    _pick(v, {(r, 1)})
+    v._stage_selected(DIR_A2B)
+    first = dict(v._staged)
+    assert len(first) == 3
+    _pick(v, {(r, 2)})
+    v._stage_selected(DIR_A2B)
+    assert v._staged == first
+    v._undo()
+    assert v._staged == first, "Ctrl+Z 한 번에 앞 동작의 준비까지 풀렸다"
+    msg = v.status.currentMessage()
+    assert "3개 취소" not in msg and "바뀐 칸이 없던" in msg, msg
+    v._undo()
+    assert not v._staged
+    assert "병합 준비 3개 취소" in v.status.currentMessage()
+    v._undo()
+    assert "되돌릴 병합 준비 동작이 없습니다" in v.status.currentMessage()
+

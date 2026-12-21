@@ -1881,7 +1881,10 @@ class DiffView(QWidget):
         # 되돌린다(예전엔 덮어쓴 칸까지 지워, 화면에 남은 칸과 저장이 쓰는 칸이 달라졌다).
         prev = [(cell, self._staged[cell]) for cell in cells | released
                 if cell in self._staged and self._staged[cell] != direction]
-        self._undo_stack.append(("stage", list(cells), direction, prev))
+        # 되돌릴 칸은 **이 동작으로 새로 준비된 칸**만 — 이미 같은 방향으로 준비된 칸까지 담으면, 행째
+        # 확장으로 같은 행의 다른 칸을 다시 고른 Ctrl+Z 가 앞 동작의 준비까지 풀었다(검수 보완 3회차 F4).
+        new = [cell for cell in cells if self._staged.get(cell) != direction]
+        self._undo_stack.append(("stage", new, direction, prev))
 
         for cell in released:
             del self._staged[cell]
@@ -2461,7 +2464,13 @@ class DiffView(QWidget):
                 self.panel_a._staged_display[r, c] = display
                 self.panel_b._staged_display[r, c] = display
             cells += [cell for cell, _d in prev if cell not in set(cells)]
-            msg = f"되돌리기 — 병합 준비 {len(entry[1])}개 취소"
+            if entry[1] or prev:
+                msg = f"되돌리기 — 병합 준비 {len(entry[1])}개 취소"
+                restored = sum(1 for cell, _d in prev if cell not in set(entry[1]))
+                if restored:
+                    msg += f"(풀었던 {restored}칸 복원)"
+            else:
+                msg = "되돌리기 — 바뀐 칸이 없던 병합 준비입니다(이미 같은 방향으로 준비된 칸)"
         elif kind == "unstage":
             _, pairs = entry
             cells = [cell for cell, _d in pairs]
