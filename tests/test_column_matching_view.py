@@ -295,3 +295,30 @@ def test_saving_is_no_longer_blocked_when_columns_are_matched(make_view, monkeyp
     assert _FakeWorker.last is not None, "저장 워커가 시작되지 않았다"
     assert _FakeWorker.last.args[-1] == v._diff_col_meta, (
         "워커에 col_meta 가 전달되지 않았다")
+
+
+def test_target_missing_column_header_refuses_instead_of_staging_new_rows(make_view):
+    """대상(A)에 없는 B 전용 열을 'B → A' 로 고르면 거절한다 — 그 열의 칸에서 행째 확장이 시작돼, 고르지
+    않은 B 전용 새 행이 통째로 준비되던 회귀(검수 보완 F4). 쓸 수 있는 칸에서만 행째로 넓힌다."""
+    from excelmerge import diff_view as dv_mod
+    from excelmerge.constants import DIR_B2A
+    a = [["ID", "Name"], ["1", "a"], ["2", "b"]]
+    b = [["ID", "Name", "BOnly"], ["1", "a", "n1"], ["2", "b", "n2"], ["7", "g", "n7"]]
+    v = make_view(a, b)
+    col = next(c for c, (ac, bc) in enumerate(v._diff_col_meta) if ac is None)
+    shown = []
+    orig = dv_mod.QMessageBox.information
+    dv_mod.QMessageBox.information = staticmethod(lambda *x, **k: shown.append(x[2]))
+    try:
+        v.panel_b.table.get_selected_cells = lambda: {(r, col) for r in range(len(v._diff_matrix))}
+        v.panel_a.table.get_selected_cells = lambda: set()
+        v._stage_selected(DIR_B2A)
+    finally:
+        dv_mod.QMessageBox.information = orig
+    assert not v._staged, f"고르지 않은 행이 준비됐다: {v._staged}"
+    assert shown and "반대쪽 파일에 없는 열" in shown[-1], shown
+    # 같은 새 행의 쓸 수 있는 칸을 고르면 그 행은 행째로(대상에 없는 열은 빼고)
+    r7 = next(r for r, (ar, br) in enumerate(v._diff_row_meta) if ar is None)
+    v.panel_b.table.get_selected_cells = lambda: {(r7, 1), (r7, col)}
+    v._stage_selected(DIR_B2A)
+    assert set(v._staged) == {(r7, c) for c in range(len(v._diff_col_meta)) if c != col}

@@ -56,11 +56,18 @@ def whole_row_unstage(row_meta: list, cells, staged: dict) -> set:
     """준비를 풀 때도 행째로 — 한쪽에만 있는 행의 칸 하나를 풀면 그 행의 같은 방향 준비를
     모두 푼다(남기면 다시 반쪽 행이 된다). 3파일의 '새 행의 칸 하나를 풀면 행째 풀림' 과 같다."""
     out = set(cells)
+    rows: set = set()           # 행째 풀 (행, 방향)
+    seen: set = set()
     for (r, c) in cells:
         d = staged.get((r, c))
-        if d is None or _one_side_row(d, row_meta, r) is None:
+        if d is None or (r, d) in seen:
             continue
-        out.update(k for k, v in staged.items() if k[0] == r and v == d)
+        seen.add((r, d))
+        if _one_side_row(d, row_meta, r) is not None:
+            rows.add((r, d))
+    # 준비 전체는 **한 번만** 훑는다 — 칸마다 훑으면 새 행 600개 × 40열을 풀 때 25초 멈췄다(검수 보완 F4).
+    if rows:
+        out.update(k for k, v in staged.items() if (k[0], v) in rows)
     return out
 
 

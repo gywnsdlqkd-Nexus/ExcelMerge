@@ -1795,13 +1795,12 @@ class DiffView(QWidget):
         if not cells:
             QMessageBox.information(self, "알림", "선택한 셀 중 변경된 셀이 없습니다.")
             return
-        # 한쪽에만 있는 행은 행째로(반쪽 행 방지) — 규칙은 merge_build.expand_whole_rows.
-        cells = expand_whole_rows(direction, self._diff_matrix, self._diff_row_meta or [],
-                                  cells, self._diff_col_meta)
 
         # 대상 파일에 없는 열(한쪽에만 있는 열)은 준비하지 않는다. 쓰려면 열을 새로
         # 끼워야 하는데, 열 삽입은 그 오른쪽 모든 셀 참조·수식·서식을 밀어서 행 삽입과는
         # 비교가 안 되게 위험하다. 조용히 빼면 '준비했는데 저장이 안 됐다' 가 되므로 센다.
+        # ★ 행째 확장보다 **먼저** 뺀다 — 쓸 수 없는 칸에서 확장이 시작되면, 대상에 없는 열을 고른
+        #   사용자에게 거절 대신 고르지 않은 새 행이 통째로 준비됐다(검수 보완 F4).
         skipped = self._unmergeable_cells(cells, direction)
         if skipped:
             cells -= skipped
@@ -1811,6 +1810,11 @@ class DiffView(QWidget):
                     "고른 셀이 모두 반대쪽 파일에 없는 열입니다 — 열을 새로 만드는 "
                     "병합은 지원하지 않습니다.")
                 return
+        # 한쪽에만 있는 행은 행째로(반쪽 행 방지) — 규칙은 merge_build.expand_whole_rows.
+        # 확장은 대상에 없는 열을 넣지 않지만, 같은 규칙으로 한 번 더 거른다.
+        cells = expand_whole_rows(direction, self._diff_matrix, self._diff_row_meta or [],
+                                  cells, self._diff_col_meta)
+        cells -= self._unmergeable_cells(cells, direction)
 
         # undo 스택에 stage 동작 기록 (셀 목록과 방향을 한 번에 저장)
         self._undo_stack.append(("stage", list(cells), direction))

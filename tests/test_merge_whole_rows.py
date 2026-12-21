@@ -252,3 +252,18 @@ def test_deleting_a_row_with_an_empty_shared_string_leaves_no_blank_row(tmp_path
         return {(r, 1)}
     _n, rows = _save(pa, target, one_cell)
     assert rows == [["ID", "V", "Q"], ["1", "keep", "keep"]], rows
+
+
+def test_unstaging_many_new_rows_is_linear():
+    """새 행이 많을 때 준비 취소가 칸 수의 제곱으로 느려지지 않는다(검수 보완 F4: 600행 × 40열이 25초)."""
+    import time as _t
+    rows, cols = 600, 40
+    meta = [(i, None) for i in range(rows)]
+    staged = {(r, c): DIR_A2B for r in range(rows) for c in range(cols)}
+    t0 = _t.perf_counter()
+    got = whole_row_unstage(meta, set(staged), staged)
+    took = _t.perf_counter() - t0
+    assert got == set(staged)
+    assert took < 1.0, f"{took:.2f}초"
+    # 한 칸만 풀어도 그 행 전체, 다른 행은 그대로
+    assert whole_row_unstage(meta, {(5, 3)}, staged) == {(5, c) for c in range(cols)}
