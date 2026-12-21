@@ -484,6 +484,88 @@ def test_p4v_unmerge_after_saving_result_asks_before_close(win, tmp_path, discar
     assert len(discard_answer.calls) == n
 
 
+def _goto3(view, name):
+    view.sheet_tabs.setCurrentIndex(view._sheet_names.index(name))
+    assert _wait(lambda: view._current_sheet == name and _compared3(view))
+
+
+def test_p4v_unmerge_same_cell_on_two_sheets_counts_both(win, tmp_path, discard_answer):
+    """두 시트에서 같은 좌표의 병합을 풀면 2칸으로 센다. 한 시트에서 Ctrl+Z 해도 다른 시트의 기록은
+    남아 닫기·F5 가 묻는다(검수 보완 3회차 F1 — 예전엔 칸 좌표만 기록해 1칸으로 세고, Ctrl+Z 가
+    다른 시트 기록까지 지워 묻지 않고 닫혔다)."""
+    from excelmerge.diff3_view import ROLE_BASE
+    base = [["ID", "V", "X"], ["1", "a", "x"], ["2", "b", "y"], ["3", "c", "z"]]
+    left = [["ID", "V", "X"], ["1", "L", "x"], ["2", "b", "y"], ["3", "c", "z"]]
+    right = [["ID", "V", "X"], ["1", "a", "x"], ["2", "R", "y"], ["3", "c", "Z"]]
+    l = _xlsx(tmp_path / "l.xlsx", {"S1": left, "S2": left})
+    b = _xlsx(tmp_path / "b.xlsx", {"S1": base, "S2": base})
+    r = _xlsx(tmp_path / "r.xlsx", {"S1": right, "S2": right})
+    res = str(tmp_path / "res.xlsx")
+    view = win.open_merge3(l, b, r, res)
+    assert _wait(lambda: _compared3(view))
+    _goto3(view, "S2")
+    view._save()
+    assert _wait(lambda: not view._saving_now())
+    assert _vals(res, "S2")[1] == ["1", "L", "x"]
+    cell = sorted(view._targets[ROLE_BASE][1])[0]
+    _select3(view, ROLE_BASE, cell)
+    view._unstage_selected()
+    assert view.unmerged_unsaved() == 1
+    _goto3(view, "S1")
+    assert cell in view._targets[ROLE_BASE][1]
+    _select3(view, ROLE_BASE, cell)
+    view._unstage_selected()
+    assert view.unmerged_unsaved() == 2, "두 시트에서 푼 칸을 한 칸으로 셌다"
+    view._undo_last()                      # S1 의 해제만 되돌린다
+    assert view.unmerged_unsaved() == 1
+    assert cell in view._targets[ROLE_BASE][1]
+    win._new_tab()
+    discard_answer.answer = False
+    n = len(discard_answer.calls)
+    assert not win._confirm_close([view], window=True)
+    assert len(discard_answer.calls) == n + 1 and "병합을 푼 1칸" in discard_answer.calls[-1][1]
+    view._run_refresh()
+    assert "병합을 푼 1칸" in discard_answer.calls[-1][1]
+    # 다시 저장하면 S2 의 푼 칸이 결과에서 빠지고 더는 묻지 않는다
+    view._save()
+    assert _wait(lambda: not view._saving_now())
+    assert view.unmerged_unsaved() == 0
+    assert _vals(res, "S2")[1] == ["1", "a", "x"]
+    assert _vals(res, "S1")[1] == ["1", "L", "x"]
+
+
+def test_p4v_key_change_releasing_saved_merge_asks_before_close(win, tmp_path, discard_answer):
+    """P4V 결과를 저장한 뒤 키 열을 바꿔 새 키로 다시 찾지 못한 병합이 풀리면, 그 칸은 '병합을 푼 칸'
+    으로 세어 닫기·F5 가 묻는다(검수 보완 3회차 F1 — 예전엔 저장 버튼과 안내만 켜지고 묻지 않았다)."""
+    from excelmerge.diff3_view import ROLE_BASE
+    base = [["ID", "V", "X"], ["1", "a", "x"], ["2", "b", "y"], ["3", "c", "z"]]
+    left = [["ID", "V", "X"], ["1", "L", "x"], ["2", "b", "y"], ["3", "c", "z"]]
+    right = [["ID", "V", "X"], ["1", "a", "x"], ["2", "R", "y"], ["3", "c", "Z"]]
+    l = _xlsx(tmp_path / "l.xlsx", {"S1": left})
+    b = _xlsx(tmp_path / "b.xlsx", {"S1": base})
+    r = _xlsx(tmp_path / "r.xlsx", {"S1": right})
+    res = str(tmp_path / "res.xlsx")
+    view = win.open_merge3(l, b, r, res)
+    assert _wait(lambda: _compared3(view))
+    view._save()
+    assert _wait(lambda: not view._saving_now())
+    assert view.unmerged_unsaved() == 0 and view.pending_cells() == 0
+    view._on_key_col_changed(1)            # V 열을 키로 — 값이 바뀐 행은 새 키로 짝이 달라진다
+    assert _wait(lambda: _compared3(view) and view._carry is None)
+    assert view._dirty_t[ROLE_BASE]
+    lost = view.unmerged_unsaved()
+    assert lost >= 1, "키 변경으로 풀린 병합을 세지 않았다"
+    assert view.pending_cells() == 0
+    win._new_tab()
+    discard_answer.answer = False
+    n = len(discard_answer.calls)
+    assert not win._confirm_close([view], window=True)
+    assert len(discard_answer.calls) == n + 1
+    assert f"병합을 푼 {lost}칸" in discard_answer.calls[-1][1]
+    view._run_refresh()
+    assert len(discard_answer.calls) == n + 2
+
+
 def test_stage_into_sheet_missing_in_target_is_refused(win, tmp_path, monkeypatch):
     """받는 파일에 없는 시트에서는 병합 준비를 받지 않는다(3파일과 같음). 예전엔 받아 두고 저장할
     때마다 '작업 실패'로 막혀 다른 시트의 정상 준비까지 저장하지 못했다(검수 보완 2회차 F1)."""

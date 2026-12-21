@@ -219,7 +219,10 @@ class Diff3View(QWidget):
         self._load_ctx = None
         self._result_path = ""
         self._result_saved = False         # P4V 병합 — 결과 파일을 이 화면에서 한 번이라도 썼나
-        self._unmerged = {}                # 저장한 뒤 병합을 푼 칸 {role: {cell}} — 아직 파일에 반영 안 됨
+        # 저장한 뒤 병합을 푼 칸 {role: {(시트, 칸)}} — 아직 파일에 반영 안 됨. 시트까지 키로 둔다 — 칸만
+        # 두면 두 시트의 같은 좌표가 한 칸으로 세어지고, 한 시트의 Ctrl+Z 가 다른 시트의 기록까지 지워
+        # 닫기·F5 가 묻지 않았다(검수 보완 3회차 F1).
+        self._unmerged = {}
         self._auto_on_load = False         # P4V 병합(결과 파일 있음) — 처음 여는 시트는 자동 병합 준비
         self._tmpdir = None
         self._template = ""                # 가운데 원본 사본 — 비교 기준이자 저장의 바탕
@@ -1217,6 +1220,17 @@ class Diff3View(QWidget):
         if not self._matrix:
             return None
         ids = self._col_ids()
+        # 이 시트에서 푼 병합 기록도 좌표 대신 행·열 식별자로 바꿔 둔다 — 키를 바꾸면 같은 좌표가 다른
+        # 칸이 되어, 새 좌표에서 푼 칸과 겹쳐 한 칸으로 세어질 수 있다. 되돌리기 기록은 키를 바꾸면
+        # 비워지므로 이 칸들은 저장할 때까지 그대로 센다.
+        sheet = self._current_sheet
+        for role, cells in self._unmerged.items():
+            moved = {x for x in cells if x[0] == sheet and isinstance(x[1][0], int)}
+            if moved:
+                cells -= moved
+                cells |= {(sheet, ("pre-key",) + (self._cell_ident(r, c, ids)
+                                                   if r < len(self._row_meta) else (r, c)))
+                          for _s, (r, c) in moved}
 
         def ident(d):
             return [(self._cell_ident(r, c, ids), v) for (r, c), v in d.items()]
@@ -1242,6 +1256,11 @@ class Diff3View(QWidget):
                         if kind == "merged":
                             lost_merged += 1
                             self._dirty_t[role] = True
+                            # 풀린 병합은 저장한 결과 파일에 아직 남아 있다 — '병합 준비 취소'로 푼 칸과
+                            # 같이 세어 닫기·F5 가 묻게 한다(검수 보완 3회차 F1). 새 매트릭스에 그 칸이
+                            # 없으므로 옛 식별자로 둔다(Ctrl+Z 로 되살릴 수 없는 칸이다).
+                            self._unmerged.setdefault(role, set()).add(
+                                (self._current_sheet, ("carry-lost", rid, cid)))
                         continue
                     target[(r, c)] = d
             if not (st or mg):
@@ -1846,7 +1865,8 @@ class Diff3View(QWidget):
             undone = {k for k in cells if k in mg}
             had_merged += len(undone)
             if undone:
-                self._unmerged.setdefault(role, set()).update(undone)
+                sheet = self._current_sheet
+                self._unmerged.setdefault(role, set()).update((sheet, k) for k in undone)
             entry += [(role, cell, st.get(cell), mg.get(cell)) for cell in cells]
             for k in cells:
                 st.pop(k, None)
@@ -1894,7 +1914,8 @@ class Diff3View(QWidget):
                 st[cell] = staged
             if merged is not None:
                 mg[cell] = merged
-                self._unmerged.get(role, set()).discard(cell)   # 푼 병합을 되돌렸다
+                # 푼 병합을 되돌렸다 — 되돌리기 기록은 시트를 옮기면 비워지므로 지금 시트의 칸이다
+                self._unmerged.get(role, set()).discard((self._current_sheet, cell))
             self._dirty_t[role] = True
         self._notify([cell for _role, cell, _s, _m in entry])
         self._silent_clear_selection()
