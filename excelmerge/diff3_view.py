@@ -52,6 +52,7 @@ from .prefs import (add_path_history, load_last_key, load_last_key_name,
 from .theme import APP_QSS, DIFF_COLORS, ext_tab_icon, ui_font
 from .widgets import FreezeController, MinimapScrollBar, SheetTabBar
 from .xlsx_writer import _is_file_locked
+from . import save_guard
 
 _WRITABLE = (".xlsx", ".xlsm")
 _SRC_IDX = {SRC_LEFT: 0, SRC_RIGHT: 2}          # row_meta3 · col_meta3 자리
@@ -1906,7 +1907,7 @@ class Diff3View(QWidget):
                 out.append((n, f"{who}에서 지운 시트 — 결과에 가운데 내용이 남습니다"))
         return out
 
-    def _save(self, role: str | None = None):
+    def _save(self, role: str | None = None, *, allow_ref_breaks: bool = False):
         """role 파일에 걸린 결정을 그 파일에 쓴다. role 을 안 주면(Ctrl+S) 병합 준비가 걸린 파일이
         하나일 때 그 파일 — 여럿이면 아무 쪽도 쓰지 않고 알린다(2파일의 Ctrl+S 와 같은 규칙:
         단축키가 어느 파일을 바꿀지 임의로 고르지 않는다)."""
@@ -1967,7 +1968,7 @@ class Diff3View(QWidget):
                     "시트를 열어 병합을 확인한 뒤 저장하세요.\n\n" + "\n".join(pending))
                 return
             # P4V 는 이 결과를 '해결됨'으로 받는다 — 결과에 들어가지 않는 것을 모두 보여 주고 묻는다.
-            left_out = self._left_out_report()
+            left_out = None if allow_ref_breaks else self._left_out_report()
             if left_out:
                 ans = QMessageBox.question(
                     self, "결과에 빠지는 변경",
@@ -1985,7 +1986,9 @@ class Diff3View(QWidget):
         reads = dict(zip(_ROLES, self._read_paths()))
         perm = TARGET_PERM[role]
         w = Merge3Worker(template, out, self._sheets_to_write(role),
-                         {SRC_LEFT: reads[perm[0]], SRC_RIGHT: reads[perm[2]]})
+                         {SRC_LEFT: reads[perm[0]], SRC_RIGHT: reads[perm[2]]},
+                         allow_ref_breaks=allow_ref_breaks)
+        w.ref_breaks.connect(self._on_ref_breaks)
         self._save_context = (out, self._session, role)
         w.done.connect(self._on_save_done)
         w.error.connect(self._on_save_error)
@@ -1999,6 +2002,10 @@ class Diff3View(QWidget):
     def _on_save_done(self, count):
         self._on_saved(count, *self._save_context)
 
+    @pyqtSlot(object)
+    def _on_ref_breaks(self, breaks):
+        save_guard.on_three_way_ref_breaks(self, self._saving_role, self._merge_worker, breaks)
+
     @pyqtSlot(str)
     def _on_save_error(self, msg: str):
         self._save_in_flight = False
@@ -2007,16 +2014,17 @@ class Diff3View(QWidget):
             self._start_session()
 
     def _on_saved(self, count: int, out: str, session=None, role: str = ROLE_BASE):
+        note = save_guard.recalc_note(self._merge_worker)
         self._save_in_flight = False
         self.status.discard_progress(self._save_owner)
         clear_values_cache()
         if self._closing:
-            QMessageBox.information(self, "저장 완료", f"병합 결과를 저장했습니다.\n\n{out}")
+            QMessageBox.information(self, "저장 완료", f"병합 결과를 저장했습니다.\n\n{out}{note}")
             return
         if self._session_after_save:
             # 저장 중에 파일을 바꾸거나 새로고침했다 — 미뤄 둔 다시 열기를 지금 한다
             self._start_session()
-            QMessageBox.information(self, "저장 완료", f"병합 결과를 저장했습니다.\n\n{out}")
+            QMessageBox.information(self, "저장 완료", f"병합 결과를 저장했습니다.\n\n{out}{note}")
             return
         if session is not None and session != self._session:
             return                       # 저장 뒤 파일을 새로 열었다 — 지금 화면과 무관
@@ -2036,7 +2044,7 @@ class Diff3View(QWidget):
         self._set_buttons_enabled(True)
         msg = f"저장 완료 — {os.path.basename(out)} | 병합 {len(mg)}칸"
         self.status.showMessage(f"{msg}  | {self._summary()}")
-        QMessageBox.information(self, "저장 완료", f"병합 결과를 저장했습니다.\n\n{out}")
+        QMessageBox.information(self, "저장 완료", f"병합 결과를 저장했습니다.\n\n{out}{note}")
 
     def _on_error(self, msg: str, *, saving=False):
         self._computing = False

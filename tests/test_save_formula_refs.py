@@ -1,0 +1,311 @@
+# -*- coding: utf-8 -*-
+"""병합 저장과 수식 — 다시 계산 · 다른 시트 참조 · 이름 정의 · #REF! 확인(2026-12-21 검수).
+
+  · 값을 바꾸면 수식 결과 캐시(<v>)가 낡는다. calcChain 만 빼서는 Excel 이 다시 계산하지 않아
+    옛 결과가 보였다 → 수식이 있는 통합문서는 calcPr fullCalcOnLoad="1".
+  · 행을 지우면 다른 시트의 'Data'!A5 · Data!A5 와 이름 정의도 Excel 처럼 당긴다.
+  · 행 삭제로 수식이 **새로** #REF! 가 되면 쓰기 전에 묻는다(아니요 = 파일 그대로).
+합성 데이터만 쓴다.
+"""
+import time
+import zipfile
+
+import openpyxl
+import pytest
+from lxml import etree
+from openpyxl.workbook.defined_name import DefinedName
+from PyQt5.QtWidgets import QApplication
+
+from excelmerge import xlsx_writer as xw
+from excelmerge.loaders import clear_values_cache, load_values_any
+
+NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+
+
+def _book(path, data_rows, ref_rows=None, names=None, data_title="Data"):
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = data_title
+    for r in data_rows:
+        ws.append(r)
+    if ref_rows is not None:
+        ws2 = wb.create_sheet("Ref")
+        for r in ref_rows:
+            ws2.append(r)
+    for n, v in (names or {}).items():
+        wb.defined_names[n] = DefinedName(n, attr_text=v)
+    wb.save(str(path))
+    return str(path)
+
+
+def _formulas(path, sheet):
+    wb = openpyxl.load_workbook(path)
+    return [[c.value for c in row] for row in wb[sheet].iter_rows()]
+
+
+def _calcpr(path):
+    with zipfile.ZipFile(path) as z:
+        root = etree.fromstring(z.read("xl/workbook.xml"))
+    return root.find(f"{{{NS}}}calcPr"), [etree.QName(c).localname for c in root]
+
+
+DATA = [["ID", "V"], [1, "a"], [2, "b"], [3, "c"], [4, "d"], [5, "e"]]
+
+
+# ── 다시 계산 ──────────────────────────────────────────────────────────────────
+
+def test_a_book_with_formulas_recalculates_on_load(tmp_path):
+    p = _book(tmp_path / "f.xlsx", DATA + [[6, "=A6+1"]])
+    info = {}
+    xw._write_patches_to_file(p, {"B2": "x"}, info=info)
+    calc, _ = _calcpr(p)
+    assert calc is not None and calc.get("fullCalcOnLoad") == "1"
+    assert info["recalc"] is True
+
+
+def test_a_book_without_formulas_is_left_alone(tmp_path):
+    p = _book(tmp_path / "n.xlsx", DATA)
+    with zipfile.ZipFile(p) as z:
+        before = z.read("xl/workbook.xml")
+    info = {}
+    xw._write_patches_to_file(p, {"B2": "x"}, info=info)
+    with zipfile.ZipFile(p) as z:
+        assert z.read("xl/workbook.xml") == before
+    assert info["recalc"] is False
+
+
+def test_a_formula_on_another_sheet_counts(tmp_path):
+    p = _book(tmp_path / "o.xlsx", DATA, ref_rows=[["=Data!B2"]])
+    xw._write_patches_to_file(p, {"B3": "x"}, sheet_name="Data")
+    assert _calcpr(p)[0].get("fullCalcOnLoad") == "1"
+
+
+def test_a_new_calcpr_goes_before_extlst():
+    wb = (f'<workbook xmlns="{NS}"><sheets/><definedNames/><extLst/></workbook>').encode()
+    out = xw._rewrite_workbook_xml(wb, set(), None, [], True)
+    root = etree.fromstring(out)
+    assert [etree.QName(c).localname for c in root] == ["sheets", "definedNames", "calcPr", "extLst"]
+    assert xw._rewrite_workbook_xml(out, set(), None, [], True) is None   # 이미 있으면 그대로
+
+
+# ── 다른 시트 · 이름 정의 ─────────────────────────────────────────────────────
+
+def test_other_sheets_follow_a_row_deletion(tmp_path):
+    p = _book(tmp_path / "x.xlsx", DATA, data_title="My Data", ref_rows=[
+        ["='My Data'!B5", "=SUM('My Data'!A2:A6)", "=A1", "=B2"],
+    ])
+    xw._write_patches_to_file(p, {}, delete_row_nums={3}, sheet_name="My Data")
+    assert _formulas(p, "Ref") == [["='My Data'!B4", "=SUM('My Data'!A2:A5)", "=A1", "=B2"]]
+
+
+def test_unquoted_sheet_prefix_and_defined_names(tmp_path):
+    p = _book(tmp_path / "d.xlsx", DATA, ref_rows=[["=Data!B6"]],
+              names={"Rng": "Data!$A$2:$B$6", "Other": "Ref!$A$1:$A$5"})
+    xw._write_patches_to_file(p, {}, delete_row_nums={2, 3}, sheet_name="Data")
+    assert _formulas(p, "Ref") == [["=Data!B4"]]
+    wb = openpyxl.load_workbook(p)
+    assert wb.defined_names["Rng"].attr_text == "Data!$A$2:$B$4"
+    assert wb.defined_names["Other"].attr_text == "Ref!$A$1:$A$5"   # 다른 시트 이름은 그대로
+
+
+# ── #REF! 확인 ────────────────────────────────────────────────────────────────
+
+def _chain(tmp_path):
+    rows = [["ID", "V"], [100, "a"]] + [[f"=A{r}+1", v] for r, v in zip(range(2, 6), "bcde")]
+    return _book(tmp_path / "c.xlsx", rows)
+
+
+def test_a_new_ref_error_stops_the_write(tmp_path):
+    p = _chain(tmp_path)
+    with open(p, "rb") as f:
+        before = f.read()
+    with pytest.raises(xw.RefBreaksError) as ei:
+        xw._write_patches_to_file(p, {}, delete_row_nums={3}, allow_ref_breaks=False)
+    assert ei.value.breaks == [{"sheet": "Data", "cell": "A4", "formula": "=A3+1"}]
+    with open(p, "rb") as f:
+        assert f.read() == before, "묻기 전에는 파일을 바꾸지 않는다"
+
+
+def test_allowed_ref_breaks_are_written_like_excel(tmp_path):
+    p = _chain(tmp_path)
+    info = {}
+    xw._write_patches_to_file(p, {}, delete_row_nums={3}, info=info)
+    col_a = [r[0] for r in _formulas(p, "Data")]
+    assert col_a == ["ID", 100, "=#REF!+1", "=A3+1", "=A4+1"]
+    assert len(info["ref_breaks"]) == 1
+
+
+def test_breaks_on_another_sheet_and_in_names_are_reported(tmp_path):
+    p = _book(tmp_path / "r.xlsx", DATA, ref_rows=[["=Data!B3", "=Data!B4"]],
+              names={"One": "Data!$B$3"})
+    with pytest.raises(xw.RefBreaksError) as ei:
+        xw._write_patches_to_file(p, {}, delete_row_nums={3}, sheet_name="Data",
+                                  allow_ref_breaks=False)
+    got = sorted((b["sheet"] or "", b["cell"]) for b in ei.value.breaks)
+    assert got == [("", "이름 One"), ("Ref", "A1")]
+
+
+def test_existing_ref_errors_are_not_counted(tmp_path):
+    p = _book(tmp_path / "e.xlsx", DATA + [["=#REF!+1", "=A2"]])
+    xw._write_patches_to_file(p, {}, delete_row_nums={4}, allow_ref_breaks=False)   # 묻지 않는다
+
+
+def test_a_shared_formula_follower_reports_its_old_address():
+    """공유 수식 추종자 — 원래 자리(삭제 전 좌표)와 그 자리의 수식으로 알린다."""
+    sheet = (f'<worksheet xmlns="{NS}"><sheetData>'
+             '<row r="1"><c r="A1"><v>1</v></c></row>'
+             '<row r="2"><c r="A2"><f t="shared" ref="A2:A4" si="0">A1+1</f><v>2</v></c></row>'
+             '<row r="3"><c r="A3"><f t="shared" si="0"/><v>3</v></c></row>'
+             '<row r="4"><c r="A4"><f t="shared" si="0"/><v>4</v></c></row>'
+             '</sheetData></worksheet>').encode()
+    out = {}
+    xw._patch_sheet_xml(sheet, {}, [], {2}, set(), None, "S", out=out)
+    assert out["breaks"] == [{"sheet": "S", "cell": "A3", "formula": "=A2+1"}]
+
+
+# ── 3파일 ────────────────────────────────────────────────────────────────────
+
+def test_three_way_collects_breaks_before_replacing(tmp_path):
+    from excelmerge.diff3_workers import write_merge3
+    import native_s1_support as S
+    rows = [["ID", "V"], [100, "a"], ["=A2+1", "b"], ["=A3+1", "c"]]
+    base = _book(tmp_path / "b.xlsx", rows)
+    left = _book(tmp_path / "l.xlsx", [rows[0], rows[1], rows[3]])   # 왼쪽이 2번 키 행 삭제
+    right = _book(tmp_path / "r.xlsx", rows)
+    out = str(tmp_path / "out.xlsx")
+    import shutil
+    shutil.copyfile(base, out)
+    with open(out, "rb") as f:
+        before = f.read()
+    sheets = S.three_way_inputs(left, base, right, ["Data"])
+    with pytest.raises(xw.RefBreaksError):
+        write_merge3(base, out, sheets, {"L": left, "R": right}, allow_ref_breaks=False)
+    with open(out, "rb") as f:
+        assert f.read() == before
+    info = {}
+    write_merge3(base, out, sheets, {"L": left, "R": right}, info=info)
+    assert info["recalc"] and info["ref_breaks"]
+
+
+# ── 화면: 2파일 저장이 묻고, 답대로 한다 ──────────────────────────────────────
+
+def _wait(pred, timeout=20.0):
+    app = QApplication.instance()
+    end = time.time() + timeout
+    while time.time() < end:
+        app.processEvents()
+        if pred():
+            return True
+        time.sleep(0.01)
+    return bool(pred())
+
+
+@pytest.fixture
+def chain_view(qapp, tmp_path, monkeypatch):
+    """B 의 4행(키 3)을 지우는 저장 — B5 의 =B4 가 #REF! 가 된다."""
+    from excelmerge import diff_view as dv_mod
+    from excelmerge.main_window import MainWindow
+    shown = []
+    monkeypatch.setattr(dv_mod.QMessageBox, "information",
+                        staticmethod(lambda *a, **k: shown.append(a[2])))
+    asked, answer = [], [dv_mod.QMessageBox.No]
+
+    def question(*a, **k):
+        asked.append(a[2])
+        return answer[0]
+    monkeypatch.setattr(dv_mod.QMessageBox, "question", staticmethod(question))
+    a = _book(tmp_path / "a.xlsx", [["K", "V"], ["1", "x"], ["2", "y"], ["4", "z"]])
+    b = _book(tmp_path / "b.xlsx", [["K", "V"], ["1", "x"], ["2", "y"], ["3", "w"], ["4", "=B4"]])
+    win = MainWindow()
+    win.show()
+    view = win.open_file_compare(a, b)
+    assert _wait(lambda: bool(view._diff_matrix) and view.status.currentMessage().startswith("비교 완료"))
+    yield view, b, asked, answer, shown
+    win.close(); win.deleteLater(); qapp.processEvents()
+
+
+def _stage_row_3(view):
+    """B 에만 있는 키 '3' 행의 칸 하나를 A→B 로 — 행째 삭제가 된다."""
+    from excelmerge.constants import DIR_A2B
+    r = next(i for i, (x, y) in enumerate(view._diff_row_meta) if x is None)
+    view.panel_b.table._select_range(r, 1, r, 1)
+    QApplication.instance().processEvents()
+    view._stage_selected(DIR_A2B)
+    assert set(view._staged) == {(r, 0), (r, 1)}, view._staged
+
+
+def _saved(view):
+    return _wait(lambda: not view._saving_now() and not getattr(view, "_save_in_flight", False)
+                 and view.status.currentMessage().startswith(("비교 완료", "저장 완료", "저장하지 않음")))
+
+
+def test_two_way_no_keeps_the_file(chain_view):
+    view, b, asked, answer, shown = chain_view
+    with open(b, "rb") as f:
+        before = f.read()
+    _stage_row_3(view)
+    view._save_staged("b")
+    assert _saved(view), view.status.currentMessage()
+    assert len(asked) == 1 and "수식 1개가 #REF!" in asked[0] and "B5 =B4" in asked[0], asked
+    with open(b, "rb") as f:
+        assert f.read() == before
+    assert view.status.currentMessage().startswith("저장하지 않음")
+    assert view._staged, "취소했으니 병합 준비는 그대로"
+
+
+def test_two_way_yes_saves_and_mentions_recalc(chain_view):
+    view, b, asked, answer, shown = chain_view
+    from excelmerge import diff_view as dv_mod
+    answer[0] = dv_mod.QMessageBox.Yes
+    _stage_row_3(view)
+    view._save_staged("b")
+    assert _wait(lambda: bool(shown)), view.status.currentMessage()
+    assert len(asked) == 1
+    assert "수식 칸은 Excel 에서 열 때 다시 계산됩니다" in shown[-1], shown
+    clear_values_cache()
+    assert [r[0] for r in load_values_any(b)] == ["K", "1", "2", "4"]
+    assert _formulas(b, "Data")[3] == ["4", "=#REF!"]
+
+
+# ── 화면: 3파일 저장도 같다 ────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("yes", [False, True])
+def test_three_way_view_asks_before_writing(qapp, tmp_path, monkeypatch, yes):
+    from excelmerge import diff3_view as dv
+    from excelmerge.main_window import MainWindow
+    shown, asked = [], []
+    monkeypatch.setattr(dv.QMessageBox, "information",
+                        staticmethod(lambda *a, **k: shown.append(a[2])))
+    for name in ("warning", "critical"):
+        monkeypatch.setattr(dv.QMessageBox, name, staticmethod(lambda *a, **k: None))
+
+    def question(*a, **k):
+        asked.append(a[2])
+        return dv.QMessageBox.Yes if yes else dv.QMessageBox.No
+    monkeypatch.setattr(dv.QMessageBox, "question", staticmethod(question))
+    rows = [["K", "V"], ["1", "x"], ["2", "y"], ["3", "=B3"]]
+    base = _book(tmp_path / "base.xlsx", rows)
+    left = _book(tmp_path / "left.xlsx", [rows[0], rows[1], ["3", "=B3"]])   # 키 2 행 삭제
+    right = _book(tmp_path / "right.xlsx", rows)
+    with open(base, "rb") as f:
+        before = f.read()
+    win = MainWindow()
+    win.show()
+    try:
+        view = win.open_merge3(left, base, right, "")
+        assert _wait(lambda: bool(view._matrix)
+                     and view.status.currentMessage().startswith("비교 완료"))
+        view._auto_merge()
+        view._save()
+        assert _wait(lambda: not view._saving_now() and (shown or view.status.currentMessage()
+                                                         .startswith("저장하지 않음")))
+        assert len(asked) == 1 and "#REF!" in asked[0] and "B4 =B3" in asked[0], asked
+        with open(base, "rb") as f:
+            same = f.read() == before
+        if yes:
+            assert not same and "다시 계산됩니다" in shown[-1], shown
+            assert _formulas(base, "Data")[-1] == ["3", "=#REF!"]
+        else:
+            assert same and not shown
+    finally:
+        win.close(); win.deleteLater(); qapp.processEvents()

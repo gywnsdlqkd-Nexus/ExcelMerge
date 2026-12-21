@@ -14,7 +14,8 @@ from .diff3_engine import compute_diff3, conflict_masks, count_dropped3
 from .diff_engine import count_changed_masked, keep_mask, row_change_masks
 from .loaders import load_values_any
 from .merge3_build import build_merge3_patches
-from .xlsx_writer import _is_file_locked, _promote_empty_cols_to_delete, _write_patches_to_file
+from .xlsx_writer import (RefBreaksError, _is_file_locked, _promote_empty_cols_to_delete,
+                          _write_patches_to_file)
 from . import native, native_read
 from .logutil import log
 
@@ -140,7 +141,8 @@ class Sheet3DiffWorker(QThread):
             log.info(scope.finish())
 
 
-def write_merge3(template: str, out_path: str, sheets: list, sources: dict) -> int:
+def write_merge3(template: str, out_path: str, sheets: list, sources: dict, *,
+                 allow_ref_breaks: bool = True, info: dict | None = None) -> int:
     """결과 = 가운데 원본(template) + 모든 시트의 결정. 쓴 칸·행 수를 돌려준다.
 
     sheets  : [(시트 이름, matrix, row_meta3, col_meta3, decisions)] — 결정이 없는 시트도 된다.
@@ -150,7 +152,12 @@ def write_merge3(template: str, out_path: str, sheets: list, sources: dict) -> i
     쓰면 지운 행·붙인 행만큼 좌표가 어긋난다(2파일에서 실측된 '두 번째 저장이 엉뚱한 행에'
     사고). 그래서 원본을 옆 작업 파일로 떠서 시트마다 차례로 고치고, 끝까지 성공했을 때만
     결과 파일과 바꾼다 — 중간에 실패하면 결과 파일은 그대로다.
+
+    allow_ref_breaks=False 면 모든 시트를 쓴 뒤 행 삭제로 새로 #REF! 가 된 수식을 모아
+    RefBreaksError 로 알리고 결과 파일은 바꾸지 않는다(한 번에 묻도록 시트마다 멈추지 않는다).
+    info 를 주면 {"recalc", "ref_breaks"} 를 채운다(_write_patches_to_file).
     """
+    info = {} if info is None else info
     target = out_path
     if _is_file_locked(target):
         raise PermissionError(f"파일을 저장할 수 없습니다.\n{target}")
@@ -174,8 +181,11 @@ def write_merge3(template: str, out_path: str, sheets: list, sources: dict) -> i
             if patches or insert_list or delete_rows or del_cols:
                 src = {tag: (p, name) for tag, p in sources.items() if p}
                 _write_patches_to_file(stage, patches, insert_list, delete_rows, del_cols,
-                                       name, src, None, style_src, native_scope=scope)
+                                       name, src, None, style_src, native_scope=scope,
+                                       info=info)
             total += len(patches) + len(insert_list) + len(delete_rows)
+        if info.get("ref_breaks") and not allow_ref_breaks:
+            raise RefBreaksError(info["ref_breaks"])
         os.replace(stage, target)
     except Exception:
         if os.path.exists(stage):
@@ -187,15 +197,25 @@ def write_merge3(template: str, out_path: str, sheets: list, sources: dict) -> i
 
 
 class Merge3Worker(QThread):
+    """write_merge3 를 돌린다. 행 삭제로 새 #REF! 가 생기면 쓰지 않고 ref_breaks 를 낸다
+    (StagedMergeWorker 와 같다). recalc = 결과 통합문서에 수식이 있어 열 때 다시 계산한다."""
     done = pyqtSignal(int)
     error = pyqtSignal(str)
+    ref_breaks = pyqtSignal(object)
 
-    def __init__(self, template, out_path, sheets, sources):
+    def __init__(self, template, out_path, sheets, sources, *, allow_ref_breaks=False):
         super().__init__()
         self.args = (template, out_path, sheets, sources)
+        self.allow_ref_breaks = allow_ref_breaks
+        self.recalc = False
 
     def run(self):
         try:
-            self.done.emit(write_merge3(*self.args))
+            info: dict = {}
+            n = write_merge3(*self.args, allow_ref_breaks=self.allow_ref_breaks, info=info)
+            self.recalc = bool(info.get("recalc"))
+            self.done.emit(n)
+        except RefBreaksError as e:
+            self.ref_breaks.emit(e.breaks)
         except Exception as e:
             self.error.emit(str(e))
