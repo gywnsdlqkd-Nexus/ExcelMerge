@@ -400,6 +400,11 @@ def _sniff_utf16(data: bytes):
     - BOM 이 없으면 NUL 바이트 위치로 본다. 영문 · 숫자 · 구분자가 섞인 표는 UTF-16 LE 면
       홀수 자리, BE 면 짝수 자리가 거의 0 이다. 한쪽 자리에만 NUL 이 몰려 있을 때만 UTF-16
       으로 본다(한글만 있는 BOM 없는 UTF-16 은 판별하지 못한다 — 기존 순서로 간다)."""
+    # UTF-32 BOM(FF FE 00 00 · 00 00 FE FF)은 UTF-16 LE BOM 과 앞 두 바이트가 같다 — 먼저 본다.
+    if data[:4] == b"\xff\xfe\x00\x00":
+        return "utf-32-le", 4
+    if data[:4] == b"\x00\x00\xfe\xff":
+        return "utf-32-be", 4
     if data[:2] == b"\xff\xfe":
         return "utf-16-le", 2
     if data[:2] == b"\xfe\xff":
@@ -417,25 +422,50 @@ def _sniff_utf16(data: bytes):
     return None
 
 
-def _decode_text_bytes(data: bytes) -> str:
+class BrokenUtf16Error(ValueError):
+    """UTF-16 으로 확정한 파일인데 바이트가 맞지 않는다(중간에 바이트가 끼었거나 끝이 잘림)."""
+
+
+def _utf16_broken(path: str) -> ValueError:
+    kind = "JSON 을" if path.lower().endswith(".json") else "CSV 를"
+    return BrokenUtf16Error(
+        f"{kind} 읽지 못했습니다 — UTF-16 파일이 깨져 있습니다(파일 인코딩의 바이트 수가 맞지 않거나 잘린 "
+        f"글자가 있음: 파일 중간에 바이트가 끼었거나 끝이 잘림). 원본 파일을 확인하세요.\n{path}")
+
+
+def _decode_text_bytes(data: bytes, path: str = "") -> str:
     """CSV/TSV · JSON 파일 바이트 → 문자열. 인코딩 판별 순서:
     1) BOM — UTF-8(EF BB BF) · UTF-16 LE(FF FE) · UTF-16 BE(FE FF). BOM 이 있으면 그 인코딩으로
        확정하고, 깨진 바이트만 대체 문자로 바꾼다.
     2) BOM 없는 UTF-16(NUL 바이트 패턴) — 엄격히 풀리면 채택.
     3) utf-8 → cp949(한국어 파일) → utf-8(대체 문자) — 기존 순서.
     UTF-16 을 먼저 보지 않으면 마지막 대체 경로로 떨어져 'N\\x00a\\x00m…' 처럼 NUL 이 낀
-    글자로 읽혀, 머리글이 깨지고 행 대부분이 키 공백/중복으로 빠졌다(실제 StringUsages.csv)."""
+    글자로 읽혀, 머리글이 깨지고 행 대부분이 키 공백/중복으로 빠졌다(실제 StringUsages.csv).
+
+    UTF-16 으로 확정했는데 엄격히 풀리지 않으면(BOM 이 있거나, BOM 없이 NUL 패턴이 맞고 끝 바이트 하나만
+    남는 홀수 길이) BrokenUtf16Error 를 낸다. 예전엔 대체 문자로 풀어, 중간에 바이트가 낀 작은 파일이 행이
+    빠진 채 경고 없이 '비교 완료' 로 나왔다(검수 보완 2회차 F8)."""
     if data[:3] == _UTF8_BOM:
         return data[3:].decode("utf-8", errors="replace")
     sniff = _sniff_utf16(data)
     if sniff is not None:
         enc, skip = sniff
         if skip:
-            return data[skip:].decode(enc, errors="replace")
+            try:
+                return data[skip:].decode(enc)
+            except UnicodeDecodeError:
+                raise _utf16_broken(path) from None
         try:
             return data.decode(enc)
         except UnicodeDecodeError:
-            pass   # NUL 패턴만 닮은 다른 파일 → 기존 순서
+            if len(data) % 2:
+                try:
+                    data[:-1].decode(enc)
+                except UnicodeDecodeError:
+                    pass
+                else:
+                    raise _utf16_broken(path) from None
+            # NUL 패턴만 닮은 다른 파일 → 기존 순서
     for enc in ("utf-8", "cp949"):
         try:
             return data.decode(enc)
@@ -456,7 +486,7 @@ def _json_load(path: str):
             return oj.loads(data[3:] if data[:3] == _UTF8_BOM else data)
         except Exception:
             pass   # 손상/비호환 → 표준 json으로 재시도
-    return json.loads(_decode_text_bytes(data))
+    return json.loads(_decode_text_bytes(data, path))
 
 
 def load_json_as_matrix(path: str, progress=None) -> list[list[str]]:
@@ -506,7 +536,7 @@ def load_csv_as_matrix(path: str, progress=None) -> list[list[str]]:
     ext = os.path.splitext(path)[1].lower()
     delim = "\t" if ext == ".tsv" else ","
     with open(path, "rb") as f:
-        text = _decode_text_bytes(f.read())
+        text = _decode_text_bytes(f.read(), path)
     # newline="" — 파일을 newline="" 로 연 것과 같다(따옴표 안 줄바꿈을 csv 가 그대로 받는다).
     try:
         rows = list(csv.reader(io.StringIO(text, newline=""), delimiter=delim))

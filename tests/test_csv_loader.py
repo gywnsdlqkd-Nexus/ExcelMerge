@@ -153,3 +153,38 @@ def test_a_broken_utf16_csv_says_why_in_korean(tmp_path):
     with _pytest.raises(ValueError) as ei:
         load_csv_as_matrix(str(p))
     assert "CSV 를 읽지 못했습니다" in str(ei.value) and "인코딩" in str(ei.value)
+
+
+# ── 검수 보완 2회차 F8 ────────────────────────────────────────────────────────
+
+def _u16_rows(n=40):
+    return "".join(f"{i},name{i},val{i}\r\n" for i in range(1, n + 1))
+
+
+def test_a_small_utf16_file_with_an_inserted_byte_is_reported(tmp_path):
+    """BOM 이 있는 UTF-16 파일 중간에 바이트가 끼면 예전엔 대체 문자로 풀려 행이 빠진 채 경고 없이 비교됐다.
+    이제 깨졌다고 알린다(파일 경로 포함)."""
+    from excelmerge.loaders import BrokenUtf16Error, load_csv_as_matrix
+    raw = b"\xff\xfe" + ("ID,Name,V\r\n" + _u16_rows()).encode("utf-16-le")
+    ok = tmp_path / "ok.csv"
+    ok.write_bytes(raw)
+    assert len(load_csv_as_matrix(str(ok))) == 41
+    bad = tmp_path / "bad.csv"
+    bad.write_bytes(raw[:101] + b"X" + raw[101:])
+    with pytest.raises(BrokenUtf16Error) as ei:
+        load_csv_as_matrix(str(bad))
+    assert "CSV 를 읽지 못했습니다" in str(ei.value) and "UTF-16 파일이 깨져" in str(ei.value)
+    assert str(bad) in str(ei.value)
+    # BOM 없는 UTF-16 이 홀수 길이로 잘린 것도
+    nobom = tmp_path / "nobom.csv"
+    nobom.write_bytes(("ID,Name,V\r\n" + _u16_rows()).encode("utf-16-le")[:-1])
+    with pytest.raises(BrokenUtf16Error):
+        load_csv_as_matrix(str(nobom))
+
+
+def test_utf32_bom_is_not_read_as_utf16(tmp_path):
+    from excelmerge.loaders import load_csv_as_matrix
+    for enc, bom in (("utf-32-le", b"\xff\xfe\x00\x00"), ("utf-32-be", b"\x00\x00\xfe\xff")):
+        p = tmp_path / f"{enc}.csv"
+        p.write_bytes(bom + "ID,이름\r\n1,가\r\n".encode(enc))
+        assert load_csv_as_matrix(str(p)) == [["ID", "이름"], ["1", "가"]]
