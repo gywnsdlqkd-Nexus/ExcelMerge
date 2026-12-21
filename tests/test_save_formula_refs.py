@@ -508,3 +508,60 @@ def test_recalc_note_warns_about_an_excel_already_in_manual_mode():
     assert "열 때 다시 계산됩니다" in save_guard.RECALC_NOTE
     assert "수동 계산" in save_guard.RECALC_NOTE and "F9" in save_guard.RECALC_NOTE
     assert "되지 않을 수 있습니다" in save_guard.MANUAL_CALC_NOTE
+
+
+# 앞: Excel 로 만든 합성 통합문서의 수식, 뒤: Excel 이 Data 5행을 지운 정답지(검수 보완 3회차 F5).
+_ORACLE_3E = {
+    ("Data", "E2"): ("SUM(MyStart:'Data'!C10)", "SUM(MyStart:'Data'!C9)"),
+    ("Data", "E3"): ("_xlfn.LET(_xlpm.y,C2,SUM(_xlpm.y:'Data'!C10))",
+                     "_xlfn.LET(_xlpm.y,C2,SUM(_xlpm.y:'Data'!C9))"),
+    ("Data", "E4"): ("SUM(Data!C2:'Data'!C3:C10)", "SUM(Data!C2:'Data'!C3:C9)"),
+    ("Other", "A1"): ("SUM(MyStart:'Data'!C10)", "SUM(MyStart:'Data'!C9)"),
+    ("Other", "A2"): ("_xlfn.LET(_xlpm.x,Data!C2,SUM(_xlpm.x:'Data'!C10))",
+                      "_xlfn.LET(_xlpm.x,Data!C2,SUM(_xlpm.x:'Data'!C9))"),
+    ("Other", "A3"): ("SUM(데이터!C2:'데이터'!C10)", "SUM(데이터!C2:'데이터'!C10)"),
+    ("Other", "A4"): ("SUM(Data2:데이터!C8)", "SUM(Data2:데이터!C8)"),
+    ("Other", "A5"): ("SUM(Data2:Sheet1!C8)", "SUM(Data2:Sheet1!C8)"),
+    ("Other", "A6"): ("SUM(Data!C2:'Data'!C10,Data:Data2!C8)", "SUM(Data!C2:'Data'!C9,Data:Data2!C8)"),
+    ("Other", "A7"): ("SUM(Data!C2:'Data'!C10)", "SUM(Data!C2:'Data'!C9)"),
+    ("Other", "A8"): ("SUM(Data!C2:'Data'!C3:'Data'!C10)", "SUM(Data!C2:'Data'!C3:'Data'!C9)"),
+    ("Other", "A9"): ("SUM(KStart:'데이터'!C10)", "SUM(KStart:'데이터'!C10)"),
+    ("Other", "A11"): ("SUM(Data:Data2!C8)", "SUM(Data:Data2!C8)"),
+    ("Other", "A12"): ("SUM(Data!C2:'Data2'!C10)", "SUM(Data!C2:'Data2'!C10)"),
+}
+
+
+def test_a_defined_name_or_let_variable_before_colon_is_not_a_3d_sheet(tmp_path):
+    """':' 앞이 이름 정의(MyStart) · LET 변수(_xlpm.x)면 3D 참조가 아니라 범위 연산이다 — Excel 은 행을 지우면
+    끝(Data!C10)을 당긴다. 3D 로 오인해 그대로 두면 합계 범위가 한 줄 늘었다(검수 보완 3회차 F5). 3D 판정은
+    통합문서에 있는 시트 이름일 때만 한다. 기대값은 Excel 정답지다."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Data"
+    for name in ("Other", "Data2", "데이터", "Sheet1"):
+        wb.create_sheet(name)
+    for s in wb.worksheets:
+        for r in range(1, 12):
+            s.cell(row=r, column=3, value=r * 10)
+    wb.defined_names["MyStart"] = DefinedName("MyStart", attr_text="Data!$C$2")
+    wb.defined_names["KStart"] = DefinedName("KStart", attr_text="데이터!$C$2")
+    for (sheet, ref), (before, _after) in _ORACLE_3E.items():
+        wb[sheet][ref] = "=" + before
+    p = str(tmp_path / "e.xlsx")
+    wb.save(p)
+    xw._write_patches_to_file(p, {}, delete_row_nums={5}, sheet_name="Data", allow_ref_breaks=True)
+    out = openpyxl.load_workbook(p)
+    got = {k: out[k[0]][k[1]].value for k in _ORACLE_3E}   # Data 의 E2~E4 는 지운 5행 위라 그대로
+    want = {k: "=" + after for k, (_b, after) in _ORACLE_3E.items()}
+    assert got == want
+
+
+def test_3d_start_needs_a_real_sheet_name_when_the_sheet_list_is_known():
+    rw = xw._rewrite_formula_rows
+    names = frozenset({"data", "data2", "sheet1"})
+    assert rw("SUM(MyStart:Data!C10)", {3}, "Data", True, names) == "SUM(MyStart:Data!C9)"
+    assert rw("_xlfn.LET(_xlpm.x,Data!C2,SUM(_xlpm.x:Data!C10))", {3}, "Data", False, names) == \
+        "_xlfn.LET(_xlpm.x,Data!C2,SUM(_xlpm.x:Data!C9))"
+    assert rw("SUM(Data2:Sheet1!C8)", {3}, "Sheet1", False, names) == "SUM(Data2:Sheet1!C8)"
+    assert rw("SUM(DATA2:Sheet1!C8)", {3}, "Sheet1", False, names) == "SUM(DATA2:Sheet1!C8)"
+    assert rw("SUM('A b':Data2!C8)", {3}, "Data2", False, names) == "SUM('A b':Data2!C8)"
