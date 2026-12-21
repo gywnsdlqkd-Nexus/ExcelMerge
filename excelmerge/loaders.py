@@ -388,21 +388,75 @@ def _json_records(node) -> list | None:
     return None
 
 
+_UTF8_BOM = b"\xef\xbb\xbf"
+_UTF16_SNIFF_BYTES = 4096   # BOM 없는 UTF-16 판별에 보는 앞부분 크기
+
+
+def _sniff_utf16(data: bytes):
+    """UTF-16 이면 (코덱, 앞에서 건너뛸 BOM 바이트 수), 아니면 None.
+
+    - BOM FF FE → UTF-16 LE, FE FF → UTF-16 BE. (UTF-8 · cp949 에는 0xFF · 0xFE 바이트가
+      없어 BOM 만으로 확정한다.)
+    - BOM 이 없으면 NUL 바이트 위치로 본다. 영문 · 숫자 · 구분자가 섞인 표는 UTF-16 LE 면
+      홀수 자리, BE 면 짝수 자리가 거의 0 이다. 한쪽 자리에만 NUL 이 몰려 있을 때만 UTF-16
+      으로 본다(한글만 있는 BOM 없는 UTF-16 은 판별하지 못한다 — 기존 순서로 간다)."""
+    if data[:2] == b"\xff\xfe":
+        return "utf-16-le", 2
+    if data[:2] == b"\xfe\xff":
+        return "utf-16-be", 2
+    head = data[:_UTF16_SNIFF_BYTES]
+    n = len(head) // 2
+    if n < 2 or b"\x00" not in head:
+        return None
+    z_even = head[0:2 * n:2].count(0)
+    z_odd = head[1:2 * n:2].count(0)
+    if z_odd >= n * 0.3 and z_even <= n * 0.05:
+        return "utf-16-le", 0
+    if z_even >= n * 0.3 and z_odd <= n * 0.05:
+        return "utf-16-be", 0
+    return None
+
+
+def _decode_text_bytes(data: bytes) -> str:
+    """CSV/TSV · JSON 파일 바이트 → 문자열. 인코딩 판별 순서:
+    1) BOM — UTF-8(EF BB BF) · UTF-16 LE(FF FE) · UTF-16 BE(FE FF). BOM 이 있으면 그 인코딩으로
+       확정하고, 깨진 바이트만 대체 문자로 바꾼다.
+    2) BOM 없는 UTF-16(NUL 바이트 패턴) — 엄격히 풀리면 채택.
+    3) utf-8 → cp949(한국어 파일) → utf-8(대체 문자) — 기존 순서.
+    UTF-16 을 먼저 보지 않으면 마지막 대체 경로로 떨어져 'N\\x00a\\x00m…' 처럼 NUL 이 낀
+    글자로 읽혀, 머리글이 깨지고 행 대부분이 키 공백/중복으로 빠졌다(실제 StringUsages.csv)."""
+    if data[:3] == _UTF8_BOM:
+        return data[3:].decode("utf-8", errors="replace")
+    sniff = _sniff_utf16(data)
+    if sniff is not None:
+        enc, skip = sniff
+        if skip:
+            return data[skip:].decode(enc, errors="replace")
+        try:
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            pass   # NUL 패턴만 닮은 다른 파일 → 기존 순서
+    for enc in ("utf-8", "cp949"):
+        try:
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            pass
+    return data.decode("utf-8", errors="replace")   # 판별 실패 → 손상 문자 대체로라도 읽는다
+
+
 def _json_load(path: str):
     """JSON 파일을 파싱해 파이썬 객체로 반환. orjson(있으면) → 표준 json 폴백.
-    orjson은 bytes를 받고 선행 BOM을 거부하므로 BOM을 벗겨 넘긴다."""
+    orjson은 UTF-8 bytes 만 받고 선행 BOM을 거부하므로 BOM을 벗겨 넘긴다. UTF-16 이거나
+    orjson 이 거부하면 _decode_text_bytes(UTF-16 · cp949 판별)로 푼 문자열을 표준 json 에 넘긴다."""
+    with open(path, "rb") as f:
+        data = f.read()
     oj = _get_orjson()
-    if oj is not None:
+    if oj is not None and _sniff_utf16(data) is None:
         try:
-            with open(path, "rb") as f:
-                data = f.read()
-            if data[:3] == b"\xef\xbb\xbf":   # UTF-8 BOM
-                data = data[3:]
-            return oj.loads(data)
+            return oj.loads(data[3:] if data[:3] == _UTF8_BOM else data)
         except Exception:
-            pass   # 손상/비호환 → 표준 json으로 재시도(utf-8-sig가 BOM 처리)
-    with open(path, "r", encoding="utf-8-sig") as f:
-        return json.load(f)
+            pass   # 손상/비호환 → 표준 json으로 재시도
+    return json.loads(_decode_text_bytes(data))
 
 
 def load_json_as_matrix(path: str, progress=None) -> list[list[str]]:
@@ -446,21 +500,15 @@ def load_json_as_matrix(path: str, progress=None) -> list[list[str]]:
 def load_csv_as_matrix(path: str, progress=None) -> list[list[str]]:
     """CSV/TSV → 문자열 매트릭스(비교/미리보기용).
     - 구분자: 확장자로 결정(.tsv=탭, 그 외=쉼표).
-    - 인코딩: utf-8(BOM 허용) 우선, 실패 시 cp949(한국어 파일), 그래도 안 되면 대체 문자.
+    - 인코딩: _decode_text_bytes — BOM(UTF-8 · UTF-16 LE/BE) → BOM 없는 UTF-16 → utf-8 →
+      cp949(한국어 파일) → 대체 문자.
     - ragged(열 수 불균일) 행은 최대 열 수로 빈칸 패딩 — 그리드/비교가 직사각형을 가정."""
     ext = os.path.splitext(path)[1].lower()
     delim = "\t" if ext == ".tsv" else ","
-    rows = None
-    for enc in ("utf-8-sig", "cp949"):
-        try:
-            with open(path, "r", encoding=enc, newline="") as f:
-                rows = list(csv.reader(f, delimiter=delim))
-            break
-        except UnicodeDecodeError:
-            rows = None
-    if rows is None:   # 인코딩 자동 판별 실패 → 손상 문자 대체로라도 읽는다
-        with open(path, "r", encoding="utf-8", errors="replace", newline="") as f:
-            rows = list(csv.reader(f, delimiter=delim))
+    with open(path, "rb") as f:
+        text = _decode_text_bytes(f.read())
+    # newline="" — 파일을 newline="" 로 연 것과 같다(따옴표 안 줄바꿈을 csv 가 그대로 받는다).
+    rows = list(csv.reader(io.StringIO(text, newline=""), delimiter=delim))
     width = max((len(r) for r in rows), default=0)
     matrix = [r + [""] * (width - len(r)) for r in rows]
     if progress is not None:
