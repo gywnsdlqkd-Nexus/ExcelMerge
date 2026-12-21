@@ -1074,7 +1074,8 @@ def _resolve_sheet_path(zin: zipfile.ZipFile, sheet_name) -> str:
     if sheet_name:
         p = _find_sheet_path_by_name(zin, sheet_name)
         if p is None:
-            raise ValueError(f"이 파일에는 '{sheet_name}' 시트가 없어 저장할 수 없습니다.")
+            raise ValueError(f"이 파일에는 '{sheet_name}' 시트가 없어 저장할 수 없습니다 — "
+                             f"'{sheet_name}' 시트로 가서 병합 준비를 취소한 뒤 다시 저장하세요.")
         return p
     return _find_active_sheet_path(zin)
 

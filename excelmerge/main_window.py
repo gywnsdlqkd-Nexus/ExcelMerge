@@ -492,6 +492,7 @@ class MainWindow(QMainWindow):
         예전엔 Ctrl+W·✕·창 닫기가 묻지 않고 버렸다(검수 tabs_loading-01). 창을 닫을 땐 한 번만 묻는다."""
         cells = tabs = 0
         p4v = 0
+        unmerged = 0
         for v in views:
             n = v.pending_cells() if hasattr(v, "pending_cells") else 0
             if n:
@@ -499,7 +500,10 @@ class MainWindow(QMainWindow):
                 tabs += 1
             if hasattr(v, "result_unsaved") and v.result_unsaved():
                 p4v += 1
-        if not cells and not p4v:
+            elif hasattr(v, "unmerged_unsaved"):
+                # 저장한 뒤 병합을 푼 칸 — 준비 칸이 아니어도 파일에 아직 반영되지 않았다(검수 보완 2회차 F1)
+                unmerged += v.unmerged_unsaved()
+        if not cells and not p4v and not unmerged:
             return True
         lines = []
         if p4v:
@@ -507,6 +511,9 @@ class MainWindow(QMainWindow):
         if cells:
             where = f"탭 {tabs}개에 " if window else ""
             lines.append(f"{where}저장하지 않은 병합 준비 {cells}칸이 있습니다.")
+        if unmerged:
+            lines.append(f"병합을 푼 {unmerged}칸을 아직 저장하지 않았습니다 — "
+                         "저장한 파일에는 그 값이 그대로 남습니다.")
         lines.append("버리고 닫을까요?")
         return confirm.ask_discard(self, "\n".join(lines),
                                    title="창 닫기" if window else "탭 닫기")

@@ -424,3 +424,81 @@ def test_p4v_after_saving_result_f5_does_not_claim_result_unsaved(win, tmp_path,
     win._close_view(view)
     assert "P4V" not in discard_answer.calls[-1][1]
     assert "병합 준비" in discard_answer.calls[-1][1]
+
+
+def _select3(view, role, cell):
+    from PyQt5.QtCore import QItemSelectionModel
+    t = view.panels[role].table
+    sm = t.selectionModel()
+    sm.clearSelection()
+    sm.select(t.model().index(*cell), QItemSelectionModel.Select)
+    QApplication.processEvents()
+
+
+def test_p4v_unmerge_after_saving_result_asks_before_close(win, tmp_path, discard_answer):
+    """P4V 결과를 저장한 뒤 병합된 칸을 '병합 준비 취소'로 풀면 결과 파일에는 그 값이 그대로 남는다.
+    준비 칸은 0 이어도 탭 닫기 · 창 닫기 · F5 가 묻는다(검수 보완 2회차 F1). 다시 저장하거나 Ctrl+Z 로
+    되돌리면 묻지 않는다."""
+    from excelmerge.diff3_view import ROLE_BASE
+    l = _xlsx(tmp_path / "l.xlsx", {"S": [["ID", "V"], ["1", "L"], ["2", "b"]]})
+    b = _xlsx(tmp_path / "b.xlsx", {"S": [["ID", "V"], ["1", "a"], ["2", "b"]]})
+    r = _xlsx(tmp_path / "r.xlsx", {"S": [["ID", "V"], ["1", "a"], ["2", "R"]]})
+    res = str(tmp_path / "res.xlsx")
+    view = win.open_merge3(l, b, r, res)
+    assert _wait(lambda: _compared3(view))
+    view._save()
+    assert _wait(lambda: not view._saving_now())
+    assert not view.result_unsaved() and view.pending_cells() == 0
+    mg = view._targets[ROLE_BASE][1]
+    cell = sorted(mg)[0]
+    _select3(view, ROLE_BASE, cell)
+    view._unstage_selected()
+    assert view.pending_cells() == 0 and view.unmerged_unsaved() == 1
+    win._new_tab()
+    discard_answer.answer = False
+    win._close_view(view)
+    assert win.tabs.indexOf(view) >= 0, "병합을 푼 칸을 저장하지 않았는데 묻지 않고 닫았다"
+    assert "병합을 푼 1칸" in discard_answer.calls[-1][1]
+    n = len(discard_answer.calls)
+    assert not win._confirm_close([view], window=True)
+    assert len(discard_answer.calls) == n + 1 and "병합을 푼 1칸" in discard_answer.calls[-1][1]
+    view._run_refresh()                    # F5 도 묻고, 아니요면 그대로
+    assert "병합을 푼 1칸" in discard_answer.calls[-1][1]
+    assert view.unmerged_unsaved() == 1
+    # Ctrl+Z 로 되돌리면 푼 것이 없다
+    view._undo_last()
+    assert view.unmerged_unsaved() == 0
+    n = len(discard_answer.calls)
+    assert win._confirm_close([view])
+    assert len(discard_answer.calls) == n
+    # 다시 풀고 저장하면 결과에서 빠지고 더는 묻지 않는다
+    _select3(view, ROLE_BASE, cell)
+    view._unstage_selected()
+    assert view.unmerged_unsaved() == 1
+    view._save()
+    assert _wait(lambda: not view._saving_now())
+    assert view.unmerged_unsaved() == 0
+    assert _vals(res, "S")[1] == ["1", "a"]
+    n = len(discard_answer.calls)
+    assert win._confirm_close([view], window=True)
+    assert len(discard_answer.calls) == n
+
+
+def test_stage_into_sheet_missing_in_target_is_refused(win, tmp_path, monkeypatch):
+    """받는 파일에 없는 시트에서는 병합 준비를 받지 않는다(3파일과 같음). 예전엔 받아 두고 저장할
+    때마다 '작업 실패'로 막혀 다른 시트의 정상 준비까지 저장하지 못했다(검수 보완 2회차 F1)."""
+    from excelmerge import diff_view as dv
+    shown = []
+    monkeypatch.setattr(dv.QMessageBox, "information",
+                        staticmethod(lambda _p, _t, text, *a, **k: shown.append(text)))
+    a = _xlsx(tmp_path / "a.xlsx", {"S1": S1_A, "OnlyA": [["ID", "V"], ["1", "x"]]})
+    b = _xlsx(tmp_path / "b.xlsx", {"S1": S1_B})
+    view = _open(win, a, b)
+    _goto(view, "OnlyA")
+    every = {(r, c) for r in range(len(view._diff_matrix)) for c in range(len(view._diff_matrix[r]))}
+    monkeypatch.setattr(view.panel_a.table, "get_selected_cells", lambda: set(every))
+    view._stage_selected(DIR_A2B)
+    assert not view._staged and view.pending_cells() == 0
+    assert shown and "B 파일에 'OnlyA' 시트가 없어" in shown[-1], shown
+    view._stage_selected(DIR_B2A)                  # A 로는 받을 수 있다(A 에 시트가 있다)
+    assert view._staged

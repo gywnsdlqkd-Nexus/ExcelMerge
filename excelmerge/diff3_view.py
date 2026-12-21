@@ -219,6 +219,7 @@ class Diff3View(QWidget):
         self._load_ctx = None
         self._result_path = ""
         self._result_saved = False         # P4V 병합 — 결과 파일을 이 화면에서 한 번이라도 썼나
+        self._unmerged = {}                # 저장한 뒤 병합을 푼 칸 {role: {cell}} — 아직 파일에 반영 안 됨
         self._auto_on_load = False         # P4V 병합(결과 파일 있음) — 처음 여는 시트는 자동 병합 준비
         self._tmpdir = None
         self._template = ""                # 가운데 원본 사본 — 비교 기준이자 저장의 바탕
@@ -531,9 +532,21 @@ class Diff3View(QWidget):
         끝나지 않습니다' 라고 했다(검수 보완 F1)."""
         return bool(self._result_path) and not self._result_saved
 
+    def unmerged_unsaved(self) -> int:
+        """저장한 파일에서 '병합 준비 취소'로 푼 칸 수 — 다음 저장 때 빠질 것인데 아직 쓰지 않았다.
+
+        준비 칸(pending_cells)이 아니라서 예전엔 닫기·F5 가 묻지 않았다. P4V 결과를 저장한 뒤 병합을 풀고
+        닫으면 사용자가 뺀 값이 결과 파일에 그대로 남은 채 P4V 로 돌아갔다(검수 보완 2회차 F1)."""
+        return sum(len(v) for v in self._unmerged.values())
+
     def _confirm_discard(self) -> bool:
         n = self.pending_cells()
-        return not n or confirm.ask_discard(self, confirm.discard_text(n))
+        u = self.unmerged_unsaved()
+        if not n and not u:
+            return True
+        if not n:
+            return confirm.ask_discard(self, confirm.unmerged_text(u))
+        return confirm.ask_discard(self, confirm.discard_text(n))
 
     def _confirm_new_files(self, kind: str = "file") -> bool:
         """경로칸 Enter·끌어 놓기·찾아보기로 새 파일을 넣기 전(FilePanel.load_guard).
@@ -620,6 +633,7 @@ class Diff3View(QWidget):
         self._undo.clear()
         for role in _ROLES:
             self._dirty_t[role] = False
+        self._unmerged = {}
         self._carry = None
         self._sheet_cache.clear()
         self._visited.clear()
@@ -1829,7 +1843,10 @@ class Diff3View(QWidget):
                               if p.decision_of((r, c)) == src}
             for r in {k[0] for k in cells if p.row_meta[k[0]][1] is None}:
                 cells |= {(r, c) for c in range(len(p.matrix[r])) if p.decision_of((r, c))}
-            had_merged += sum(1 for k in cells if k in mg)
+            undone = {k for k in cells if k in mg}
+            had_merged += len(undone)
+            if undone:
+                self._unmerged.setdefault(role, set()).update(undone)
             entry += [(role, cell, st.get(cell), mg.get(cell)) for cell in cells]
             for k in cells:
                 st.pop(k, None)
@@ -1877,6 +1894,7 @@ class Diff3View(QWidget):
                 st[cell] = staged
             if merged is not None:
                 mg[cell] = merged
+                self._unmerged.get(role, set()).discard(cell)   # 푼 병합을 되돌렸다
             self._dirty_t[role] = True
         self._notify([cell for _role, cell, _s, _m in entry])
         self._silent_clear_selection()
@@ -2057,6 +2075,7 @@ class Diff3View(QWidget):
         self._save_in_flight = False
         if role == ROLE_BASE:
             self._result_saved = True      # 결과 파일을 썼다(P4V 병합 닫기 확인)
+        self._unmerged.pop(role, None)     # 푼 칸도 이번 저장에 반영됐다
         self.status.discard_progress(self._save_owner)
         clear_values_cache()
         if self._closing:

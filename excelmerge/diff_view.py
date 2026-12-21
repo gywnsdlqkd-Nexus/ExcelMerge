@@ -1815,6 +1815,17 @@ class DiffView(QWidget):
                     out.add((r, c))
         return out
 
+    def _target_lacks_sheet(self, direction: str) -> str:
+        """direction 으로 받는 파일에 지금 시트가 없으면 그 파일 이름('A'/'B'), 있으면 ''.
+        시트 목록을 모르는 파일(CSV·JSON·읽기 실패)은 막지 않는다."""
+        sheet = self._current_sheet
+        if not sheet:
+            return ""
+        side, panel = (("B", self.panel_b) if direction == DIR_A2B else ("A", self.panel_a))
+        path = panel.get_path()
+        names = list_sheet_names(path) if path else []
+        return side if names and sheet not in names else ""
+
     def _stage_selected(self, direction: str):
         if not self._diff_matrix:
             return
@@ -1832,6 +1843,15 @@ class DiffView(QWidget):
         cells = staging.stageable_cells(self._diff_matrix, cells)
         if not cells:
             QMessageBox.information(self, "알림", "선택한 셀 중 변경된 셀이 없습니다.")
+            return
+        missing = self._target_lacks_sheet(direction)
+        if missing:
+            # 받는 파일에 없는 시트 — 시트를 새로 만드는 병합은 없다. 예전엔 준비를 받아 두고 저장할
+            # 때마다 '작업 실패'로 막혀 다른 시트의 정상 준비까지 저장하지 못했다(검수 보완 2회차 F1).
+            QMessageBox.information(
+                self, "알림",
+                f"{missing} 파일에 '{self._current_sheet}' 시트가 없어 병합할 수 없습니다 — "
+                "시트를 새로 만드는 병합은 지원하지 않습니다(비교만 합니다).")
             return
 
         # 대상 파일에 없는 열(한쪽에만 있는 열)은 준비하지 않는다. 쓰려면 열을 새로

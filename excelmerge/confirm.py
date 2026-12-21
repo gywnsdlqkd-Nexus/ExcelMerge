@@ -14,6 +14,13 @@ def discard_text(cells: int) -> str:
     return f"저장하지 않은 병합 준비 {cells}칸이 있습니다.\n버리고 계속할까요?"
 
 
+def unmerged_text(cells: int, closing: bool = False) -> str:
+    """저장한 파일에서 병합을 푼 칸이 아직 파일에 반영되지 않았다(검수 보완 2회차 F1)."""
+    tail = "버리고 닫을까요?" if closing else "버리고 계속할까요?"
+    return (f"병합을 푼 {cells}칸을 아직 저장하지 않았습니다 — 저장한 파일에는 그 값이 그대로 남습니다.\n"
+            + tail)
+
+
 P4V_UNSAVED = "결과 파일을 아직 저장하지 않았습니다 — 닫으면 P4V 병합이 끝나지 않습니다."
 
 
