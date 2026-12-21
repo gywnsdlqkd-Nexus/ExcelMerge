@@ -263,6 +263,7 @@ class _FakeWorker:
         self.args = args
         self.done = _FakeSignal()
         self.error = _FakeSignal()
+        self.ref_breaks = _FakeSignal()      # 행 삭제로 #REF! 가 될 때(저장 전 확인)
         self.finished = _FakeSignal()
 
     def start(self):

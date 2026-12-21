@@ -210,8 +210,10 @@ N1_FIXTURES = [
      ({"B1": "", "B2": ""}, set(), {"B"}), "completion"),
     ("empty_column_filled_by_insert", _N1_COLS, {"B1": "", "B2": ""}, set(), [[(1, "new")]],
      ({"B1": "", "B2": ""}, set(), set()), "completion"),
-    ("rich_text_without_direct_t_displays_empty", _N1_RICH, {"A1": ""}, set(), None,
-     ({}, {1}, set()), "completion"),
+    # 2026-12-21 검수: 서식 조각(<is><r><t>)의 글자는 화면(로더)에 보인다 — 예전 기대값
+    # ({}, {1}) 은 'vis' 가 든 행을 빈 행으로 보고 지웠다(데이터 손실). 이제 값으로 센다.
+    ("rich_text_run_text_is_a_value", _N1_RICH, {"A1": ""}, set(), None,
+     ({"A1": ""}, set(), {"A"}), "completion"),
     ("value_patch_no_promotion", _N1_SHEET, {"A2": "new"}, set(), None,
      ({"A2": "new"}, set(), set()), "completion"),
     ("prefix_patch_ref", _N1_SHEET, {"A1x": ""}, set(), None, None, "NOT_SURE"),
@@ -223,7 +225,7 @@ N1_FIXTURES = [
      {"A1": ""}, set(), None, ({}, {1}, set()), "NOT_SURE"),
     ("v3_rpr_text", S.sheet('<row r="1"><c r="A1"><v>x</v></c><c r="B1" t="inlineStr"><is><r><rPr>'
                             '<b> </b></rPr><t>y</t></r></is></c></row>'), {"A1": ""}, set(), None,
-     ({}, {1}, set()), "NOT_SURE"),
+     ({"A1": ""}, set(), {"A"}), "NOT_SURE"),   # run 글자 'y' 는 값(위 rich_text 와 같은 이유)
     # V4-01: oversized structural whitespace (V3-02) in the N1 matrix; the oracle promotes
     ("v3_ws_over", S.sheet('<row r="1"><c r="A1"><v>x</v></c></row>' + " " * ((1 << 20) + 1)),
      {"A1": ""}, set(), None, ({}, {1}, set()), "NOT_SURE"),

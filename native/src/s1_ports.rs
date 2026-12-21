@@ -114,19 +114,26 @@ pub fn formula_scan(input: &[u8]) -> G<()> {
 
 pub const MAX_PATCHES: usize = 10_000_000;
 
+/// One file cell for N1: (col, val_nonempty, disp_nonempty, disp_is_shared_string).
+/// A shared-string cell (t="s", no formula, non-empty v) shows the text its index points
+/// to, which N1 cannot see (the sharedStrings part is not an input): the Python oracle
+/// resolves it, so a stage-1 answer that depends on one is NOT_SURE (N1.sst).
+type PCell = (u32, bool, bool, bool);
+
 #[derive(Default)]
 struct PromoteSink {
-    // rows in document order (strictly increasing in G); cells (col, val_nonempty, disp_nonempty)
-    rows: Vec<(u32, Vec<(u32, bool, bool)>)>,
+    // rows in document order (strictly increasing in G)
+    rows: Vec<(u32, Vec<PCell>)>,
 }
 
 impl Sink for PromoteSink {
     fn cell(&mut self, c: &CellInfo) -> G<()> {
         let disp = c.v_nonempty || (c.is_present && c.is_t_nonempty);
         let val = c.f.as_ref().map(|f| f.text_nonempty).unwrap_or(false) || disp;
+        let sst = c.t_s && c.f.is_none() && c.v_nonempty;
         match self.rows.last_mut() {
-            Some((r, cells)) if *r == c.row => cells.push((c.col, val, disp)),
-            _ => self.rows.push((c.row, vec![(c.col, val, disp)])),
+            Some((r, cells)) if *r == c.row => cells.push((c.col, val, disp, sst)),
+            _ => self.rows.push((c.row, vec![(c.col, val, disp, sst)])),
         }
         Ok(())
     }
@@ -167,12 +174,13 @@ pub fn promote_scan(input: &[u8], patches: &[(String, bool)], deletes: &[i64]) -
         }
     }
     let mut new_deletes: HashSet<i64> = deletes.iter().copied().collect();
-    let file_row = |rn: u32| -> Option<&Vec<(u32, bool, bool)>> {
+    let file_row = |rn: u32| -> Option<&Vec<PCell>> {
         sink.rows.binary_search_by_key(&rn, |(r, _)| *r).ok().map(|i| &sink.rows[i].1)
     };
 
     // stage 1: rows whose patches are all empty and whose unpatched file cells all
-    // display empty become deletions (rows already deleted keep their patches)
+    // display empty become deletions (rows already deleted keep their patches). A
+    // shared-string cell decides only when nothing else in the row does (N1.sst).
     let mut patch_rows: Vec<(u32, Vec<usize>)> = Vec::new();
     {
         let mut idx: HashMap<u32, usize> = HashMap::new();
@@ -193,8 +201,12 @@ pub fn promote_scan(input: &[u8], patches: &[(String, bool)], deletes: &[i64]) -
             continue;
         }
         if let Some(cells) = file_row(*rn) {
-            if cells.iter().any(|&(col, _val, disp)| disp && !patch_at.contains_key(&(col, *rn))) {
+            let shown = |&&(col, _val, disp, _sst): &&PCell| disp && !patch_at.contains_key(&(col, *rn));
+            if cells.iter().filter(shown).any(|&(_, _, _, sst)| !sst) {
                 continue;
+            }
+            if cells.iter().filter(shown).next().is_some() {
+                return Err(NotSure("N1.sst"));
             }
         }
         out.pop_idx.extend(idxs.iter().copied());
@@ -208,7 +220,7 @@ pub fn promote_scan(input: &[u8], patches: &[(String, bool)], deletes: &[i64]) -
         if new_deletes.contains(&(*rn as i64)) {
             continue;
         }
-        for &(col, val, _) in cells {
+        for &(col, val, _, _) in cells {
             let ne = match patch_at.get(&(col, *rn)) {
                 Some(&i) => !patches[i].1,
                 None => val,
@@ -277,5 +289,21 @@ mod tests {
         let out = promote_scan(&s, &[("A1".into(), true)], &[1]).unwrap();
         assert!(out.pop_idx.is_empty() && out.add_rows.is_empty());
         assert_eq!(promote_scan(&s, &[("A1x".into(), true)], &[]), Err(NotSure("N1.patch_ref")));
+    }
+
+    #[test]
+    fn promote_shared_and_rich_strings() {
+        // B1 is a shared string the scan cannot read -> the row decision is NOT_SURE
+        let s = sheet(r#"<row r="1"><c r="A1"><v>x</v></c><c r="B1" t="s"><v>3</v></c></row>"#);
+        assert_eq!(promote_scan(&s, &[("A1".into(), true)], &[]), Err(NotSure("N1.sst")));
+        // ... unless another unpatched cell already shows a value
+        let s = sheet(r#"<row r="1"><c r="A1"><v>x</v></c><c r="B1" t="s"><v>3</v></c><c r="C1"><v>1</v></c></row>"#);
+        let out = promote_scan(&s, &[("A1".into(), true)], &[]).unwrap();
+        assert!(out.add_rows.is_empty());
+        // a rich inline string shows its run text; a phonetic run does not count
+        let s = sheet(r#"<row r="1"><c r="A1"><v>x</v></c><c r="B1" t="inlineStr"><is><r><t>a</t></r></is></c></row>"#);
+        assert!(promote_scan(&s, &[("A1".into(), true)], &[]).unwrap().add_rows.is_empty());
+        let s = sheet(r#"<row r="1"><c r="A1"><v>x</v></c><c r="B1" t="inlineStr"><is><t></t><rPh sb="0" eb="1"><t>a</t></rPh></is></c></row>"#);
+        assert_eq!(promote_scan(&s, &[("A1".into(), true)], &[]).unwrap().add_rows, vec![1]);
     }
 }

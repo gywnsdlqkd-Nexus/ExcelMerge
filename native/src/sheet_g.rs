@@ -55,8 +55,11 @@ pub struct CellInfo {
     pub f: Option<FInfo>,
     pub v_nonempty: bool,
     pub is_present: bool,
-    /// Text of the first direct main:t child of main:is is non-empty.
+    /// Some text of main:is is non-empty: a direct main:t child, or a main:t child of a
+    /// direct main:r run (phonetic runs main:rPh do not count; Excel does not show them).
     pub is_t_nonempty: bool,
+    /// The cell's unprefixed t attribute is exactly "s" (shared string: main:v is an index).
+    pub t_s: bool,
 }
 
 pub trait Sink {
@@ -86,6 +89,8 @@ enum Kind {
     V,
     Is,
     IsT,
+    /// main:r run directly or indirectly under main:is
+    IsRun,
     IsOther,
     RPr,
     RunProp,
@@ -99,8 +104,8 @@ struct El {
     seen_f: bool,
     seen_v: bool,
     seen_is: bool,
-    seen_direct_t: bool,
-    first_direct_t: bool,
+    /// main:t whose text is part of the inline string (see CellInfo::is_t_nonempty)
+    counts_text: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -510,8 +515,8 @@ impl<'a, S: Sink> Walker<'a, S> {
             }
             Some(Kind::IsT) => {
                 let st = scan_text(raw)?;
-                if self.stack.last().map(|e| e.first_direct_t).unwrap_or(false) {
-                    self.cell.is_t_nonempty = st.decoded_len > 0;
+                if self.stack.last().map(|e| e.counts_text).unwrap_or(false) {
+                    self.cell.is_t_nonempty |= st.decoded_len > 0;
                 }
             }
             Some(Kind::RunProp) => {
@@ -819,7 +824,7 @@ impl<'a, S: Sink> Walker<'a, S> {
         }
 
         let is_main = uri == Some(MAIN_NS);
-        let mut first_direct_t = false;
+        let mut counts_text = false;
         let kind = match parent {
             None => {
                 if is_main && local == b"sheetData" {
@@ -874,22 +879,22 @@ impl<'a, S: Sink> Walker<'a, S> {
                     _ => return ns("S5.child"),
                 }
             }
-            Some(Kind::Is) | Some(Kind::IsOther) => {
+            Some(Kind::Is) | Some(Kind::IsRun) | Some(Kind::IsOther) => {
                 if !is_main {
                     return ns("S5.is_child");
                 }
                 match local {
                     b"t" => {
-                        if parent == Some(Kind::Is) {
-                            let top = self.stack.last_mut().unwrap();
-                            if !top.seen_direct_t {
-                                top.seen_direct_t = true;
-                                first_direct_t = true;
-                            }
-                        }
+                        // direct is/t, or is/r/t (the run's parent is the is element)
+                        let n = self.stack.len();
+                        counts_text = parent == Some(Kind::Is)
+                            || (parent == Some(Kind::IsRun)
+                                && n >= 2
+                                && self.stack[n - 2].kind == Kind::Is);
                         Kind::IsT
                     }
-                    b"r" | b"rPh" | b"phoneticPr" => Kind::IsOther,
+                    b"r" => Kind::IsRun,
+                    b"rPh" | b"phoneticPr" => Kind::IsOther,
                     b"rPr" => Kind::RPr,
                     _ => return ns("S5.is_child"),
                 }
@@ -946,12 +951,17 @@ impl<'a, S: Sink> Walker<'a, S> {
                     return ns("S4.cell_order");
                 }
                 self.prev_col = col;
+                let t_s = match self.attr_unprefixed(b"t") {
+                    Some((_, true)) => return ns("S4.cell_t"),
+                    Some((v, false)) => v == b"s",
+                    None => false,
+                };
                 if S::READ_STYLES {
                     if let Some((value, has_reference)) = self.attr_unprefixed(b"s") {
                         self.sink.style(r, value, has_reference)?;
                     }
                 }
-                self.cell = CellInfo { row: self.cur_row, col, ..Default::default() };
+                self.cell = CellInfo { row: self.cur_row, col, t_s, ..Default::default() };
             }
             Kind::F => {
                 let mut f = FInfo::default();
@@ -983,8 +993,7 @@ impl<'a, S: Sink> Walker<'a, S> {
             seen_f: false,
             seen_v: false,
             seen_is: false,
-            seen_direct_t: false,
-            first_direct_t,
+            counts_text,
         });
         if empty {
             self.close()?;

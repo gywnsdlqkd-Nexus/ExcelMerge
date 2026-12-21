@@ -9,7 +9,7 @@ def test_expected_width_after_edits_and_row_deletion():
         before, {"D1": "remove", "B2": "=A1"}, [[(3, "insert")]],
         {3}, ["XFD", "D"],
     )
-    assert result == [["old", "", "", ""], ["", ""], ["", "", "", "insert"]]
+    assert result == [["old", "", "", ""], ["", "=A1"], ["", "", "", "insert"]]
     assert before == [["old"], [], ["deleted", "tail"]]
 
 

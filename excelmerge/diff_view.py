@@ -29,6 +29,8 @@ from .prefs import (load_key_prefs, save_key_prefs, load_last_key, save_last_key
                     load_last_sheet, save_last_sheet, add_path_history)
 from .theme import APP_QSS, DIFF_COLORS, ui_font, ext_tab_icon
 from . import staging
+from .merge_build import expand_whole_rows, whole_row_unstage
+from . import save_guard
 from .constants import STATUS_SAME, DIR_A2B, DIR_B2A
 from .compare_toolbar import build_find_box, add_legend, make_find_matcher
 from .widgets import (
@@ -1465,6 +1467,9 @@ class DiffView(QWidget):
         if not cells:
             QMessageBox.information(self, "알림", "선택한 셀 중 변경된 셀이 없습니다.")
             return
+        # 한쪽에만 있는 행은 행째로(반쪽 행 방지) — 규칙은 merge_build.expand_whole_rows.
+        cells = expand_whole_rows(direction, self._diff_matrix, self._diff_row_meta or [],
+                                  cells, self._diff_col_meta)
 
         # 대상 파일에 없는 열(한쪽에만 있는 열)은 준비하지 않는다. 쓰려면 열을 새로
         # 끼워야 하는데, 열 삽입은 그 오른쪽 모든 셀 참조·수식·서식을 밀어서 행 삽입과는
@@ -1520,6 +1525,7 @@ class DiffView(QWidget):
             | self.panel_b.table.get_selected_cells()
         )
         removed = {c for c in cells if c in self._staged}
+        removed = whole_row_unstage(self._diff_row_meta or [], removed, self._staged)
         if not removed:
             QMessageBox.information(self, "알림", "선택한 셀 중 병합 준비된 셀이 없습니다.")
             return
@@ -1590,7 +1596,7 @@ class DiffView(QWidget):
             return
         self._save_staged(sides[0])
 
-    def _save_staged(self, side: str):
+    def _save_staged(self, side: str, *, allow_ref_breaks: bool = False):
         """side: 'a' 또는 'b' — 해당 파일만 저장. 병합 준비(staged)된 셀만 기록한다."""
         if getattr(self, "_save_in_flight", False) or self._saving_now():
             # 두 번째 저장이 첫 저장과 겹쳐 돌면, 첫 저장 전 좌표로 써서 다른 행을 지우고 덮었다
@@ -1673,9 +1679,10 @@ class DiffView(QWidget):
             staged_for_side,
             self._current_sheet,
             src_path, self._current_sheet,
-            self._diff_col_meta,
+            self._diff_col_meta, allow_ref_breaks=allow_ref_breaks,
         )
         self._save_in_flight = True
+        self._staged_merge_worker.ref_breaks.connect(self._on_ref_breaks)
         self._staged_merge_worker.done.connect(self._on_staged_saved)
         self._staged_merge_worker.error.connect(self._on_save_error)
         self._staged_merge_worker.finished.connect(self._staged_merge_worker.deleteLater)
@@ -1688,15 +1695,20 @@ class DiffView(QWidget):
         if getattr(self, "_compare_after_save", False) and not self._closing:
             self._run_compare()
 
+    @pyqtSlot(object)
+    def _on_ref_breaks(self, breaks):
+        save_guard.on_two_way_ref_breaks(self, self._saving_side, self._staged_merge_worker, breaks)
+
     @pyqtSlot(int)
     def _on_staged_saved(self, count: int):
+        done_msg = f"{count}개 셀이 파일에 저장됐습니다." + save_guard.recalc_note(self._staged_merge_worker)
         self._save_in_flight = False
         self.status.discard_progress(self._save_owner)
         # 저장으로 대상 파일이 바뀌었으니 값 캐시를 무효화(다음 로드가 새 내용을 읽도록).
         # mtime 키만으로도 자동 무효화되지만, 정확성을 위한 명시적 방어.
         clear_values_cache()
         if self._closing:
-            QMessageBox.information(self, "저장 완료", f"{count}개 셀이 파일에 저장됐습니다.")
+            QMessageBox.information(self, "저장 완료", done_msg)
             return
         side = getattr(self, "_saving_side", None)
         ctx, self._saving_ctx = getattr(self, "_saving_ctx", None), None
@@ -1708,7 +1720,7 @@ class DiffView(QWidget):
             self.status.showMessage(f"저장 완료 — {count}개 셀 저장됨(그 사이 새로 비교함)")
             if getattr(self, "_compare_after_save", False):
                 self._run_compare()          # 저장 중에 미뤄 둔 비교 — 이제 저장된 파일을 읽는다
-            QMessageBox.information(self, "저장 완료", f"{count}개 셀이 파일에 저장됐습니다.")
+            QMessageBox.information(self, "저장 완료", done_msg)
             return
         if ctx is not None and ctx != self._carry_ctx():
             # 저장을 시작한 시트·파일·키가 아니다 — 저장한 칸 좌표를 지금 화면에 옮기면 다른
@@ -1718,7 +1730,7 @@ class DiffView(QWidget):
             if self._reload_after_save():
                 self.status.showMessage(
                     f"저장 완료 — {count}개 셀 저장됨(저장을 시작한 화면과 달라 다시 비교함)")
-            QMessageBox.information(self, "저장 완료", f"{count}개 셀이 파일에 저장됐습니다.")
+            QMessageBox.information(self, "저장 완료", done_msg)
             return
 
         # ── 저장한 side에 해당하는 staged만 확정 반영 ────────────────────────
@@ -1759,7 +1771,7 @@ class DiffView(QWidget):
         #   ['', 'a3-new'] 가 새로 생김). 저장 검증은 '계획대로 썼나' 만 봐서 통과했다.
         #   병합 표시와 다른 쪽 병합 준비는 키·열로 다시 찾아 되살린다.
         self._reload_after_save()
-        QMessageBox.information(self, "저장 완료", f"{count}개 셀이 파일에 저장됐습니다.")
+        QMessageBox.information(self, "저장 완료", done_msg)
 
     # ── 저장 뒤 다시 비교 ─────────────────────────────────────────────────────
 

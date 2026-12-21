@@ -13,10 +13,10 @@ from .diff_engine import (
 )
 from .folder_compare import compare_folders, refine_modified
 from . import native_read
-from .xlsx_writer import _promote_empty_cols_to_delete, _write_patches_to_file
+from .xlsx_writer import RefBreaksError, _promote_empty_cols_to_delete, _write_patches_to_file
 from . import native
 from .logutil import log
-from .merge_build import build_side_patches
+from .merge_build import build_side_patches, expand_whole_rows
 from .constants import DIR_A2B, DIR_B2A
 
 _PROGRESS_INTERVAL = 0.1   # 진행률 emit 최소 간격 (초) — 상태바 스팸 방지
@@ -349,13 +349,19 @@ class FolderMergeWorker(QThread):
 
 
 class StagedMergeWorker(QThread):
-    """staged(병합 준비) 셀을 파일에 기록."""
+    """staged(병합 준비) 셀을 파일에 기록.
+
+    행 삭제로 수식이 새로 #REF! 가 되면 쓰지 않고 ref_breaks([...]) 를 낸다(done·error 대신).
+    화면이 사용자에게 물은 뒤 allow_ref_breaks=True 로 다시 저장한다. 끝나면 recalc 에
+    '통합문서에 수식이 있어 Excel 이 열 때 다시 계산한다' 가 남는다.
+    """
     done = pyqtSignal(int)
     error = pyqtSignal(str)
+    ref_breaks = pyqtSignal(object)
 
     def __init__(self, path_a, path_b, diff_matrix, row_meta, staged: dict,
                  sheet_name=None, src_path=None, src_sheet_name=None,
-                 col_meta=None):
+                 col_meta=None, *, allow_ref_breaks=False):
         # staged:   {(display_r, c): 'a_to_b'|'b_to_a'}
         # row_meta: [(orig_a_row, orig_b_row), ...]
         super().__init__()
@@ -370,16 +376,24 @@ class StagedMergeWorker(QThread):
         # 한 번의 저장은 한 방향만 활성(path_a 또는 path_b 하나만 채워짐)이라 단일 소스로 충분.
         self.src_path = src_path
         self.src_sheet_name = src_sheet_name
+        self.allow_ref_breaks = allow_ref_breaks
+        self.recalc = False
 
     def run(self):
         try:
             total = 0
             # a2b는 B 파일에, b2a는 A 파일에 쓴다. 방향별 패치 구성은 순수 모듈에 위임.
             for direction, path in ((DIR_A2B, self.path_b), (DIR_B2A, self.path_a)):
+                # 한쪽에만 있는 행은 행째로 — 화면 준비도 같은 규칙이라 보통은 그대로다.
+                # 여기서 한 번 더 하는 것은 어떤 경로로 들어온 준비든 반쪽 행을 쓰지 않게.
+                cells = expand_whole_rows(
+                    direction, self.diff_matrix, self.row_meta,
+                    {k for k, v in self.staged.items() if v == direction}, self.col_meta)
                 patches, insert_rows, style_src = build_side_patches(
-                    direction, self.diff_matrix, self.row_meta, self.staged,
-                    self.col_meta)
+                    direction, self.diff_matrix, self.row_meta,
+                    {k: direction for k in cells}, self.col_meta)
                 delete_rows: set[int] = set()   # 1-based 행 번호(빈행 승격 결과)
+                winfo: dict = {}
                 if (patches or insert_rows) and path:
                     # 네이티브 집계 단위 = 이 방향의 저장 하나(memo 2.1). 승격 전에 만들어
                     # 승격 · 서식 읽기 · 저장 검증에 그대로 넘긴다. 모드는 여기서 한 번 읽힌다.
@@ -398,10 +412,17 @@ class StagedMergeWorker(QThread):
                                 path, patches, list(insert_rows.values()),
                                 delete_rows, del_cols, self.sheet_name,
                                 self.src_path, self.src_sheet_name, style_src,
-                                native_scope=scope)
+                                native_scope=scope, allow_ref_breaks=self.allow_ref_breaks,
+                                info=winfo)
+                            self.recalc = self.recalc or bool(winfo.get("recalc"))
+                            # 저장 완료 안내는 **준비한 칸 수** — 화면의 '○개 셀 대기 중' 과
+                            # 같은 단위다. 예전엔 새 행·지운 행을 1 로 세서, 칸 40개를 준비한
+                            # 새 행 2개가 '2개 셀이 저장됐습니다' 로 나왔다.
+                            total += len(cells)
                     finally:
                         log.info(scope.finish())
-                total += len(patches) + len(insert_rows) + len(delete_rows)
             self.done.emit(total)
+        except RefBreaksError as e:
+            self.ref_breaks.emit(e.breaks)
         except Exception as e:
             self.error.emit(str(e))

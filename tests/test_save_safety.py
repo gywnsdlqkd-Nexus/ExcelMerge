@@ -136,12 +136,13 @@ def test_good_write_passes_verification(tmp_path):
     assert rows[1][1] == "새값" and rows[2][1] == "12"
 
 
-def test_formula_patch_is_not_flagged(tmp_path):
-    """수식은 캐시값이 없어 되읽으면 빈 칸 — 검증이 거짓 실패를 내면 안 된다."""
+def test_equals_text_patch_is_written_as_text(tmp_path):
+    """'=' 로 시작하는 병합 값은 글자로 쓴다 — 수식으로 쓰면 값이 사라지고 Excel 이 못 연다.
+    검증도 그 글자를 기대값으로 삼아 통과해야 한다."""
     p = _make_xlsx(tmp_path / "a.xlsx", [["ID", "V"], ["k1", "x"]])
     _write_patches_to_file(p, {"B2": "=1+2"})
     ws = openpyxl.load_workbook(p)["Sheet1"]
-    assert ws["B2"].value == "=1+2"
+    assert ws["B2"].value == "=1+2" and ws["B2"].data_type == "s"
 
 
 def test_cleared_cell_passes_verification(tmp_path):

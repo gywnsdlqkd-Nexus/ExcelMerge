@@ -23,6 +23,11 @@ _TAG_ROW = f"{{{_NS}}}row"
 _TAG_C = f"{{{_NS}}}c"
 _TAG_F = f"{{{_NS}}}f"
 _TAG_V = f"{{{_NS}}}v"
+_TAG_IS = f"{{{_NS}}}is"
+_TAG_T = f"{{{_NS}}}t"
+_TAG_R = f"{{{_NS}}}r"
+_TAG_SI = f"{{{_NS}}}si"
+_XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 
 # 저장하며 패키지에서 빼는 부품. 여기 넣은 것은 그것을 가리키는 **선언·관계까지** 함께
 # 걷어낸다 — 부품만 빼고 참조를 남기면 Excel 이 열 때마다 "내용에 문제가 있습니다" 복구
@@ -32,6 +37,63 @@ _DROP_PARTS = frozenset({"xl/calcChain.xml"})
 
 def _cell_ref(r: int, c: int) -> str:
     return f"{get_column_letter(c + 1)}{r + 1}"
+
+
+def _inline_text(is_el) -> str:
+    """인라인 문자열 <is> / 공유 문자열 <si> 의 보이는 글자 — 바로 아래 <t> 와 서식 조각 <r><t>.
+    발음 표기(<rPh>)는 보이는 글자가 아니다(Excel 과 같다)."""
+    parts = []
+    for child in is_el:
+        if child.tag == _TAG_T:
+            parts.append(child.text or "")
+        elif child.tag == _TAG_R:
+            parts.extend(t.text or "" for t in child.findall(_TAG_T))
+    return "".join(parts)
+
+
+def _shared_strings_path(zin):
+    """통합문서의 공유 문자열 부품 경로. 없으면 None."""
+    rp = "xl/_rels/workbook.xml.rels"
+    try:
+        for rel in _child_elements(etree.fromstring(zin.read(rp))):
+            if (rel.get("Type") or "").endswith("/sharedStrings"):
+                part = _rel_target_part(rp, rel)
+                if part:
+                    return part
+    except Exception:
+        log.warning("공유 문자열 관계를 읽지 못했습니다", exc_info=True)
+    return "xl/sharedStrings.xml" if "xl/sharedStrings.xml" in zin.namelist() else None
+
+
+def _shared_strings_of(path):
+    """공유 문자열 목록(보이는 글자). 읽지 못하면 None — 부르는 쪽이 '값이 있다'로 본다(안전)."""
+    try:
+        with zipfile.ZipFile(path, "r") as zin:
+            part = _shared_strings_path(zin)
+            if not part or part not in zin.namelist():
+                return None
+            root = etree.fromstring(zin.read(part))
+        return [_inline_text(si) for si in root if si.tag == _TAG_SI]
+    except Exception:
+        log.warning("공유 문자열을 읽지 못했습니다(빈 행 승격을 보수적으로): %s", path, exc_info=True)
+        return None
+
+
+class _SstIndex:
+    """공유 문자열 칸의 번호 — 그 칸이 보이는 값이 있는지는 실제 글자로 판단한다."""
+    __slots__ = ("idx",)
+
+    def __init__(self, idx: str):
+        self.idx = idx
+
+    def shows_value(self, sst) -> bool:
+        try:
+            i = int(self.idx)
+        except ValueError:
+            return True
+        if sst is None or not (0 <= i < len(sst)):
+            return True                       # 모르면 값이 있다고 본다 — 승격하지 않는다
+        return sst[i] != ""
 
 
 def _promote_empty_cols_to_delete_py(
@@ -51,6 +113,11 @@ def _promote_empty_cols_to_delete_py(
     수식**(`<f>…</f><v/>`)이면 수식 원문을 값으로 쳤을 때 '이 행엔 아직 내용이 있다'로
     읽혀 행 삭제 승격이 막히고, 나머지 열만 빈값으로 덮여 **빈 행**이 남았다.
     (실제 사례: Data_HelpPopUp_C.xlsx 의 TID 245102 — L열 `#Desc` 가 결과가 빈 VLOOKUP.)
+
+    ★ 글자 칸도 **보이는 글자**로 본다. 공유 문자열(t="s")의 <v> 는 글자가 아니라 번호다.
+    번호를 값으로 치면 빈 글자('')를 가리키는 칸 하나 때문에 승격이 막혀 빈 행이 남았다
+    (실측: 44차 Data_EventMain_CS 의 ID 201003 행 — Q40 이 빈 글자 1176번). 인라인 문자열도
+    서식 조각(<r><t>)까지 이어 본다. 공백 한 칸(' ')은 보이는 값이다(지금 규칙 그대로).
 
     2단계(열 삭제)는 그대로 수식 원문을 값으로 본다 — 지금 결과가 비어 있다고 해서
     수식이 든 열을 통째로 지우면 안 되기 때문이다.
@@ -72,7 +139,7 @@ def _promote_empty_cols_to_delete_py(
         ns = _NS
         sheetdata = tree.find(f"{{{ns}}}sheetData")
         file_cells: dict[str, str] = {}
-        file_disp: dict[str, str] = {}
+        file_disp: dict = {}
         file_row_refs: dict[int, set[str]] = defaultdict(set)
         if sheetdata is not None:
             for row_el in sheetdata:
@@ -84,16 +151,18 @@ def _promote_empty_cols_to_delete_py(
                     v_el  = c_el.find(f"{{{ns}}}v")
                     f_el  = c_el.find(f"{{{ns}}}f")
                     is_el = c_el.find(f"{{{ns}}}is")
+                    shown = None
                     if v_el is not None and v_el.text:
                         disp = v_el.text
+                        if c_el.get("t") == "s" and f_el is None:
+                            shown = _SstIndex(v_el.text)   # 공유 문자열 — 번호가 아니라 그 글자
                     elif is_el is not None:
-                        t_el = is_el.find(f"{{{ns}}}t")
-                        disp = t_el.text if (t_el is not None and t_el.text) else ""
+                        disp = _inline_text(is_el)
                     else:
                         disp = ""
                     val = ("=" + f_el.text) if (f_el is not None and f_el.text) else disp
                     file_cells[ref] = val
-                    file_disp[ref] = disp
+                    file_disp[ref] = disp if shown is None else shown
                     file_row_refs[rn].add(ref)
     except Exception:
         # 빈 열/행 감지 실패 → 승격 없이 진행(안전). 원인은 진단 로그로만 남긴다.
@@ -103,7 +172,16 @@ def _promote_empty_cols_to_delete_py(
     merged: dict[str, str] = {**file_cells, **patches}
     # 행이 비었는지 볼 때만 쓰는 '보이는 값' 시야 — 수식은 **계산 결과**로 본다.
     # (열 삭제 판정은 아래 merged 를 계속 쓴다 — 수식이 든 열은 지우지 않는다.)
-    merged_disp: dict[str, str] = {**file_disp, **patches}
+    merged_disp: dict = {**file_disp, **patches}
+    sst_cache: list = []
+
+    def shows_value(ref) -> bool:
+        d = merged_disp.get(ref, "")
+        if isinstance(d, _SstIndex):
+            if not sst_cache:
+                sst_cache.append(_shared_strings_of(path))
+            return d.shows_value(sst_cache[0])
+        return d != ""
 
     new_patches = dict(patches)
     new_deletes = set(delete_row_nums)
@@ -124,7 +202,7 @@ def _promote_empty_cols_to_delete_py(
         # 파일의 이 행에 패치 외 다른 값이 있는지 확인
         all_refs_in_row = file_row_refs.get(row_num, set())
         non_patched_refs = all_refs_in_row - patched_refs
-        if any(merged_disp.get(ref, "") != "" for ref in non_patched_refs):
+        if any(shows_value(ref) for ref in non_patched_refs):
             continue
         # 행 전체가 빈값 → 행 삭제로 전환
         for ref in patched_refs:
@@ -198,7 +276,7 @@ def _expected_after(before, patches, insert_rows=None,
     _patch_sheet_xml 의 순서를 그대로 흉내 낸다: 덮어쓰기(저장 전 좌표) → 행 삭제
     (아래가 위로 당겨짐) → 열 삭제 → 신규 행 꼬리 추가.
 
-    수식(= 로 시작)은 캐시값 없이 쓰이므로 되읽으면 빈 칸이다 — 기대값도 빈 칸.
+    병합 값은 언제나 값으로 쓰인다('=' 로 시작하는 글자도 글자 그대로) — 되읽으면 그 글자다.
     """
     grid = [list(r) for r in (before or [])]
 
@@ -215,7 +293,7 @@ def _expected_after(before, patches, insert_rows=None,
         row = grid[r]
         while len(row) <= c:
             row.append("")
-        row[c] = "" if (val or "").startswith("=") else val
+        row[c] = val or ""
 
     dead = {n - 1 for n in (delete_row_nums or ())}
     grid = [row for i, row in enumerate(grid) if i not in dead]
@@ -235,7 +313,7 @@ def _expected_after(before, patches, insert_rows=None,
         for t in cells:
             c, val = t[0], t[1]
             if 0 <= c < width:
-                row[c] = "" if (val or "").startswith("=") else val
+                row[c] = val or ""
         grid.append(row)
 
     return grid
@@ -270,10 +348,9 @@ def _patch_mismatches(rows, patches: dict, delete_row_nums=None,
     아래 행의 값과 비교하게 된다 — 멀쩡한 저장이 '검증 실패'로 막혔다(실사용 신고).
     그래서 삭제된 행 수만큼 행 번호를 당겨서 본다. 지워진 행 자체의 패치는 건너뛴다.
 
-    수식(= 로 시작)은 캐시값이 없어 되읽으면 빈 칸이므로 건너뛴다.
+    '=' 로 시작하는 값도 글자로 쓰이므로 그대로 대조한다(예전엔 수식으로 써서 건너뛰었다).
     """
-    targets = {ref: v for ref, v in (patches or {}).items()
-               if not (v or "").startswith("=")}
+    targets = dict(patches or {})
     if not targets:
         return []
     deleted = sorted(delete_row_nums or ())
@@ -747,6 +824,8 @@ def _write_patches_to_file(
     out_path=None,
     *,
     native_scope=None,
+    allow_ref_breaks: bool = True,
+    info: dict | None = None,
 ) -> None:
     """
     patches            : {cell_ref: value}          — 기존 셀 덮어쓰기
@@ -761,6 +840,15 @@ def _write_patches_to_file(
     out_path           : 결과를 쓸 파일. None 이면 path_base 를 그 자리에서 고친다.
                          주면 path_base 는 **읽기만** 한다(P4V 병합의 기준 %b → 결과 %r).
     native_scope       : 네이티브 집계 단위(저장 하나, native.Scope). None 이면 이 호출이 만든다.
+    allow_ref_breaks   : False 면 행 삭제로 수식이 **새로** #REF! 가 될 때 쓰지 않고
+                         RefBreaksError 를 낸다(화면이 사용자에게 물은 뒤 True 로 다시 부른다).
+    info               : 주면 {"recalc": 통합문서에 수식이 있어 열 때 다시 계산하게 했나,
+                         "ref_breaks": [새 #REF! 수식]} 를 채운다(3파일은 시트마다 누적).
+
+    행을 지우면 **다른 시트**의 수식 중 이 시트를 이름으로 가리키는 것('Data'!A5 · Data!A5)과
+    통합문서 이름 정의(definedNames)도 Excel 처럼 고친다. 통합문서에 수식이 있으면
+    workbook.xml 의 calcPr 에 fullCalcOnLoad="1" 을 둔다 — 값을 바꾸면 수식 캐시(<v>)가 낡는데
+    calcChain 을 빼는 것만으로는 Excel 이 다시 계산하지 않아 옛 결과가 보였다.
     """
     native_scope = _native_scope(native_scope, "write")
     target = out_path or path_base
@@ -783,6 +871,10 @@ def _write_patches_to_file(
             # 가리키는 수식이 통째로 안 고쳐졌다 — 정답지 대조로 잡았다.
             self_sheet = _sheet_name_for_path(zin, sheet_path)
 
+            # 값 종류 — 소스 칸을 읽어 원래 종류 그대로 쓴다. 서식 pre-pass 가 새 행의 소스
+            # 좌표를 대상 서식 번호로 바꾸므로 **그 전에** 읽는다.
+            patch_kinds, insert_kinds = _prepare_source_kinds(
+                src_path, src_sheet_name, patch_style_src, insert_rows)
             # 서식 병합 pre-pass — 실패해도 값 병합은 그대로 진행 (내부 try/except).
             patch_styles, new_styles_bytes, insert_rows = _prepare_style_merge(
                 zin, sheet_path, src_path, src_sheet_name,
@@ -792,21 +884,59 @@ def _write_patches_to_file(
             # ([Content_Types].xml 은 보통 zip 맨 앞이라 calcChain 보다 먼저 지나간다.)
             dropped = {n for n in zin.namelist() if n in _DROP_PARTS}
 
+            # 고칠 부품을 **먼저** 만든다 — 대상 시트, 그 시트를 가리키는 다른 시트, workbook.xml.
+            # workbook.xml 은 보통 시트보다 앞에 오는데, 거기 쓸 내용(이름 정의 · 다시 계산)이
+            # 대상 시트를 고친 결과에 달렸다.
+            tinfo: dict = {}
+            replaced = {sheet_path: _patch_sheet_xml(
+                zin.read(sheet_path), patches,
+                insert_rows or [], delete_row_nums or set(),
+                delete_col_letters or set(),
+                patch_styles,
+                self_sheet,
+                patch_kinds=patch_kinds,
+                insert_kinds=insert_kinds,
+                out=tinfo,
+            )}
+            deleted = tinfo.get("deleted") or set()
+            breaks = list(tinfo.get("breaks") or [])
+            has_formula = bool(tinfo.get("has_formula")) or (
+                "has_formula" not in tinfo and _has_formula_bytes(replaced[sheet_path]))
+            names_in_zip = set(zin.namelist())
+            for other_name, part in _worksheet_parts(zin):
+                if part == sheet_path or part not in names_in_zip:
+                    continue
+                if has_formula and not (deleted and self_sheet):
+                    break                    # 더 볼 것이 없다
+                odata = zin.read(part)
+                has_formula = has_formula or _has_formula_bytes(odata)
+                if deleted and self_sheet:
+                    new = _rewrite_other_sheet(odata, deleted, self_sheet, breaks, other_name)
+                    if new is not None:
+                        replaced[part] = new
+            wb_part = "xl/workbook.xml"
+            if wb_part in names_in_zip and ((deleted and self_sheet) or has_formula):
+                new = _rewrite_workbook_xml(zin.read(wb_part),
+                                            deleted if self_sheet else set(),
+                                            self_sheet, breaks, has_formula)
+                if new is not None:
+                    replaced[wb_part] = new
+            if info is not None:
+                info["recalc"] = bool(info.get("recalc")) or has_formula
+                info.setdefault("ref_breaks", []).extend(breaks)
+            if breaks and not allow_ref_breaks:
+                raise RefBreaksError(breaks)
+
             for item in zin.infolist():
                 # calcChain.xml 항상 제거 — 수식 패치/삽입/삭제 모두 계산 체인을 무효화함
                 if item.filename in dropped:
                     continue
-                data = zin.read(item.filename)
                 if item.filename == "xl/styles.xml" and new_styles_bytes is not None:
                     data = new_styles_bytes
-                elif item.filename == sheet_path:
-                    data = _patch_sheet_xml(
-                        data, patches,
-                        insert_rows or [], delete_row_nums or set(),
-                        delete_col_letters or set(),
-                        patch_styles,
-                        self_sheet,
-                    )
+                elif item.filename in replaced:
+                    data = replaced[item.filename]
+                else:
+                    data = zin.read(item.filename)
                 # 뺀 부품을 가리키는 선언·관계를 걷어낸다 — 남기면 Excel 복구 창이 뜬다.
                 data = _strip_dangling_refs(item.filename, data, dropped)
                 zout.writestr(item, data)
@@ -823,6 +953,90 @@ def _write_patches_to_file(
         if os.path.exists(tmp):
             os.remove(tmp)
         raise
+
+
+_F_ELEM_RE = re.compile(rb"<(?:[A-Za-z_][\w.-]*:)?f[\s>/]")
+# CT_Workbook 순서에서 calcPr 뒤에 오는 요소 — 새 calcPr 은 이것들 앞에 둔다.
+_AFTER_CALCPR = frozenset({"oleSize", "customWorkbookViews", "pivotCaches", "smartTagPr",
+                           "smartTagTypes", "webPublishing", "fileRecoveryPr",
+                           "webPublishObjects", "extLst"})
+
+
+def _has_formula_bytes(data: bytes) -> bool:
+    """시트 XML 에 수식(<f>)이 있나 — 파싱 없이 훑는다."""
+    return _F_ELEM_RE.search(data or b"") is not None
+
+
+def _worksheet_parts(zin):
+    """[(시트 이름, 워크시트 부품 경로)] — workbook.xml 순서. 못 읽으면 []."""
+    try:
+        rp = "xl/_rels/workbook.xml.rels"
+        rels = {r.get("Id"): _rel_target_part(rp, r)
+                for r in _child_elements(etree.fromstring(zin.read(rp)))
+                if (r.get("Type") or "").endswith("/worksheet")}
+        out = []
+        for sh in etree.fromstring(zin.read("xl/workbook.xml")).iter(f"{{{_NS}}}sheet"):
+            rid = next((v for k, v in sh.attrib.items() if k.endswith("}id")), None)
+            if rels.get(rid):
+                out.append((sh.get("name"), rels[rid]))
+        return out
+    except Exception:
+        log.warning("워크시트 목록을 읽지 못했습니다", exc_info=True)
+        return []
+
+
+def _rewrite_other_sheet(data: bytes, deleted, self_sheet, breaks, label):
+    """다른 시트의 수식 중 self_sheet 를 이름으로 가리키는 참조를 행 삭제에 맞춘다.
+    바뀐 것이 없으면 None(원래 바이트를 그대로 쓴다)."""
+    if not deleted or not self_sheet or not _has_formula_bytes(data):
+        return None
+    if not any(ch in self_sheet for ch in "&<>'\"") and self_sheet.encode("utf-8") not in data:
+        return None                          # 이 시트 이름이 아예 없다 — 파싱하지 않는다
+    tree = etree.fromstring(data)
+    sheetdata = tree.find(_TAG_SHEETDATA)
+    if sheetdata is None:
+        return None
+    n = _rewrite_rows_in_formulas(sheetdata, deleted, self_sheet, {}, breaks=breaks,
+                                  bare_self=False, sheet_label=label)
+    if not n:
+        return None
+    return etree.tostring(tree, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+
+def _rewrite_workbook_xml(data: bytes, deleted, self_sheet, breaks, recalc: bool):
+    """workbook.xml — 이름 정의를 행 삭제에 맞추고, recalc 면 calcPr fullCalcOnLoad="1".
+    바뀐 것이 없으면 None."""
+    root = etree.fromstring(data)
+    if etree.QName(root).namespace != _NS:
+        return None                          # Strict 등 — 손대지 않는다
+    changed = False
+    dn = root.find(f"{{{_NS}}}definedNames")
+    if deleted and self_sheet and dn is not None:
+        for el in dn:
+            if el.tag != f"{{{_NS}}}definedName" or not el.text:
+                continue
+            old = el.text
+            new = _rewrite_formula_rows(old, deleted, self_sheet, bare_self=False)
+            if new != old:
+                el.text = new
+                changed = True
+                if _ref_count(new) > _ref_count(old):
+                    breaks.append({"sheet": None, "cell": "이름 " + (el.get("name") or ""),
+                                   "formula": "=" + old})
+    if recalc:
+        calc = root.find(f"{{{_NS}}}calcPr")
+        if calc is None:
+            calc = root.makeelement(f"{{{_NS}}}calcPr")
+            idx = next((i for i, ch in enumerate(root)
+                        if isinstance(ch.tag, str) and etree.QName(ch).localname in _AFTER_CALCPR),
+                       len(root))
+            root.insert(idx, calc)
+        if calc.get("fullCalcOnLoad") not in ("1", "true"):
+            calc.set("fullCalcOnLoad", "1")
+            changed = True
+    if not changed:
+        return None
+    return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
 
 
 def _find_sheet_path_by_name(zin: zipfile.ZipFile, sheet_name: str):
@@ -1311,24 +1525,161 @@ def _is_numeric(val: str) -> bool:
     return back == val
 
 
-def _set_cell_value(c_el, new_val: str):
-    """셀 <c> 요소의 값을 설정 — 기존 자식 제거 후 수식(<f>)/숫자·문자(<v>)로 재작성."""
+def _source_cell_kind(c_el):
+    """소스 칸 <c> 의 값 종류 — (종류, 저장값). 정할 수 없으면 None.
+
+    종류는 쓸 때 쓰는 이름이다 — 's' 문자열, 'n' 숫자(날짜도 숫자 + 날짜 서식), 'b' 논리값,
+    'e' 오류값, 'd' ISO 날짜 글자. 문자열은 저장값이 필요 없다(보이는 글자가 곧 값이다).
+    수식 칸은 **캐시 값**의 종류다 — 병합은 계산값을 값으로 옮긴다(값 붙여넣기).
+    """
+    t = c_el.get("t") or "n"
+    v_el = c_el.find(_TAG_V)
+    raw = v_el.text if v_el is not None else None
+    if c_el.find(_TAG_F) is not None:
+        if t == "str":
+            return ("s", None)
+        if t in ("n", "b", "e") and raw:
+            return (t, raw)
+        return None
+    if t in ("s", "inlineStr", "str"):
+        return ("s", None)
+    if t in ("n", "b", "e", "d") and raw:
+        return (t, raw)
+    return None
+
+
+def _read_source_cell_kinds(src_zip, sheet_name, refs) -> dict:
+    """소스 시트에서 **요청한 좌표만** 값 종류를 읽는다 — {좌표: (종류, 저장값)}."""
+    wanted = refs if isinstance(refs, (set, frozenset)) else set(refs)
+    if not wanted:
+        return {}
+    sheet_path = _resolve_sheet_path(src_zip, sheet_name)
+    if sheet_path not in src_zip.namelist():
+        return {}
+    sd = etree.fromstring(src_zip.read(sheet_path)).find(_TAG_SHEETDATA)
+    out: dict = {}
+    if sd is not None:
+        for row_el in sd:
+            for c_el in row_el:
+                ref = c_el.get("r")
+                if ref and ref in wanted:
+                    kind = _source_cell_kind(c_el)
+                    if kind is None:
+                        out.pop(ref, None)
+                    else:
+                        out[ref] = kind
+    return out
+
+
+def _prepare_source_kinds(src_path, src_sheet_name, patch_style_src, insert_rows):
+    """덮어쓸 칸·새 행 칸마다 **소스 칸의 값 종류** — 병합이 값의 종류를 바꾸지 않게 한다.
+
+    병합 값은 화면에 보이는 글자로 넘어온다. 그 글자만 보고 종류를 다시 짐작하면 날짜는
+    글자 '3000-01-01' 이, 논리값은 글자 'true' 가, 글자 '10' 은 숫자 10 이, 글자 '=> …' 은
+    **수식**이 됐다(Excel 이 파일을 못 연다). 그래서 소스 칸을 직접 읽어 원래 종류·저장값을
+    그대로 옮긴다. 소스 좌표는 서식 좌표(patch_style_src · 새 행의 세 번째 원소)와 같다.
+
+    반환: (patch_kinds {대상 좌표: 종류}, insert_kinds [새 행마다 {열: 종류}]).
+    소스를 못 읽으면(CSV·JSON·시트 없음) 빈 결과 — 그 칸은 글자로 짐작하되 수식으로는 쓰지 않는다.
+    """
+    patch_kinds: dict = {}
+    insert_kinds = [{} for _ in (insert_rows or ())]
+    if not src_path:
+        return patch_kinds, insert_kinds
+    multi = isinstance(src_path, dict)
+
+    def split(sref):
+        if multi:
+            return sref if (isinstance(sref, tuple) and len(sref) == 2) else (None, None)
+        return None, sref
+
+    want: dict = defaultdict(set)
+    for sref in (patch_style_src or {}).values():
+        tag, ref = split(sref)
+        if ref:
+            want[tag].add(ref)
+    for cells in (insert_rows or ()):
+        for cell in cells:
+            if len(cell) > 2 and cell[2] is not None:
+                tag, ref = split(cell[2])
+                if ref:
+                    want[tag].add(ref)
+    if not want:
+        return patch_kinds, insert_kinds
+
+    sources = (src_path.items() if multi else [(None, (src_path, src_sheet_name))])
+    found: dict = {}
+    for tag, (path, sheet) in sources:
+        refs = want.get(tag)
+        if not refs or not path:
+            continue
+        try:
+            with zipfile.ZipFile(path, "r") as src_zin:
+                kinds = _read_source_cell_kinds(src_zin, sheet, refs)
+        except Exception:
+            log.warning("소스 칸 종류를 읽지 못했습니다(글자로 짐작해 씁니다): %s",
+                        path, exc_info=True)
+            continue
+        for ref, kind in kinds.items():
+            found[(tag, ref)] = kind
+
+    for tref, sref in (patch_style_src or {}).items():
+        kind = found.get(split(sref))
+        if kind is not None:
+            patch_kinds[tref] = kind
+    for i, cells in enumerate(insert_rows or ()):
+        for cell in cells:
+            if len(cell) > 2 and cell[2] is not None:
+                kind = found.get(split(cell[2]))
+                if kind is not None:
+                    insert_kinds[i][cell[0]] = kind
+    return patch_kinds, insert_kinds
+
+
+def _writes_value(new_val: str, src=None) -> bool:
+    """이 병합 값을 칸에 쓰는가 — 빈 값은 칸을 지운다. 단 **오류값**은 로더가 빈 글자로
+    보여 주므로(#N/A → '') 소스 칸이 오류값이면 빈 값이어도 오류값을 옮겨 쓴다."""
+    return new_val != "" or bool(src and src[0] == "e" and src[1])
+
+
+def _needs_space_preserve(text: str) -> bool:
+    """앞뒤 공백·줄바꿈·탭이 있는 글자 — xml:space="preserve" 없이 쓰면 Excel 이 잘라 낸다."""
+    return text != text.strip() or any(ch in text for ch in "\n\r\t")
+
+
+def _set_cell_value(c_el, new_val: str, src=None):
+    """셀 <c> 요소의 값을 설정 — 기존 자식을 지우고 **소스 칸과 같은 종류**로 다시 쓴다.
+
+    src = 소스 칸의 (종류, 저장값)(_source_cell_kind). 있으면 그 종류 그대로 쓴다 —
+    숫자·날짜·논리값·오류값은 원래 저장값(<v> 원문, 날짜는 일련번호)으로, 문자열은 문자열로.
+    없으면(소스가 CSV·JSON 이거나 칸을 못 읽음) 글자만 보고 짐작한다: 되읽어 같은 글자가
+    나오는 숫자만 숫자, 나머지는 문자열.
+
+    **'=' 로 시작해도 수식으로 쓰지 않는다.** 병합 값은 언제나 계산값(값 붙여넣기)이다 —
+    글자 '=== 공지 ===' 를 <f> 로 쓰자 값이 사라지고 Excel 이 파일을 열지 못했다.
+
+    문자열은 인라인 문자열(t="inlineStr")로 쓴다. 예전의 t="str" 은 수식 결과용 형식이라
+    Excel 이 앞뒤 공백을 잘라 읽었다. 공백·줄바꿈이 있으면 xml:space="preserve" 를 붙인다.
+    """
     for child in list(c_el):
         c_el.remove(child)
     c_el.attrib.pop("t", None)
-    if new_val == "":
+    if not _writes_value(new_val, src):
         return
-    if new_val.startswith("="):
-        f_el = etree.SubElement(c_el, _TAG_F)
-        f_el.text = new_val[1:]   # '=' 제외한 수식 본문
-    elif _is_numeric(new_val):
-        v_el = etree.SubElement(c_el, _TAG_V)
-        v_el.text = new_val
-    else:
-        # t="str": sharedStrings.xml 변경 없이 Excel이 안전하게 수용하는 문자열 타입
-        c_el.set("t", "str")
-        v_el = etree.SubElement(c_el, _TAG_V)
-        v_el.text = new_val
+    kind, raw = src if src else (None, None)
+    if kind in ("n", "b", "e", "d") and raw:
+        if kind != "n":
+            c_el.set("t", kind)
+        etree.SubElement(c_el, _TAG_V).text = raw
+        return
+    if kind is None and _is_numeric(new_val):
+        etree.SubElement(c_el, _TAG_V).text = new_val
+        return
+    c_el.set("t", "inlineStr")
+    t_el = etree.SubElement(etree.SubElement(c_el, _TAG_IS), _TAG_T)
+    t_el.text = new_val
+    if _needs_space_preserve(new_val):
+        t_el.set(_XML_SPACE, "preserve")
 
 
 # 수식 안의 셀 참조를 알아보기 위한 조각들.
@@ -1397,14 +1748,16 @@ def _shift_span(r1: int, r2: int, deleted_sorted: list, deleted_set: set):
             _shift_row_num(hi, deleted_sorted, deleted_set))
 
 
-def _prefix_targets_self(prefix: str, self_sheet) -> bool:
+def _prefix_targets_self(prefix: str, self_sheet, bare_self: bool = True) -> bool:
     """그 접두가 **지금 고치는 시트**를 가리키나.
 
     외부 통합문서([1]X! 꼴)는 행을 지워도 바뀌지 않는다 — 다른 파일이니까. 같은 파일의
     다른 시트도 마찬가지다. 자기 시트를 이름으로 쓴 것만 조정 대상이다.
+    bare_self=False 는 **다른 시트의 수식**을 고칠 때다 — 거기서 접두 없는 참조는 그 시트
+    자신이라 건드리지 않는다.
     """
     if prefix is None:
-        return True                         # 이름 없음 = 자기 시트
+        return bare_self                    # 이름 없음 = 그 수식이 있는 시트
     if "[" in prefix:
         return False                        # 외부 통합문서
     name = prefix.rstrip().rstrip("!").rstrip()
@@ -1442,7 +1795,7 @@ def _rewrite_one_ref(ref: str, deleted_sorted: list, deleted_set: set):
     return f"{m.group(1)}{m.group(2)}{m.group(3)}{new}"
 
 
-def _rewrite_formula_rows(formula: str, deleted, self_sheet=None) -> str:
+def _rewrite_formula_rows(formula: str, deleted, self_sheet=None, bare_self: bool = True) -> str:
     """행을 지운 뒤의 수식 본문. 엑셀이 행 삭제 때 하는 일을 그대로 한다.
 
     규칙은 추측이 아니라 **엑셀에게 물어서** 정했다(탐침 시트 52개 사례).
@@ -1465,7 +1818,7 @@ def _rewrite_formula_rows(formula: str, deleted, self_sheet=None) -> str:
             out.append(tok[1])
             continue
         _k, prefix, ref = tok
-        if _prefix_targets_self(prefix, self_sheet):
+        if _prefix_targets_self(prefix, self_sheet, bare_self):
             new = _rewrite_one_ref(ref, deleted_sorted, deleted_set)
             ref = REF_ERROR if new is None else new
         out.append((prefix or "") + ref)
@@ -1532,7 +1885,7 @@ def _ref_covers(ref: str, cell: str) -> bool:
     return False
 
 
-def _has_self_row_ref(formula: str, self_sheet=None) -> bool:
+def _has_self_row_ref(formula: str, self_sheet=None, bare_self: bool = True) -> bool:
     """그 수식이 **자기 시트의 행**을 가리키나 — 행 삭제에 영향을 받는지의 기준.
 
     ROW()-1, 외부 통합문서 참조([1]X!$D:$E), 열 전체 범위($A:$W) 뿐인 수식은 행을
@@ -1542,7 +1895,32 @@ def _has_self_row_ref(formula: str, self_sheet=None) -> bool:
     if not formula:
         return False
     probe = {1, 2}
-    return _rewrite_formula_rows(formula, probe, self_sheet) != formula
+    return _rewrite_formula_rows(formula, probe, self_sheet, bare_self) != formula
+
+
+def _ref_count(formula) -> int:
+    return (formula or "").upper().count(REF_ERROR)
+
+
+def _unshift_row(row: int, deleted_sorted: list) -> int:
+    """_shift_row_num 의 거꾸로 — 삭제 뒤 번호에서 삭제 전 번호."""
+    for d in deleted_sorted:
+        if d <= row:
+            row += 1
+        else:
+            break
+    return row
+
+
+class RefBreaksError(Exception):
+    """행 삭제로 수식이 새로 #REF! 가 된다 — 사용자에게 묻기 전에는 쓰지 않는다.
+
+    breaks : [{"sheet": 시트 이름 또는 None, "cell": 삭제 전 좌표 또는 '이름 X', "formula": 원래 수식}]
+    """
+
+    def __init__(self, breaks):
+        self.breaks = list(breaks)
+        super().__init__(f"행 삭제로 수식 {len(self.breaks)}개가 #REF! 가 됩니다.")
 
 
 def _translate(formula: str, origin: str, dest: str) -> str:
@@ -1555,7 +1933,8 @@ def _translate(formula: str, origin: str, dest: str) -> str:
     return out[1:] if out.startswith("=") else out
 
 
-def _rewrite_rows_in_formulas(sheetdata, deleted, self_sheet, orig_of) -> None:
+def _rewrite_rows_in_formulas(sheetdata, deleted, self_sheet, orig_of, *, breaks=None,
+                              bare_self: bool = True, sheet_label=None) -> int:
     """행을 지운 뒤 수식 본문의 셀 참조를 다시 쓴다. _renumber_after_delete **뒤에**.
 
     엑셀은 행을 지우면 수식도 함께 고쳐 준다. 우리는 좌표(<c r>)만 당기고 본문은
@@ -1565,9 +1944,32 @@ def _rewrite_rows_in_formulas(sheetdata, deleted, self_sheet, orig_of) -> None:
     공유 수식은 엑셀이 하는 대로 한다 — **그룹은 유지하되 깨진 셀만 떼어낸다.**
     추종자는 주인에서 자기 자리에 맞게 유도되므로 대부분 저절로 맞는다. 유도 결과가
     정답과 다른 칸(보통 지워진 행을 직접 가리키던 한 칸)만 일반 수식으로 분리한다.
+
+    bare_self=False · orig_of={} 이면 **다른 시트**의 수식 중 이 시트를 이름으로 가리키는
+    참조만 고친다(그 시트의 칸은 움직이지 않는다 — Excel 도 그렇게 고친다).
+    breaks 를 주면 **새로** #REF! 가 된 수식을 담는다({"sheet", "cell"(삭제 전 좌표),
+    "formula"}). 고친 수식 수를 돌려준다.
     """
     if not deleted:
-        return
+        return 0
+    deleted_sorted = sorted(set(deleted))
+    changed = 0
+
+    def broke(c_el, old, new):
+        nonlocal changed
+        if new != old:
+            changed += 1
+        if breaks is None or _ref_count(new) <= _ref_count(old):
+            return
+        ref = orig_of.get(c_el)
+        if ref is None:
+            ref = c_el.get("r", "")
+            if bare_self:                    # 이 시트는 당겨졌다 — 삭제 전 좌표로 알린다
+                p = _ref_parts(ref)
+                if p is not None:
+                    ref = f"{p[0]}{_unshift_row(p[1], deleted_sorted)}"
+        breaks.append({"sheet": sheet_label, "cell": ref, "formula": "=" + old})
+
     new_of = {}
     groups = {}
     for row_el in sheetdata:
@@ -1586,17 +1988,18 @@ def _rewrite_rows_in_formulas(sheetdata, deleted, self_sheet, orig_of) -> None:
             continue                         # _repair_shared_formulas 가 처리한다
         body = (master.find(_TAG_F).text or "").strip()
         m_orig, m_new = orig_of.get(master, new_of[master]), new_of[master]
-        if not _has_self_row_ref(body, self_sheet):
+        if not _has_self_row_ref(body, self_sheet, bare_self):
             done.update(cells)               # 자리에 무관한 식(ROW() 등) — 손댈 것 없다
             continue
-        new_body = _rewrite_formula_rows(body, deleted, self_sheet)
+        new_body = _rewrite_formula_rows(body, deleted, self_sheet, bare_self)
         master.find(_TAG_F).text = new_body
+        broke(master, body, new_body)
         done.add(master)
         for c_el in cells:
             if c_el is master:
                 continue
             f_orig = _translate(body, m_orig, orig_of.get(c_el, new_of[c_el]))
-            want = (_rewrite_formula_rows(f_orig, deleted, self_sheet)
+            want = (_rewrite_formula_rows(f_orig, deleted, self_sheet, bare_self)
                     if f_orig is not None else None)
             derived = _translate(new_body, m_new, new_of[c_el])
             if want is not None and derived is not None and want != derived:
@@ -1605,6 +2008,8 @@ def _rewrite_rows_in_formulas(sheetdata, deleted, self_sheet, orig_of) -> None:
                 f_el.attrib.pop("si", None)
                 f_el.attrib.pop("ref", None)
                 f_el.text = want
+            if f_orig is not None and want is not None:
+                broke(c_el, f_orig, want)
             done.add(c_el)
 
     for c_el, _ref in new_of.items():
@@ -1617,7 +2022,10 @@ def _rewrite_rows_in_formulas(sheetdata, deleted, self_sheet, orig_of) -> None:
             continue                         # 추종자는 본문이 없다
         body = (f_el.text or "").strip()
         if body:
-            f_el.text = _rewrite_formula_rows(body, deleted, self_sheet)
+            new = _rewrite_formula_rows(body, deleted, self_sheet, bare_self)
+            f_el.text = new
+            broke(c_el, body, new)
+    return changed
 
 
 def _ref_parts(ref: str):
@@ -1829,8 +2237,11 @@ def _delete_rows(sheetdata, row_map, delete_row_nums) -> set:
     return deleted
 
 
-def _apply_patches(sheetdata, existing, row_map, patches, patch_styles):
-    """기존 셀 덮어쓰기(빈값이면 <c> 제거) 또는 없는 셀/행 신규 생성."""
+def _apply_patches(sheetdata, existing, row_map, patches, patch_styles, patch_kinds=None):
+    """기존 셀 덮어쓰기(빈값이면 <c> 제거) 또는 없는 셀/행 신규 생성.
+
+    patch_kinds: {좌표: 소스 칸 종류} — 값을 소스 칸과 같은 종류로 쓴다(_set_cell_value)."""
+    kinds = patch_kinds or {}
     for ref, new_val in patches.items():
         m = _COL_RE.match(ref)
         if not m:
@@ -1838,12 +2249,12 @@ def _apply_patches(sheetdata, existing, row_map, patches, patch_styles):
         row_num = int(m.group(2))
         if ref in existing:
             c_el = existing[ref]
-            if new_val == "":
+            if not _writes_value(new_val, kinds.get(ref)):
                 parent = c_el.getparent()   # 빈값 패치 → <c> 요소 자체 제거
                 if parent is not None:
                     parent.remove(c_el)
             else:
-                _set_cell_value(c_el, new_val)
+                _set_cell_value(c_el, new_val, kinds.get(ref))
                 if patch_styles and ref in patch_styles:
                     c_el.set("s", str(patch_styles[ref]))
             continue
@@ -1854,10 +2265,10 @@ def _apply_patches(sheetdata, existing, row_map, patches, patch_styles):
             row_el.set("r", str(row_num))
             row_map[row_num] = row_el
             sheetdata[:] = sorted(sheetdata, key=lambda e: int(e.get("r", 0)))
-        if new_val != "":
+        if _writes_value(new_val, kinds.get(ref)):
             c_el = etree.SubElement(row_el, _TAG_C)
             c_el.set("r", ref)
-            _set_cell_value(c_el, new_val)
+            _set_cell_value(c_el, new_val, kinds.get(ref))
             if patch_styles and ref in patch_styles:
                 c_el.set("s", str(patch_styles[ref]))
             row_el[:] = sorted(row_el, key=lambda e: column_index_from_string(
@@ -1883,7 +2294,7 @@ def _row_has_value(row_el) -> bool:
     return False
 
 
-def _append_rows(sheetdata, insert_rows):
+def _append_rows(sheetdata, insert_rows, insert_kinds=None):
     """실제 셀이 있는 마지막 행 다음부터 새 행을 추가.
 
     새 행은 **셀이 있는** 마지막 행 다음에 놓는다. 그런데 그 자리에 빈 <row> 요소가
@@ -1892,6 +2303,8 @@ def _append_rows(sheetdata, insert_rows):
     예전엔 빈 행을 무시하고 새로 만들어 **같은 번호의 <row> 가 둘** 생겼고, 순서도
     뒤집혔다(…1207, 424, 425…). 엑셀은 그런 파일을 거부한다.
     그래서 그 번호에 행이 이미 있으면 **그 행에 채워 넣는다.**
+
+    insert_kinds: 새 행마다 {열: 소스 칸 종류} — insert_rows 와 같은 순서.
     """
     if not insert_rows:
         return
@@ -1904,7 +2317,8 @@ def _append_rows(sheetdata, insert_rows):
     last_data_row = max((n for n, el in by_num.items() if _row_has_value(el)),
                         default=0)
     next_row = last_data_row + 1 if last_data_row > 0 else 1
-    for cells in insert_rows:
+    for i, cells in enumerate(insert_rows):
+        kinds = insert_kinds[i] if (insert_kinds and i < len(insert_kinds)) else {}
         row_el = by_num.get(next_row)
         if row_el is None:
             row_el = etree.SubElement(sheetdata, _TAG_ROW)
@@ -1920,14 +2334,14 @@ def _append_rows(sheetdata, insert_rows):
         for cell in sorted(cells, key=lambda x: x[0]):
             col_idx, val = cell[0], cell[1]
             dst_s = cell[2] if len(cell) > 2 else None
-            if val == "":
+            if not _writes_value(val, kinds.get(col_idx)):
                 continue
             c_el = by_col.get(col_idx)
             if c_el is None:
                 c_el = etree.SubElement(row_el, _TAG_C)
                 by_col[col_idx] = c_el
             c_el.set("r", _cell_ref(next_row - 1, col_idx))
-            _set_cell_value(c_el, val)
+            _set_cell_value(c_el, val, kinds.get(col_idx))
             if dst_s is not None:
                 c_el.set("s", str(dst_s))
         row_el[:] = sorted(row_el, key=lambda e: column_index_from_string(
@@ -1983,6 +2397,9 @@ def _patch_sheet_xml(
     delete_col_letters: set[str] | None = None,
     patch_styles: dict[str, int] | None = None,
     self_sheet: str | None = None,
+    patch_kinds: dict | None = None,
+    insert_kinds: list | None = None,
+    out: dict | None = None,
 ) -> bytes:
     """sheet XML 을 직접 패치. 5개 단계를 순서대로 위임한다(각 단계는 별도 헬퍼).
 
@@ -1992,6 +2409,10 @@ def _patch_sheet_xml(
     delete_col_letters : {'A', 'B', ...}             해당 열의 모든 <c> 삭제
     patch_styles       : {cell_ref: style_index}     병합할 소스 서식 인덱스 (덮어쓰기 셀)
     self_sheet         : 이 시트의 이름 — 수식이 자기 시트를 이름으로 가리킬 때 필요
+    patch_kinds        : {cell_ref: 소스 칸 종류}    덮어쓸 값의 종류(_set_cell_value)
+    insert_kinds       : [{col_idx: 소스 칸 종류}]   새 행마다, insert_rows 와 같은 순서
+    out                : 주면 {"deleted": 실제로 지운 행 번호, "breaks": 새 #REF! 수식,
+                         "has_formula": 결과에 수식이 있나} 를 채운다.
     """
     insert_rows = insert_rows or []
     delete_row_nums = delete_row_nums or set()
@@ -2007,7 +2428,7 @@ def _patch_sheet_xml(
     # 나면 수식 본문을 되살릴 방법이 없다.
     shared = _shared_groups(sheetdata)
     deleted = _delete_rows(sheetdata, row_map, delete_row_nums)
-    _apply_patches(sheetdata, existing, row_map, patches, patch_styles)
+    _apply_patches(sheetdata, existing, row_map, patches, patch_styles, patch_kinds)
     # 당기기를 **삽입보다 먼저** 한다. _append_rows 는 살아남은 마지막 행 다음에
     # 번호를 붙이는데, 그 번호가 아직 '지우기 전' 공간이라 뒤이어 당기면 같이 밀린다.
     # 지운 행이 시트 **끝**에 있으면 그 밀림이 행마다 달라 번호가 겹친다 — 1..276 에서
@@ -2015,14 +2436,20 @@ def _patch_sheet_xml(
     # Data_MailBox_CS.xlsx, 엑셀이 거부). 가운데를 지울 때는 밀림이 모두 같아 우연히
     # 맞아떨어졌던 것이라 오래 드러나지 않았다.
     _renumber_after_delete(sheetdata, deleted)
-    _append_rows(sheetdata, insert_rows)
+    _append_rows(sheetdata, insert_rows, insert_kinds)
     _delete_columns(sheetdata, delete_col_letters)
     # 좌표가 다 정해진 뒤에 고친다 — ref 는 **당긴 뒤** 좌표로 써야 한다.
     # 구조를 먼저 되돌린다 — 주인이 지워진 그룹은 여기서 본문이 되살아나고, 그
     # 되살린 본문도 행 삭제에 맞춰 다시 써야 한다(반대 순서면 그 그룹만 옛 참조로 남는다).
     _repair_shared_formulas(sheetdata, shared)
+    breaks = [] if out is not None else None
     _rewrite_rows_in_formulas(
         sheetdata, deleted, self_sheet,
-        {c: o for g in shared.values() for c, o in g["cells"]})
+        {c: o for g in shared.values() for c, o in g["cells"]},
+        breaks=breaks, sheet_label=self_sheet)
+    if out is not None:
+        out["deleted"] = set(deleted)
+        out["breaks"] = breaks
+        out["has_formula"] = next(sheetdata.iter(_TAG_F), None) is not None
 
     return etree.tostring(tree, xml_declaration=True, encoding="UTF-8", standalone=True)

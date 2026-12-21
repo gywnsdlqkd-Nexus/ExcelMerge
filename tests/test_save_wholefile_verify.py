@@ -68,10 +68,10 @@ def test_inserted_rows_go_to_the_tail():
     assert got[-1] == ["k9", "", "n9"], got[-1]
 
 
-def test_a_written_formula_reads_back_empty():
-    """수식은 캐시값 없이 쓰이므로 되읽으면 빈 칸 — 기대값도 빈 칸이어야 한다."""
+def test_an_equals_text_reads_back_as_written():
+    """'=' 로 시작하는 병합 값도 글자로 쓰인다(수식으로 쓰지 않는다) — 기대값은 그 글자다."""
     got = _expected_after(ROWS, {"B1": "=SUM(A1:A2)"})
-    assert got[0][1] == ""
+    assert got[0][1] == "=SUM(A1:A2)"
 
 
 # ── 대조 (순수) ──────────────────────────────────────────────────────────────

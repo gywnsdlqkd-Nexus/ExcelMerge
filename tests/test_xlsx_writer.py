@@ -96,12 +96,13 @@ def test_insert_new_row_appended(tmp_path):
     assert any(row.startswith("2|b") for row in joined), f"신규 행 미추가: {vals}"
 
 
-def test_formula_value_written_as_formula(tmp_path):
-    """'=' 로 시작하는 패치 값은 <f>(수식)으로 기록되어야 한다."""
+def test_equals_value_written_as_text_not_formula(tmp_path):
+    """'=' 로 시작하는 패치 값은 글자로 기록된다 — 병합은 값 붙여넣기라 수식을 만들지 않는다."""
     p = _make_xlsx(tmp_path / "fm.xlsx", [["ID", "V"], ["1", "0"]], sheet="S")
     _write_patches_to_file(p, {"B2": "=A2+1"}, sheet_name="S")
     ws = openpyxl.load_workbook(p, data_only=False)["S"]
-    assert ws["B2"].value == "=A2+1", f"수식으로 기록 안 됨: {ws['B2'].value!r}"
+    assert ws["B2"].value == "=A2+1" and ws["B2"].data_type == "s", \
+        f"글자로 기록 안 됨: {ws['B2'].value!r} ({ws['B2'].data_type})"
 
 
 def test_promote_empty_row_to_delete(tmp_path):
