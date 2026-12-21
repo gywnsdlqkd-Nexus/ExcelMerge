@@ -54,6 +54,8 @@ class MainWindow(QMainWindow):
         self.tabs.setMovable(True)
         self.tabs.setDocumentMode(True)
         self.setCentralWidget(self.tabs)
+        # 탭을 앞에 놓을 때 — 그 탭이 미뤄 둔 다시 비교·안내를 한다(보이지 않는 탭이 공유 상태바를 덮지 않게)
+        self.tabs.currentChanged.connect(self._on_tab_changed)
 
         # ── 우상단 코너: 새 비교 탭 열기 버튼 (파일/폴더 통합) ──
         corner = QWidget()
@@ -264,6 +266,7 @@ class MainWindow(QMainWindow):
         view.panel_b.file_loaded.connect(lambda _p, v=view: self._update_tab_title(v))
         view.folder_requested.connect(
             lambda side, p, v=view: self._convert_to_folder(v, side, p))
+        view.file_saved.connect(self._on_file_saved)
 
     def open_file_compare(self, path_a: str = "", path_b: str = "",
                           record: bool = True) -> DiffView:
@@ -345,6 +348,7 @@ class MainWindow(QMainWindow):
         fv = FolderCompareView(self.status)
         fv.open_file_pair.connect(lambda a, b, _t: self.open_file_compare(a, b, record=False))
         fv.title_changed.connect(lambda v=fv: self._update_tab_title(v))
+        fv.files_written.connect(self._on_files_written)
         self.tabs.removeTab(idx)
         self.tabs.insertTab(idx, fv, fv.tab_title())
         self._install_close_button(fv)
@@ -370,11 +374,36 @@ class MainWindow(QMainWindow):
         view.open_file_pair.connect(
             lambda a, b, _title: self.open_file_compare(a, b, record=False))
         view.title_changed.connect(lambda v=view: self._update_tab_title(v))
+        view.files_written.connect(self._on_files_written)
         self._add_tab(view, view.tab_title())
         if path_a or path_b:
             view.set_folders(path_a, path_b)
             self._update_tab_title(view)
         return view
+
+    # ── 탭 사이 알림 — 한 탭이 바꾼 파일을 다른 탭이 옛 상태로 들고 있지 않게 ─────────────
+
+    def _on_tab_changed(self, _index: int):
+        w = self.tabs.currentWidget()
+        if w is not None and hasattr(w, "on_tab_shown"):
+            w.on_tab_shown()
+
+    def _on_files_written(self, paths: list):
+        """폴더 병합이 파일을 덮어썼다 — 그 파일을 연 파일 비교 탭에 알린다(검수 folder-04).
+        준비가 없으면 그 탭이 다시 비교하고, 있으면 저장을 막고 다시 비교가 필요하다고 알린다."""
+        norm = {self._norm(p) for p in paths if p}
+        for i in range(self.tabs.count()):
+            w = self.tabs.widget(i)
+            if isinstance(w, DiffView):
+                w.on_files_changed_outside(norm)
+
+    def _on_file_saved(self, path: str):
+        """파일 비교 탭이 저장했다 — 그 파일이 든 폴더 비교 탭이 목록을 다시 판정한다(검수 gaps-04)."""
+        from .folder_view import FolderCompareView
+        for i in range(self.tabs.count()):
+            w = self.tabs.widget(i)
+            if isinstance(w, FolderCompareView):
+                w.note_file_changed(path)
 
     # ── 중복 탭 탐색 ──────────────────────────────────────────────────────────
 

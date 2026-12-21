@@ -157,6 +157,8 @@ class FolderCompareView(QWidget):
     # (path_a, path_b, title) — 파일 쌍 diff 탭 열기 요청. 한쪽만 있으면 미리보기.
     open_file_pair = pyqtSignal(str, str, str)
     title_changed = pyqtSignal()
+    # 폴더 병합으로 덮어쓴 파일들(절대 경로) — MainWindow 가 그 파일을 연 파일 비교 탭에 알린다(folder-04)
+    files_written = pyqtSignal(list)
 
     def __init__(self, status_bar, parent=None):
         super().__init__(parent)
@@ -888,6 +890,12 @@ class FolderCompareView(QWidget):
     def _on_merge_done(self, done, fails, merged_rels, dest, remaining):
         self.status.end_progress()
         self._merged_files.update(merged_rels)   # 연파랑 '병합' 표시 유지
+        root = self._root_a if dest == "A" else self._root_b
+        written = [os.path.join(root, rel.replace("/", os.sep)) for rel in merged_rels]
+        if written:
+            # 그 파일을 열어 둔 파일 비교 탭은 옛 비교를 보여 주고, 그 좌표로 저장하면 다른 행을 덮었다
+            # (검수 실측). 알려서 다시 비교하게(준비가 있으면 저장을 막게) 한다.
+            self.files_written.emit(written)
 
         def _after():
             # 재스캔(비동기) 완료 후 실행: 남은 반대 방향 준비분을 새 엔트리 인덱스로 복원.
@@ -913,6 +921,61 @@ class FolderCompareView(QWidget):
         self._update_merge_btn()
         self.status.showMessage(f"병합 오류: {msg}")
         QMessageBox.critical(self, "병합 오류", f"파일 복사 실패:\n{msg}")
+
+    # ── 파일 비교 탭의 저장 반영(gaps-04) ─────────────────────────────────────────
+
+    def note_file_changed(self, path: str) -> bool:
+        """파일 비교 탭이 path 를 저장했다 — 이 폴더 비교에 든 파일이면 목록을 다시 판정한다. 들었으면 True.
+
+        예전엔 아무 신호도 없어, 저장해서 두 파일이 같아져도 목록은 '변경'(노랑)으로 남았고 새로고침을
+        눌러야 했다. 다시 판정은 스캔 캐시(경로·mtime·크기) 덕에 바뀐 파일만 다시 비교한다.
+        보이지 않는 탭이면 공유 상태바를 덮지 않게 탭을 다시 볼 때 한다(on_tab_shown)."""
+        p = os.path.normcase(os.path.abspath(path))
+        inside = False
+        for root in (self._root_a, self._root_b):
+            if not root:
+                continue
+            r = os.path.normcase(os.path.abspath(root))
+            try:
+                inside = inside or os.path.commonpath([r, p]) == r
+            except ValueError:            # 드라이브가 다르다
+                pass
+        if not inside:
+            return False
+        if self.isVisible():
+            self.rescan_keep_staged()
+        else:
+            self._rescan_when_shown = True
+        return True
+
+    def on_tab_shown(self):
+        if getattr(self, "_rescan_when_shown", False):
+            self._rescan_when_shown = False
+            self.rescan_keep_staged()
+
+    def rescan_keep_staged(self):
+        """다시 스캔하되 파일 병합 준비(주황)와 병합 표시(연파랑)는 그대로 둔다(경로 기준으로 되살린다).
+        폴더 병합이 도는 중이면 하지 않는다 — 끝나면 어차피 다시 스캔한다."""
+        w = self._merge_worker
+        try:
+            if w is not None and w.isRunning():
+                return
+        except RuntimeError:
+            pass
+        keep = {self._entries[e].rel_path: d for e, d in self._staged_files.items()
+                if 0 <= e < len(self._entries)}
+
+        def _after():
+            if keep:
+                idx_of = {e.rel_path: i for i, e in enumerate(self._entries)}
+                for rel, d in keep.items():
+                    i = idx_of.get(rel)
+                    if i is not None:
+                        self._staged_files[i] = d
+                        self._restyle_entry(i)
+                self._update_merge_btn()
+
+        self._rescan(after=_after)
 
     # ── MainWindow 공개 API ─────────────────────────────────────────────────────
 

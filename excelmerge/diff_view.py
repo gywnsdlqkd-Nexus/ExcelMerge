@@ -44,9 +44,26 @@ from .workers import (
 from .xlsx_writer import _is_file_locked
 
 
+def _file_stat(path: str):
+    """(수정 시각 ns, 크기) — 비교 뒤 화면 밖에서 파일이 바뀌었는지 볼 때 쓴다. 없으면 None."""
+    if not path:
+        return None
+    try:
+        st = os.stat(path)
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+_CHANGED_OUTSIDE = ("저장할 파일이 이 화면 밖에서 바뀌었습니다 — 덮어쓰지 않았습니다.\n"
+                    "새로고침(F5)으로 다시 읽은 뒤 병합하세요.\n\n")
+
+
 class DiffView(QWidget):
     # 패널에 폴더가 드롭/선택됨 → MainWindow가 이 탭을 폴더 비교로 전환 (side, path)
     folder_requested = pyqtSignal(str, str)
+    # 저장을 마쳤다(쓴 파일 경로) — MainWindow 가 그 파일이 든 폴더 비교 탭에 알린다
+    file_saved = pyqtSignal(str)
 
     def __init__(self, status_bar, parent=None):
         super().__init__(parent)
@@ -669,12 +686,14 @@ class DiffView(QWidget):
         worker = LoadWorker(path_a, path_b, self._current_sheet)
         self._load_worker = worker
         ctx = (path_a, path_b, self._current_sheet)
+        # 읽기 **전에** 파일 상태를 떠 둔다 — 읽는 도중에 바뀌어도 저장 때 다르게 잡힌다(F2 가드).
+        stats = (_file_stat(path_a), _file_stat(path_b))
         connect_read(self, worker, lambda: self._load_worker is worker,
-                     lambda a, b: self._on_loaded(a, b, ctx), error=self._on_error,
+                     lambda a, b: self._on_loaded(a, b, ctx, stats), error=self._on_error,
                      progress=self._read_message, progress_n=self._read_progress)
         worker.start()
 
-    def _on_loaded(self, a_data, b_data, ctx=None):
+    def _on_loaded(self, a_data, b_data, ctx=None, stats=None):
         # 로딩 중 파일/시트가 바뀌었으면(낡은 워커) 무시.
         if ctx is not None and ctx != (
                 self.panel_a.get_path(), self.panel_b.get_path(), self._current_sheet):
@@ -684,6 +703,10 @@ class DiffView(QWidget):
         # 실제로 비교한 두 파일 — 저장·저장 뒤 다시 읽기는 경로칸 글자가 아니라 이것을 기준으로 한다
         # (경로칸을 고쳐 두기만 하고 Enter 를 안 누르면 글자와 화면이 다른 파일을 가리킨다).
         self._compared_paths = (ctx[0], ctx[1]) if ctx is not None else None
+        # 그 두 파일을 읽을 때의 (수정 시각, 크기) — 저장 전에 다르면 화면 밖에서 바뀐 것이다.
+        # 바뀐 파일에 옛 행 번호로 쓰면 다른 행을 덮는다(검수 formats-02 · folder-04).
+        self._compared_stats = stats
+        self._external_note = ""
         self._stale_after_save = False
         # 이 파일에 기억해 둔 키가 있으면 먼저 적용한다 — 전역 키 하나로 모든 파일을
         # 비교하다 중복 키로 수천 행이 조용히 빠지던 문제를 막는다.
@@ -1742,11 +1765,19 @@ class DiffView(QWidget):
             )
             return
 
+        if self._changed_outside(side):
+            # 비교 뒤 화면 밖에서 바뀐 파일(P4 sync·다른 사람 편집·폴더 병합)에 비교 때의 행 번호로
+            # 쓰면 다른 행을 덮는다(검수 실측: ID 3 을 준비했는데 행이 밀려 ID 2 가 덮임). 3파일과 같은 가드.
+            self.status.showMessage("파일이 바뀌어 다시 비교가 필요합니다 — 새로고침(F5)으로 다시 비교하세요.")
+            QMessageBox.warning(self, "저장하지 않음", _CHANGED_OUTSIDE + path)
+            return
+
         # 저장하지 않는 쪽 경로를 빈 문자열로 전달 → Worker가 해당 파일은 건드리지 않음
         path_a = path if side == "a" else ""
         path_b = path if side == "b" else ""
 
         self._saving_side = side
+        self._saving_path = path
         # 이번 저장이 실제로 쓰는 준비 — 끝나면 **이것만** 병합됨으로 옮긴다. 저장이 도는 동안
         # 표의 Alt+→/우클릭은 그대로 살아 있어서, 그 사이에 건 준비까지 옮기면 파일에 없는
         # 칸이 파랑으로 보이고 다시 저장할 수도 없었다(검토 실측 — 3파일과 같은 결함).
@@ -1775,6 +1806,56 @@ class DiffView(QWidget):
         self._staged_merge_worker.finished.connect(self._staged_merge_worker.deleteLater)
         self._staged_merge_worker.start()
 
+    def _changed_outside(self, side: str) -> bool:
+        """side 파일이 비교할 때(읽기 직전)와 다른가 — 수정 시각·크기로 본다(3파일 _out_stats 와 같다).
+        비교 없이 화면만 채운 경우(시험)는 기준이 없어 막지 않는다."""
+        stats = getattr(self, "_compared_stats", None)
+        compared = getattr(self, "_compared_paths", None)
+        if stats is None or compared is None:
+            return False
+        i = 0 if side == "a" else 1
+        return _file_stat(compared[i]) != stats[i]
+
+    def on_files_changed_outside(self, paths) -> bool:
+        """MainWindow 가 알린다 — paths(정규화한 절대 경로) 중 이 화면이 비교한 파일이 바뀌었다(폴더 병합 등).
+        이 탭과 관계있으면 True.
+
+        병합 준비가 없으면 바로 다시 비교한다. 있으면 준비를 버리지 않는다 — 대신 저장은 위의 가드가
+        막고, 상태바에 다시 비교가 필요하다고 알린다(탭을 다시 볼 때도 MainWindow 가 이 안내를 띄운다)."""
+        compared = getattr(self, "_compared_paths", None) or (
+            self.panel_a.get_path(), self.panel_b.get_path())
+        mine = {os.path.normcase(os.path.abspath(p)) for p in compared if p}
+        if not mine & set(paths):
+            return False
+        if self.pending_cells() or self._saving_now() or getattr(self, "_save_in_flight", False):
+            self._external_note = ("파일이 바뀌어 다시 비교가 필요합니다 — 병합 준비가 있어 자동으로 다시 "
+                                   "비교하지 않았습니다. 새로고침(F5)으로 다시 비교하세요.")
+            if self.isVisible():
+                self.status.showMessage(self._external_note)
+        elif self.isVisible():
+            self._external_note = ""
+            self._run_refresh()
+        else:
+            # 보이지 않는 탭 — 공유 상태바를 덮지 않게 탭을 다시 볼 때 다시 비교한다(on_tab_shown).
+            # 그 전에 저장하려 해도 위의 가드가 막는다.
+            self._refresh_when_shown = True
+        return True
+
+    def on_tab_shown(self):
+        """MainWindow 가 이 탭을 앞에 놓을 때 — 미뤄 둔 다시 비교를 하거나 안내를 다시 띄운다."""
+        if getattr(self, "_refresh_when_shown", False):
+            self._refresh_when_shown = False
+            if not self.pending_cells():
+                self._run_refresh()
+                return
+        note = getattr(self, "_external_note", "")
+        if note:
+            self.status.showMessage(note)
+
+    def pending_cells(self) -> int:
+        """저장하지 않은 병합 준비 칸 수."""
+        return len(self._staged)
+
     @pyqtSlot(str)
     def _on_save_error(self, msg: str):
         self._save_in_flight = False
@@ -1792,6 +1873,9 @@ class DiffView(QWidget):
         if self._closing:
             QMessageBox.information(self, "저장 완료", f"{count}개 셀이 파일에 저장됐습니다.")
             return
+        written = getattr(self, "_saving_path", "")
+        if written:
+            self.file_saved.emit(written)   # 그 파일이 든 폴더 비교 탭이 목록을 다시 판정한다(gaps-04)
         side = getattr(self, "_saving_side", None)
         ctx, self._saving_ctx = getattr(self, "_saving_ctx", None), None
         gen, self._saving_gen = getattr(self, "_saving_gen", None), None
