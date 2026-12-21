@@ -234,3 +234,46 @@ def test_dates_move_between_1900_and_1904_date_systems(tmp_path, src_1904):
     assert rows["k1"].is_date and rows["k1"].value == when
     assert rows["k3"].is_date and rows["k3"].value == DATE
     assert (rows["k2"].value, rows["k2"].data_type) == (5, "n")
+
+
+@pytest.mark.parametrize("src_1904", [True, False])
+def test_time_and_duration_cells_keep_their_number_across_date_systems(tmp_path, src_1904):
+    """날짜 체계 보정은 날짜 부분(y · 월 m · d)이 있는 서식에만 건다. 시각(hh:mm · mm:ss)과 기간([h]:mm)은
+    날짜 체계와 관계없는 숫자라 그대로 옮긴다 — 예전엔 1462일이 더해져 저장 검증이 저장 전체를 막거나
+    (1904 → 1900), 옮길 수 없는 날짜로 보고 글자 '12:00:00' · '1 day, 6:30:00' 으로 썼다(1900 → 1904,
+    검수 보완 3회차 F3). 덮어쓰기와 새 행 모두."""
+    from openpyxl.utils.datetime import CALENDAR_MAC_1904
+    when = datetime.datetime(2026, 12, 21, 13, 45)
+    noon, dur, sec = datetime.time(12, 0), datetime.timedelta(days=1, hours=6, minutes=30), \
+        datetime.time(0, 0, 30)
+    fmts = {"t": "hh:mm", "d": "[h]:mm", "s": "mm:ss", "w": "yyyy-mm-dd hh:mm",
+            "nt": "hh:mm", "nd": "[h]:mm"}
+
+    def book(path, rows, is_1904):
+        wb = openpyxl.Workbook()
+        if is_1904:
+            wb.epoch = CALENDAR_MAC_1904
+        ws = wb.active
+        ws.title = "Data"
+        ws.append(["ID", "V"])
+        for k, v in rows:
+            ws.append([k, v])
+            if not isinstance(v, str):
+                ws.cell(ws.max_row, 2).number_format = fmts[k]
+        wb.save(str(path))
+        return str(path)
+
+    a = book(tmp_path / "a.xlsx", [("t", noon), ("d", dur), ("s", sec), ("w", when),
+                                   ("nt", noon), ("nd", dur)], src_1904)
+    b = book(tmp_path / "b.xlsx", [("t", "old"), ("d", "old"), ("s", "old"), ("w", "old")],
+             not src_1904)
+    _two_way_save(a, b)
+    wb = openpyxl.load_workbook(b)
+    ws = wb["Data"]
+    rows = {ws.cell(r, 1).value: ws.cell(r, 2) for r in range(2, ws.max_row + 1)}
+    for k in ("t", "d", "s", "w", "nt", "nd"):
+        assert rows[k].data_type in ("n", "d"), (k, rows[k].value, rows[k].data_type)
+    assert rows["t"].value == noon and rows["nt"].value == noon
+    assert rows["s"].value == sec
+    assert rows["d"].value == dur and rows["nd"].value == dur
+    assert rows["w"].value == when

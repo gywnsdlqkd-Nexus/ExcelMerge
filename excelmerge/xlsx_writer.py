@@ -1581,8 +1581,41 @@ def _workbook_is_1904(zin) -> bool:
 _DATE1904_DELTA = 1462
 
 
+_FMT_PART = re.compile(r'"[^"]*"|\\.|_.|\*.|\[[^\]]*\]|am/pm|a/p|[ymdhs]+', re.I)
+
+
+def _format_has_date_part(code: str) -> bool:
+    """숫자 서식에 **날짜 부분**(연 y · 월 m · 일 d)이 있는가. 시각(h · 분 m · s · AM/PM)과 기간([h] · [mm] ·
+    [ss])만 있는 서식은 날짜 체계(1900/1904)와 관계없는 숫자다. 분 m 은 Excel 규칙대로 h 바로 뒤이거나 s 바로
+    앞의 m 이다. 따옴표 글자 · 역슬래시 · _ · * 다음 글자 · [색 · 조건 · 지역] 은 서식 기호가 아니다."""
+    toks = []
+    for part in _FMT_PART.findall(code or ""):
+        t = part.lower()
+        if t[0] in "ymdhs":
+            toks.append(t[0])
+        elif t.startswith("[") and len(t) > 2:
+            inner = set(t[1:-1])
+            if inner == {"h"}:
+                toks.append("h")
+            elif inner == {"m"}:
+                toks.append("M")           # 경과 분 — 월이 아니다
+            elif inner == {"s"}:
+                toks.append("s")
+    for i, t in enumerate(toks):
+        if t in "yd":
+            return True
+        if t == "m":
+            prev = toks[i - 1] if i else ""
+            nxt = toks[i + 1] if i + 1 < len(toks) else ""
+            if prev != "h" and nxt != "s":
+                return True
+    return False
+
+
 def _date_style_ids(src_zip) -> set:
-    """cellXfs 번호 가운데 **날짜 서식**인 것 — 날짜 체계가 다른 통합문서로 옮길 때 일련번호를 고칠 칸."""
+    """cellXfs 번호 가운데 **날짜 부분이 있는 날짜 서식**인 것 — 날짜 체계가 다른 통합문서로 옮길 때 일련번호를
+    고칠 칸. 시각 · 기간 서식(hh:mm · mm:ss · [h]:mm)은 빼야 한다 — 옮기면 시각 12:00 이 1904-01-01 12:00 이
+    되거나 옮길 수 없는 날짜로 보고 글자로 썼다(검수 보완 3회차 F3)."""
     from openpyxl.styles.numbers import BUILTIN_FORMATS, is_date_format
     try:
         root = etree.fromstring(src_zip.read("xl/styles.xml"))
@@ -1606,9 +1639,16 @@ def _date_style_ids(src_zip) -> set:
         except ValueError:
             continue
         code = custom.get(fid, BUILTIN_FORMATS.get(fid, ""))
-        if code and is_date_format(code):
+        if code and is_date_format(code) and _format_has_date_part(code):
             out.add(i)
     return out
+
+
+def _serial_at_least_one(raw) -> bool:
+    try:
+        return float(raw) >= 1
+    except (TypeError, ValueError):
+        return False
 
 
 def _shift_date_serial(raw: str, delta: int) -> str | None:
@@ -1705,7 +1745,8 @@ def _prepare_source_kinds(src_path, src_sheet_name, patch_style_src, insert_rows
                     delta = _DATE1904_DELTA if src_1904 else -_DATE1904_DELTA
                     dates = _date_style_ids(src_zin)
                     for ref, sid in styles.items():
-                        if sid in dates:
+                        # 일련번호 1 미만은 날짜 없는 시각이다(날짜 서식이어도) — 옮기지 않는다
+                        if sid in dates and _serial_at_least_one(kinds[ref][1]):
                             fixed = _shift_date_serial(kinds[ref][1], delta)
                             # 옮길 수 없는 날짜(1904 체계에 없는 1900~1903년)는 종류를 모른 채로 —
                             # 글자로 쓴다(값은 잃지 않는다).
