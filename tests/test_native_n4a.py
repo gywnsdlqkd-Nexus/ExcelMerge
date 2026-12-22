@@ -1,11 +1,13 @@
 # -*- coding: utf-8 -*-
-"""N4a — targeted Python read of the referenced source styles (design memo v4 3.5, step 8).
+"""N4 — targeted read of the referenced source cells: styles and value kinds in one pass.
 
-_read_source_cell_styles_for(src_zip, sheet, refs) must equal the unchanged oracle
-_read_source_cell_styles(src_zip, sheet) filtered to refs, including int() semantics,
-"last valid wins", missing refs, missing sheets and exceptions. Through the real save
-paths, mode 0 (oracle) and modes 1 / strict (N4a) must write byte-identical files.
-The save tests also exercise the native reader. Synthetic data only.
+_read_source_cells_py(src_zip, sheet, refs) must equal the frozen v237 readers
+(native_s1_support.v237_source_cells), including int() semantics, "last valid wins",
+missing refs, missing sheets and exceptions. Through the real save paths, mode 0 and
+modes 1 / strict must write byte-identical files. Synthetic data only.
+
+v238: 서식 번호 읽기와 값 종류 읽기가 한 번(_SourceCells)으로 합쳐져, 예전 함수
+(_read_source_cell_styles 등) 대신 합친 읽기를 v237 고정 사본과 대조한다.
 """
 import io
 import random
@@ -39,10 +41,17 @@ def _both(z, sheet, refs):
             return ("ok", fn())
         except Exception as e:  # noqa: BLE001
             return ("raise", type(e).__name__, str(e))
-    full = run(lambda: xw._read_source_cell_styles(z, sheet))
-    if full[0] == "ok":
-        full = ("ok", {r: v for r, v in full[1].items() if r in refs})
-    return full, run(lambda: xw._read_source_cell_styles_for(z, sheet, refs))
+    return (run(lambda: S.v237_source_cells(z, sheet, refs)),
+            run(lambda: xw._read_source_cells_py(z, sheet, refs)))
+
+
+def _spy_reads(monkeypatch, calls):
+    real = xw._SourceCells._read
+
+    def spy(self, z, sheet, refs):
+        calls.append((self._scope.native_enabled(), sorted(refs)))
+        return real(self, z, sheet, refs)
+    monkeypatch.setattr(xw._SourceCells, "_read", spy)
 
 
 CASES = [
@@ -118,11 +127,7 @@ def test_two_way_style_save_identical_to_mode0(mode, tmp_path, monkeypatch):
         monkeypatch.setenv("EXCELMERGE_NATIVE_TEST_FAULT", "cell_styles:error")
         mode = "auto"
     calls = []
-    real = xw._native_cell_styles
-
-    def spy(z, sheet, refs, scope):
-        calls.append(sorted(refs))
-        return real(z, sheet, refs, scope)
+    _spy_reads(monkeypatch, calls)
     import shutil
     src = tmp_path / "src"
     src.mkdir()
@@ -132,7 +137,6 @@ def test_two_way_style_save_identical_to_mode0(mode, tmp_path, monkeypatch):
         if m != "0":
             S.need_plumbing()
             S.need_native()
-            monkeypatch.setattr(xw, "_native_cell_styles", spy)
         d = tmp_path / ("m" + m)
         d.mkdir()
         a, b = str(d / "a.xlsx"), str(d / "b.xlsx")
@@ -143,8 +147,10 @@ def test_two_way_style_save_identical_to_mode0(mode, tmp_path, monkeypatch):
         assert err == [] and done, err
         outs[m] = open(b, "rb").read()
     assert outs["0"] == outs[mode]
-    assert calls and all(set(c) <= {"B2", "C3", "B4", "A1", "B1", "C1", "A2", "A3", "A4",
-                                    "B3", "C2", "C4"} for c in calls)
+    # 저장마다 소스를 한 번만 읽는다(서식 번호와 값 종류를 함께)
+    assert [on for on, _ in calls] == [False, True]
+    assert all(set(c) <= {"B2", "C3", "B4", "A1", "B1", "C1", "A2", "A3", "A4",
+                          "B3", "C2", "C4"} for _, c in calls)
     import openpyxl
     ws = openpyxl.load_workbook(io.BytesIO(outs[mode]))["Sheet1"]
     assert ws["B2"].font.bold                          # style carried over
@@ -198,15 +204,16 @@ def test_three_way_multi_source_style_save_identical_to_mode0(mode, tmp_path, mo
     assert ws["B2"].font.bold and ws["C3"].fill.fgColor.rgb.endswith("00FF00")
 
 
-def test_mode0_uses_the_oracle_reader(tmp_path, monkeypatch):
+def test_mode0_reads_the_source_once_in_python(tmp_path, monkeypatch):
     S.need_plumbing()
     called = []
-    monkeypatch.setattr(xw, "_read_source_cell_styles_for",
-                        lambda *a, **k: called.append(1) or {})
+    real = xw._read_source_cells_py
+    monkeypatch.setattr(xw, "_read_source_cells_py",
+                        lambda *a: called.append(1) or real(*a))
     a, b = _styled_pair(tmp_path)
     monkeypatch.setenv("EXCELMERGE_NATIVE", "0")
     done, err = S.run_two_way(a, b)
-    assert err == [] and done and called == []
+    assert err == [] and done and called == [1]
 
 
 @pytest.mark.parametrize("cid,body,refs", CASES)
@@ -217,9 +224,8 @@ def test_native_style_replay_matches_filtered_oracle(cid, body, refs, monkeypatc
     xml = S.sheet(body or "")
     with _zip(xml) as book:
         scope = native.Scope("styles")
-        actual = xw._native_cell_styles(book, "Sheet1", refs, scope)
-        full = xw._read_source_cell_styles(book, "Sheet1")
-    assert actual == {r: s for r, s in full.items() if r in refs}
+        actual = xw._SourceCells(scope).read(book, "Sheet1", refs)
+        assert actual == S.v237_source_cells(book, "Sheet1", refs)
     assert S.counts(scope, "cell_styles")["attempts"] == 1
 
 
@@ -230,7 +236,7 @@ def test_native_style_validates_document_after_last_match(monkeypatch):
     scope = native.Scope("styles")
     with _zip(S.sheet('<row r="1"><c r="A1" s="1"/></row>') + b"<") as book:
         with pytest.raises(xw.etree.XMLSyntaxError):
-            xw._native_cell_styles(book, "Sheet1", {"A1"}, scope)
+            xw._SourceCells(scope).read(book, "Sheet1", {"A1"})
     assert sum(S.counts(scope, "cell_styles")["refused"].values()) == 1
 
 
@@ -241,5 +247,5 @@ def test_native_style_replays_referenced_attribute_with_python_int(monkeypatch):
     scope = native.Scope("styles")
     xml = S.sheet('<row r="1"><c r="A1" s=" +&#x31;_2 "/></row>')
     with _zip(xml) as book:
-        assert xw._native_cell_styles(book, "Sheet1", {"A1"}, scope) == {"A1": 12}
+        assert xw._SourceCells(scope).read(book, "Sheet1", {"A1"})[0] == {"A1": 12}
     assert S.counts(scope, "cell_styles")["refused"] == {"N4.style_reference": 1}

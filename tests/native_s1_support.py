@@ -681,8 +681,15 @@ def scan_fixtures():
          ("XMLSyntaxError", "XMLSyntaxError"), (N, N)),
         ("v3_xml_id_valid", [_V3_PREFIX + b'<row r="1" xml:id="ok"/>' + _V3_SUFFIX], 5,
          ("clean", "clean"), (N, N)),
+        # v238: 우리가 앞뒤 공백 글자에 쓰는 xml:space="preserve" 는 셀 글자 요소에서만 G 안이다
         ("v3_xml_space_inline", [_sh('<row r="1"><c r="A1" t="inlineStr"><is><t xml:space="preserve">'
-                                     ' x </t></is></c></row>')], 5, ("clean", "clean"), (N, N)),
+                                     ' x </t></is></c></row>')], 5, ("clean", "clean"), (C, C)),
+        ("v238_xml_space_f_v", [_sh('<row r="1"><c r="A1" t="str"><f xml:space="preserve"> B1</f>'
+                                    '<v xml:space="preserve"> x</v></c></row>')], 5, ("clean", "clean"), (C, C)),
+        ("v238_xml_space_default", [_sh('<row r="1"><c r="A1" t="inlineStr"><is><t xml:space="default">'
+                                        ' x </t></is></c></row>')], 5, ("clean", "clean"), (N, N)),
+        ("v238_xml_space_on_cell", [_sh('<row r="1"><c r="A1" xml:space="preserve"/></row>')], 5,
+         ("clean", "clean"), (N, N)),
         ("v3_xml_lang_root", [_sh(_row(1), root_open=('<worksheet xmlns="%s" xml:lang="ko">' % MAIN).encode())],
          5, ("clean", "clean"), (N, N)),
         # V3-02: structural whitespace cap (exact boundary vs one over) and S5 run-property text
@@ -726,6 +733,84 @@ def v3_oracle_accepted_sheets():
 
 
 
+# ── v237 소스 칸 읽기(고정 사본) ─────────────────────────────────────────────
+# v238 이 서식 번호 읽기와 값 종류 읽기를 한 번으로 합쳤다. 아래는 합치기 전 코드 그대로이고,
+# 합친 읽기(파이썬 · 네이티브)가 이것과 같은지 대조한다.
+
+def v237_cell_styles(src_zip, sheet_name):
+    from excelmerge import xlsx_writer as xw
+    sheet_path = xw._resolve_sheet_path(src_zip, sheet_name)
+    if sheet_path not in src_zip.namelist():
+        return {}
+    root = etree.fromstring(src_zip.read(sheet_path))
+    sd = root.find("{%s}sheetData" % MAIN)
+    out = {}
+    if sd is not None:
+        for row_el in sd:
+            for c_el in row_el:
+                ref = c_el.get("r")
+                s = c_el.get("s")
+                if ref and s is not None:
+                    try:
+                        out[ref] = int(s)
+                    except ValueError:
+                        pass
+    return out
+
+
+def v237_cell_kind(c_el):
+    t = c_el.get("t") or "n"
+    v_el = c_el.find("{%s}v" % MAIN)
+    raw = v_el.text if v_el is not None else None
+    if c_el.find("{%s}f" % MAIN) is not None:
+        if t == "str":
+            return ("s", None)
+        if t in ("n", "b", "e") and raw:
+            return (t, raw)
+        return None
+    if t in ("s", "inlineStr", "str"):
+        return ("s", None)
+    if t in ("n", "b", "e", "d") and raw:
+        return (t, raw)
+    return None
+
+
+def v237_cell_kinds(src_zip, sheet_name, refs, styles_out=None):
+    from excelmerge import xlsx_writer as xw
+    wanted = refs if isinstance(refs, (set, frozenset)) else set(refs)
+    if not wanted:
+        return {}
+    sheet_path = xw._resolve_sheet_path(src_zip, sheet_name)
+    if sheet_path not in src_zip.namelist():
+        return {}
+    sd = etree.fromstring(src_zip.read(sheet_path)).find("{%s}sheetData" % MAIN)
+    out = {}
+    if sd is not None:
+        for row_el in sd:
+            for c_el in row_el:
+                ref = c_el.get("r")
+                if ref and ref in wanted:
+                    kind = v237_cell_kind(c_el)
+                    if kind is None:
+                        out.pop(ref, None)
+                    else:
+                        out[ref] = kind
+                        if styles_out is not None and kind[0] == "n":
+                            try:
+                                styles_out[ref] = int(c_el.get("s") or 0)
+                            except ValueError:
+                                pass
+    return out
+
+
+def v237_source_cells(src_zip, sheet_name, refs):
+    """(서식 번호, 값 종류, 숫자 칸의 서식 번호) — v237 의 두 읽기를 이어 부른 결과."""
+    styles = {r: s for r, s in v237_cell_styles(src_zip, sheet_name).items() if r in refs}
+    nums = {}
+    kinds = v237_cell_kinds(src_zip, sheet_name, refs, nums)
+    return styles, kinds, nums
+
+
 # ── native / scope access for the tests ──────────────────────────────────────
 
 def native_s1():
@@ -735,7 +820,7 @@ def native_s1():
     except Exception:  # noqa: BLE001 - absent or unloadable module
         return None
     if not all(hasattr(_native, n) for n in ("g_classify", "order_scan", "formula_scan",
-                                              "promote_scan")):
+                                              "promote_scan", "cell_facts")):
         return None
     return _native
 

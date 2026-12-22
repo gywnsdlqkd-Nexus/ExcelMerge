@@ -39,6 +39,23 @@ def _cell_ref(r: int, c: int) -> str:
     return f"{get_column_letter(c + 1)}{r + 1}"
 
 
+def _cell_parts(c_el) -> tuple:
+    """셀 <c> 의 첫 <v> · <f> · <is>(없으면 None). find() 를 세 번 부르는 것과 같은 결과인데, 칸이
+    수십만 개인 시트에서 네 배 넘게 빠르다(실측 37만 칸 2.1 → 0.5초)."""
+    v_el = f_el = is_el = None
+    for ch in c_el:
+        tag = ch.tag
+        if tag == _TAG_V:
+            if v_el is None:
+                v_el = ch
+        elif tag == _TAG_F:
+            if f_el is None:
+                f_el = ch
+        elif tag == _TAG_IS and is_el is None:
+            is_el = ch
+    return v_el, f_el, is_el
+
+
 def _inline_text(is_el) -> str:
     """인라인 문자열 <is> / 공유 문자열 <si> 의 보이는 글자 — 바로 아래 <t> 와 서식 조각 <r><t>.
     발음 표기(<rPh>)는 보이는 글자가 아니다(Excel 과 같다)."""
@@ -148,9 +165,7 @@ def _promote_empty_cols_to_delete_py(
                     ref = c_el.get("r", "")
                     if not ref:
                         continue
-                    v_el  = c_el.find(f"{{{ns}}}v")
-                    f_el  = c_el.find(f"{{{ns}}}f")
-                    is_el = c_el.find(f"{{{ns}}}is")
+                    v_el, f_el, is_el = _cell_parts(c_el)
                     shown = None
                     if v_el is not None and v_el.text:
                         disp = v_el.text
@@ -678,7 +693,7 @@ def _formula_mismatches(path: str, limit: int = 5, *, native_scope=None) -> list
                          path, limit, native_scope)
 
 
-def _promote_native(mod, data, patches, delete_row_nums):
+def _promote_native(mod, data, patches, delete_row_nums, path):
     """N1 marshaling (inside the attempt): exact types only, anything else NOT_SURE."""
     if type(patches) is not dict:
         raise native.NativeRefused("N1.patches_type")
@@ -696,7 +711,12 @@ def _promote_native(mod, data, patches, delete_row_nums):
         if type(d) is not int or not -(1 << 63) <= d < (1 << 63):
             raise native.NativeRefused("N1.delete_type")
         dels.append(d)
-    return mod.promote_scan(data, items, dels)
+
+    def empty_sst():
+        # 공유 문자열 칸만 남은 행이 있을 때만 불린다. 못 읽으면 빈 목록 — 모든 번호가 '값이 있다'
+        # 가 되어 승격하지 않는다(_SstIndex.shows_value 와 같다).
+        return [i for i, text in enumerate(_shared_strings_of(path) or ()) if text == ""]
+    return mod.promote_scan(data, items, dels, empty_sst)
 
 
 def _promote_empty_cols_to_delete(
@@ -725,7 +745,7 @@ def _promote_empty_cols_to_delete(
     except Exception:
         scope.bypass("promote", "io")
         return oracle()                                     # logs and returns as today
-    res = scope.dispatch("promote", _promote_native, xml_data, patches, delete_row_nums,
+    res = scope.dispatch("promote", _promote_native, xml_data, patches, delete_row_nums, path,
                          refusal=lambda r: r[0])
     if res is native.FALLBACK:
         return oracle()
@@ -882,13 +902,14 @@ def _write_patches_to_file(
 
             # 값 종류 — 소스 칸을 읽어 원래 종류 그대로 쓴다. 서식 pre-pass 가 새 행의 소스
             # 좌표를 대상 서식 번호로 바꾸므로 **그 전에** 읽는다.
+            source_cells = _SourceCells(native_scope)
             patch_kinds, insert_kinds = _prepare_source_kinds(
                 src_path, src_sheet_name, patch_style_src, insert_rows,
-                target_1904=_workbook_is_1904(zin))
+                target_1904=_workbook_is_1904(zin), source_cells=source_cells)
             # 서식 병합 pre-pass — 실패해도 값 병합은 그대로 진행 (내부 try/except).
             patch_styles, new_styles_bytes, insert_rows = _prepare_style_merge(
                 zin, sheet_path, src_path, src_sheet_name,
-                patch_style_src, insert_rows, native_scope=native_scope)
+                patch_style_src, insert_rows, source_cells)
 
             # 뺄 부품을 **먼저** 정한다 — 참조를 걷어내려면 쓰기 전에 알아야 한다.
             # ([Content_Types].xml 은 보통 zip 맨 앞이라 calcChain 보다 먼저 지나간다.)
@@ -1146,86 +1167,109 @@ def _ensure_container(root, name):
     return el
 
 
-def _read_source_cell_styles(src_zip, sheet_name) -> dict:
-    """소스 시트의 <c r= s=> 만 스캔해 {cell_ref: style_index} 반환."""
-    sheet_path = _resolve_sheet_path(src_zip, sheet_name)
-    if sheet_path not in src_zip.namelist():
-        return {}
-    root = etree.fromstring(src_zip.read(sheet_path))
-    sd = root.find(f"{{{_NS}}}sheetData")
-    out: dict[str, int] = {}
-    if sd is not None:
-        for row_el in sd:
-            for c_el in row_el:
-                ref = c_el.get("r")
-                s = c_el.get("s")
-                if ref and s is not None:
-                    try:
-                        out[ref] = int(s)
-                    except ValueError:
-                        pass
-    return out
+def _read_source_cells_py(src_zip, sheet_name, refs) -> tuple:
+    """소스 시트에서 **요청한 좌표만** 읽는다 — (서식 번호, 값 종류, 숫자 칸의 서식 번호).
 
-
-def _read_source_cell_styles_for(src_zip, sheet_name, refs) -> dict:
-    """N4a(memo 3.5) — _read_source_cell_styles 와 같은 규칙으로 읽되 **요청한 좌표만** 남긴다.
-
-    같은 시트 해석 · 같은 파서 · 같은 순회(루트의 첫 sheetData → 그 자식 → 그 자식)이고,
-    값은 똑같이 int(s) 로 바꿔 실패하면 건너뛴다(같은 좌표가 여러 번이면 마지막 유효값).
-    그래서 결과는 원본 결과를 refs 로 거른 것과 같다. 요청하지 않은 칸은 변환도 저장도
-    하지 않는다. 예외도 원본과 같은 자리에서 같은 종류로 난다.
+    서식 번호    {좌표: s}           int(s) 가 안 되면 뺀다(같은 좌표가 여러 번이면 마지막 유효값).
+    값 종류      {좌표: (종류, 저장값)}  _source_cell_kind 가 정한 칸만.
+    숫자 칸 서식 {좌표: s, 없으면 0}   날짜 체계(1900/1904) 보정용.
     """
     wanted = refs if isinstance(refs, (set, frozenset)) else set(refs)
     sheet_path = _resolve_sheet_path(src_zip, sheet_name)
     if sheet_path not in src_zip.namelist():
-        return {}
-    root = etree.fromstring(src_zip.read(sheet_path))
-    sd = root.find(f"{{{_NS}}}sheetData")
-    out: dict[str, int] = {}
-    if sd is not None and wanted:
-        for row_el in sd:
-            for c_el in row_el:
-                ref = c_el.get("r")
-                if ref and ref in wanted:
-                    s = c_el.get("s")
-                    if s is not None:
-                        try:
-                            out[ref] = int(s)
-                        except ValueError:
-                            pass
-    return out
+        return {}, {}, {}
+    sd = etree.fromstring(src_zip.read(sheet_path)).find(_TAG_SHEETDATA)
+    styles: dict = {}
+    kinds: dict = {}
+    num_styles: dict = {}
+    if sd is None or not wanted:
+        return styles, kinds, num_styles
+    for row_el in sd:
+        for c_el in row_el:
+            ref = c_el.get("r")
+            if not ref or ref not in wanted:
+                continue
+            s = c_el.get("s")
+            style = _style_no(s)
+            if style is not None:
+                styles[ref] = style
+            kind = _source_cell_kind(c_el)
+            if kind is None:
+                kinds.pop(ref, None)
+            else:
+                kinds[ref] = kind
+                if kind[0] == "n":
+                    style = _style_no(s or "0")
+                    if style is not None:
+                        num_styles[ref] = style
+    return styles, kinds, num_styles
 
 
-def _native_cell_styles(src_zip, sheet_name, refs, scope):
-    sheet_path = _resolve_sheet_path(src_zip, sheet_name)
-    if sheet_path not in src_zip.namelist():
-        return {}
-    data = src_zip.read(sheet_path)
-
-    def scan(module):
-        if any(type(r) is not str or not r.isascii() for r in refs):
-            raise native.NativeRefused("N4.request")
-        return module.cell_styles(data, list(refs))
-
-    result = scope.dispatch("cell_styles", scan, requires="cell_styles",
-                            refusal=lambda value: value[0])
-    if result is native.FALLBACK:
-        return _read_source_cell_styles_for(src_zip, sheet_name, refs)
-    out = {}
-    for ref, style in result[1]:
-        try:
-            out[ref] = int(style)
-        except ValueError:
-            pass
-    return out
+def _style_no(s):
+    """서식 번호 글자(s 속성) → 숫자. 없거나 숫자가 아니면 None."""
+    try:
+        return None if s is None else int(s)
+    except ValueError:
+        return None
 
 
-def _cell_styles_reader(native_scope):
-    if native_scope is None:
-        return _read_source_cell_styles_for
-    if not native_scope.native_enabled():
-        return lambda z, sheet, refs: _read_source_cell_styles(z, sheet)
-    return lambda z, sheet, refs: _native_cell_styles(z, sheet, refs, native_scope)
+class _SourceCells:
+    """저장 하나 동안 소스 칸의 서식 번호와 값 종류를 **한 번에** 읽어 둔다.
+
+    두 준비 단계(_prepare_source_kinds · _prepare_style_merge)가 같은 좌표를 쓴다. 따로 읽자
+    큰 시트의 XML 을 두 번 풀고 두 번 파싱해 저장이 최대 1초 늘었다(v237). 네이티브가 확신하지
+    못하는 시트는 _read_source_cells_py 가 읽고, 결과는 같다.
+    """
+
+    def __init__(self, native_scope=None):
+        self._scope = _native_scope(native_scope, "cell_styles")
+        self._seen: dict = {}            # (파일, 시트) → (읽은 좌표, 결과)
+
+    def read(self, src_zip, sheet_name, refs) -> tuple:
+        """(서식 번호, 값 종류, 숫자 칸의 서식 번호) — _read_source_cells_py 와 같다.
+        먼저 읽은 좌표가 refs 를 담고 있으면 다시 읽지 않는다(더 많은 칸이 들어 있을 수 있다)."""
+        refs = frozenset(refs)
+        key = (src_zip.filename, sheet_name)
+        got = self._seen.get(key)
+        if got is None or not refs <= got[0]:
+            got = self._seen[key] = (refs, self._read(src_zip, sheet_name, refs))
+        return got[1]
+
+    def _read(self, src_zip, sheet_name, refs):
+        if not self._scope.native_enabled():
+            self._scope.bypass("cell_styles", "off")
+            return _read_source_cells_py(src_zip, sheet_name, refs)
+        sheet_path = _resolve_sheet_path(src_zip, sheet_name)
+        if sheet_path not in src_zip.namelist():
+            return {}, {}, {}
+        data = src_zip.read(sheet_path)
+        asked = list(refs)
+
+        def scan(module):
+            if any(type(r) is not str or not r.isascii() for r in asked):
+                raise native.NativeRefused("N4.request")
+            return module.cell_facts(data, asked)
+
+        result = self._scope.dispatch("cell_styles", scan, requires="cell_facts",
+                                      refusal=lambda value: value[0])
+        if result is native.FALLBACK:
+            return _read_source_cells_py(src_zip, sheet_name, refs)
+        styles: dict = {}
+        kinds: dict = {}
+        num_styles: dict = {}
+        nos: dict = {}                   # 서식 번호 글자는 몇 가지뿐이다 — 한 번씩만 바꾼다
+        for i, s, kind, raw in result[1]:
+            ref = asked[i]
+            pair = nos.get(s)
+            if pair is None:
+                pair = nos[s] = (_style_no(s), _style_no(s or "0"))
+            if pair[0] is not None:
+                styles[ref] = pair[0]
+            if kind is not None:
+                kinds[ref] = (kind, raw)
+                if kind == "n" and pair[1] is not None:
+                    num_styles[ref] = pair[1]
+        return styles, kinds, num_styles
 
 
 class _StyleMerger:
@@ -1405,21 +1449,19 @@ class _StyleMerger:
 
 
 def _prepare_style_merge(zin, sheet_path, src_path, src_sheet_name,
-                         patch_style_src, insert_rows, *, native_scope=None):
+                         patch_style_src, insert_rows, source_cells):
     """저장 전 스타일 pre-pass. 반환: (patch_styles|None, new_styles_bytes|None, insert_rows).
     insert_rows는 (col, val, src_ref) 3원소를 (col, val, dst_s|None)로 변환한 결과.
     실패/미적용 시 patch_styles/new_styles_bytes=None, insert는 (col, val) 2원소로 스트립.
-    native_scope 는 저장 하나의 네이티브 집계 단위다(memo 2.1). 서식 좌표 읽기는 모드 0 이면
-    원본을 쓰고, 켜져 있으면 네이티브로 요청 좌표를 읽는다(_cell_styles_reader)."""
+    source_cells 는 저장 하나의 소스 칸 읽기다 — 값 종류를 읽을 때 함께 읽은 서식 번호를 쓴다."""
     def _strip(rows):
         if not rows:
             return rows
         return [[(c[0], c[1]) for c in cells] for cells in rows]
 
-    read_styles = _cell_styles_reader(native_scope)
     if isinstance(src_path, dict):
         return _prepare_style_merge_multi(zin, src_path, patch_style_src, insert_rows, _strip,
-                                          read_styles=read_styles)
+                                          source_cells)
     try:
         has_insert_src = bool(insert_rows) and any(
             len(c) > 2 and c[2] is not None for cells in insert_rows for c in cells)
@@ -1436,7 +1478,7 @@ def _prepare_style_merge(zin, sheet_path, src_path, src_sheet_name,
             wanted = set((patch_style_src or {}).values())
             wanted |= {c[2] for cells in (insert_rows or []) for c in cells
                        if len(c) > 2 and c[2] is not None}
-            src_cell_s = read_styles(src_zin, src_sheet_name, wanted)
+            src_cell_s = source_cells.read(src_zin, src_sheet_name, wanted)[0]
 
         merger = _StyleMerger(src_styles_root, dst_styles_root)
 
@@ -1478,7 +1520,7 @@ def _prepare_style_merge(zin, sheet_path, src_path, src_sheet_name,
 
 
 def _prepare_style_merge_multi(zin, sources: dict, patch_style_src, insert_rows, _strip,
-                               read_styles=None):
+                               source_cells):
     """여러 소스 파일의 서식을 한 대상에 합친다 — 서식 좌표는 (태그, 좌표).
 
     소스마다 _StyleMerger 를 **차례로** 만든다. 병합기는 만들 때 대상 styles.xml 을 색인하므로,
@@ -1488,8 +1530,6 @@ def _prepare_style_merge_multi(zin, sources: dict, patch_style_src, insert_rows,
     def tag_of(ref):
         return ref[0] if isinstance(ref, tuple) else None
 
-    if read_styles is None:
-        read_styles = _read_source_cell_styles_for
     try:
         if "xl/styles.xml" not in zin.namelist():
             return None, None, _strip(insert_rows)
@@ -1511,7 +1551,7 @@ def _prepare_style_merge_multi(zin, sources: dict, patch_style_src, insert_rows,
                 if "xl/styles.xml" not in src_zin.namelist():
                     continue
                 src_root = etree.fromstring(src_zin.read("xl/styles.xml"))
-                src_cell_s = read_styles(src_zin, sheet, {r[1] for r in refs})
+                src_cell_s = source_cells.read(src_zin, sheet, {r[1] for r in refs})[0]
             merger = _StyleMerger(src_root, dst_root)
             for ref in refs:
                 s = src_cell_s.get(ref[1])
@@ -1569,9 +1609,9 @@ def _source_cell_kind(c_el):
     수식 칸은 **캐시 값**의 종류다 — 병합은 계산값을 값으로 옮긴다(값 붙여넣기).
     """
     t = c_el.get("t") or "n"
-    v_el = c_el.find(_TAG_V)
+    v_el, f_el, _is_el = _cell_parts(c_el)
     raw = v_el.text if v_el is not None else None
-    if c_el.find(_TAG_F) is not None:
+    if f_el is not None:
         if t == "str":
             return ("s", None)
         if t in ("n", "b", "e") and raw:
@@ -1698,37 +1738,8 @@ def _shift_date_serial(raw: str, delta: int) -> str | None:
     return str(int(f)) if f == int(f) else repr(f)
 
 
-def _read_source_cell_kinds(src_zip, sheet_name, refs, styles_out=None) -> dict:
-    """소스 시트에서 **요청한 좌표만** 값 종류를 읽는다 — {좌표: (종류, 저장값)}.
-    styles_out 을 주면 숫자 칸의 서식 번호(s)를 {좌표: 번호} 로 채운다(날짜 체계 보정용)."""
-    wanted = refs if isinstance(refs, (set, frozenset)) else set(refs)
-    if not wanted:
-        return {}
-    sheet_path = _resolve_sheet_path(src_zip, sheet_name)
-    if sheet_path not in src_zip.namelist():
-        return {}
-    sd = etree.fromstring(src_zip.read(sheet_path)).find(_TAG_SHEETDATA)
-    out: dict = {}
-    if sd is not None:
-        for row_el in sd:
-            for c_el in row_el:
-                ref = c_el.get("r")
-                if ref and ref in wanted:
-                    kind = _source_cell_kind(c_el)
-                    if kind is None:
-                        out.pop(ref, None)
-                    else:
-                        out[ref] = kind
-                        if styles_out is not None and kind[0] == "n":
-                            try:
-                                styles_out[ref] = int(c_el.get("s") or 0)
-                            except ValueError:
-                                pass
-    return out
-
-
 def _prepare_source_kinds(src_path, src_sheet_name, patch_style_src, insert_rows,
-                          target_1904: bool = False):
+                          target_1904: bool = False, source_cells=None):
     """덮어쓸 칸·새 행 칸마다 **소스 칸의 값 종류** — 병합이 값의 종류를 바꾸지 않게 한다.
 
     병합 값은 화면에 보이는 글자로 넘어온다. 그 글자만 보고 종류를 다시 짐작하면 날짜는
@@ -1766,6 +1777,8 @@ def _prepare_source_kinds(src_path, src_sheet_name, patch_style_src, insert_rows
                     want[tag].add(ref)
     if not want:
         return patch_kinds, insert_kinds
+    if source_cells is None:
+        source_cells = _SourceCells()
 
     sources = (src_path.items() if multi else [(None, (src_path, src_sheet_name))])
     found: dict = {}
@@ -1775,8 +1788,8 @@ def _prepare_source_kinds(src_path, src_sheet_name, patch_style_src, insert_rows
             continue
         try:
             with zipfile.ZipFile(path, "r") as src_zin:
-                styles: dict = {}
-                kinds = _read_source_cell_kinds(src_zin, sheet, refs, styles)
+                _, kinds, styles = source_cells.read(src_zin, sheet, refs)
+                kinds = dict(kinds)
                 src_1904 = _workbook_is_1904(src_zin)
                 if src_1904 != bool(target_1904) and styles:
                     delta = _DATE1904_DELTA if src_1904 else -_DATE1904_DELTA
@@ -1790,6 +1803,8 @@ def _prepare_source_kinds(src_path, src_sheet_name, patch_style_src, insert_rows
                                 kinds.pop(ref, None)
                             else:
                                 kinds[ref] = ("n", fixed)
+        except native.NativeRequiredError:
+            raise
         except Exception:
             log.warning("소스 칸 종류를 읽지 못했습니다(글자로 짐작해 씁니다): %s",
                         path, exc_info=True)
@@ -1820,9 +1835,9 @@ def _needs_space_preserve(text: str) -> bool:
     """**앞뒤**에 공백·줄바꿈·탭이 있는 글자 — xml:space="preserve" 없이 쓰면 Excel 이 잘라 낸다.
 
     가운데의 줄바꿈·탭만 있는 글자에는 붙이지 않는다(Excel · openpyxl 과 같은 규칙). Excel 은
-    그런 글자를 xml:space 없이도 그대로 읽는다(숨은 Excel 실측: '줄\n바꿈' · 'a\tb'). 붙이면 네이티브
-    저장 검사(order_scan)가 xml: 속성을 보수적으로 거절해, 줄바꿈 글자가 흔한 게임 데이터
-    (Data_MailBox_CS)에서 네이티브 저장이 매번 Python 으로 넘어가고 strict 자체 점검이 실패했다.
+    그런 글자를 xml:space 없이도 그대로 읽는다(숨은 Excel 실측: '줄\n바꿈' · 'a\tb'). 네이티브 저장
+    검사는 셀 글자 요소의 이 속성 · 이 값만 받는다(sheet_g.rs) — 다른 xml: 속성을 쓰면 검사가
+    매번 Python 으로 넘어간다.
     """
     return text != text.strip()
 
