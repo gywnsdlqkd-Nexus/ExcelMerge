@@ -64,14 +64,19 @@ def _looks_like_id(name: str) -> bool:
     return name.strip().lower().endswith("id")
 
 
-def _unique(values) -> bool:
-    """빈칸 없이 모두 다른가. 대소문자는 가리지 않는다(키 매칭과 같다)."""
+def _unique(values, blanks: int = 0) -> bool:
+    """모두 다른가(빈칸은 blanks 개까지). 대소문자는 가리지 않는다(키 매칭과 같다)."""
     seen = set()
     for v in values:
         v = (v or "").strip().casefold()
-        if not v or v in seen:
+        if not v:
+            blanks -= 1
+            if blanks < 0:
+                return False
+        elif v in seen:
             return False
-        seen.add(v)
+        else:
+            seen.add(v)
     return bool(seen)
 
 
@@ -80,7 +85,9 @@ def find_new_duplicates(matrix, row_meta, col_meta, decisions: dict, layout: Lay
     """이대로 저장하면 받는 파일에서 **새로** 겹치는 값 → [Duplicate].
 
     받는 파일과 주는 파일에서 모두 빈칸 없이 유일하던 열만 본다 — 원래 겹치는 열(분류 · 그룹)이나 빈칸이
-    있는 열까지 세면 병합마다 묻게 된다. 열 이름이 ID 로 끝나지 않으면 MIN_ROWS 행부터 본다.
+    있는 열까지 세면 병합마다 묻게 된다. 다만 ID 열은 빈칸을 1% 까지 봐준다 — 쓰다 만 행 하나 때문에 그 표의
+    검사가 말없이 꺼지면 안 된다. 열 이름이 ID 로 끝나지 않으면 MIN_ROWS 행부터 보고, 겹치는 ID 열이 따로
+    있으면 적지 않는다(같은 행의 글 열이 함께 겹칠 뿐이다). '#' 메모 열은 데이터가 아니라 보지 않는다.
     비교에서 이미 빠진 행(키가 비었거나 겹친 행)은 매트릭스에 없어 세지 못한다.
     """
     tv, tm = layout.tgt
@@ -116,20 +123,23 @@ def find_new_duplicates(matrix, row_meta, col_meta, decisions: dict, layout: Lay
         row = matrix[r]
         d = decided.get(key_col, {}).get(r)
         vi = layout.srcs[d][0] if d is not None else tv
-        return (row[key_col][vi] if key_col < len(row) else "") or f"{r + 1}행"
+        # 행 순서 모드(key_col = -1)는 키가 없다 — 음수 번호로 맨 끝 열 값을 행 이름으로 쓰지 않는다
+        return (row[key_col][vi] if 0 <= key_col < len(row) else "") or f"{r + 1}행"
 
-    out = []
+    out, ids = [], False
     for c in sorted(decided):
         mine = decided[c]
         # 값이 그대로인 칸뿐이면 겹칠 수 없다
         if all(matrix[r][c][layout.srcs[d][0]] == matrix[r][c][tv] for r, d in mine.items()):
             continue
         name = name_of(c)
-        if len(have) < MIN_ROWS and not _looks_like_id(name):
+        is_id = _looks_like_id(name)
+        if name.lstrip().startswith("#") or (len(have) < MIN_ROWS and not is_id):
             continue
-        if not _unique(matrix[r][c][tv] for r in have):
+        if not _unique((matrix[r][c][tv] for r in have), len(have) // 100 if is_id else 0):
             continue
-        if not all(_unique(matrix[r][c][vi] for r in src_rows(mi))
+        if not all(_unique((matrix[r][c][vi] for r in src_rows(mi)),
+                           len(src_rows(mi)) // 100 if is_id else 0)
                    for vi, mi in (layout.srcs[d] for d in set(mine.values()))):
             continue
         seen: dict = {}
@@ -149,8 +159,9 @@ def find_new_duplicates(matrix, row_meta, col_meta, decisions: dict, layout: Lay
             else:
                 seen[k] = r
         if count:
-            out.append(Duplicate(name or f"{c + 1}번째 열", count, examples))
-    return out
+            out.append((is_id, Duplicate(name or f"{c + 1}번째 열", count, examples)))
+            ids = ids or is_id
+    return [dup for is_id, dup in out if is_id or not ids]
 
 
 def merge_effects(matrix, row_meta, col_meta, decisions: dict, layout: Layout,
@@ -163,13 +174,15 @@ def merge_effects(matrix, row_meta, col_meta, decisions: dict, layout: Layout,
     tv, tm = layout.tgt
     n_formula, n_blank = 0, 0
     for (r, c), d in decisions.items():
-        if not _writes(r, c, d, row_meta, col_meta, layout):
-            continue
+        # 준비를 바꿀 때마다 전체를 다시 센다(7만 칸) — 싼 판정부터 해서 대부분을 먼저 거른다
+        src = layout.srcs.get(d)
         fr = _meta(row_meta, r, tm, r)
-        if fr is None or _is_removal(r, d, row_meta, layout):
+        if src is None or fr is None:
             continue
-        old, new = matrix[r][c][tv], matrix[r][c][layout.srcs[d][0]]
-        if old == new:
+        cell = matrix[r][c]
+        old, new = cell[tv], cell[src[0]]
+        if (old == new or not _writes(r, c, d, row_meta, col_meta, layout)
+                or _is_removal(r, d, row_meta, layout)):
             continue
         if formulas and (fr, _meta(col_meta, c, tm, c)) in formulas:
             n_formula += 1
@@ -179,13 +192,16 @@ def merge_effects(matrix, row_meta, col_meta, decisions: dict, layout: Layout,
 
 
 def misplaced_new_rows(row_meta, decisions: dict, layout: Layout) -> int:
-    """받는 파일에 새로 붙는 행 중 화면에서 그 뒤에 원래 있던 행이 보이는 것 — 저장하면 자리가 달라진다."""
+    """받는 파일에 새로 붙는 행 중 화면에서 그 뒤에 원래 있던 행이 보이는 것 — 저장하면 자리가 달라진다.
+    뒤에 보이던 행이 이번에 모두 지워지면 새 행은 보이는 자리(끝)에 그대로 있다."""
     tm = layout.tgt[1]
     if not row_meta:
         return 0
-    last = max((r for r in range(len(row_meta)) if row_meta[r][tm] is not None), default=-1)
-    return len({r for (r, _c), d in decisions.items()
-                if d in layout.srcs and r < last and row_meta[r][tm] is None})
+    mine = {(r, d) for (r, _c), d in decisions.items() if d in layout.srcs}
+    dead = {r for r, d in mine if _is_removal(r, d, row_meta, layout)}
+    last = next((r for r in range(len(row_meta) - 1, -1, -1)
+                 if row_meta[r][tm] is not None and r not in dead), -1)
+    return len({r for r, _d in mine if r < last and row_meta[r][tm] is None})
 
 
 # ── 문구 ─────────────────────────────────────────────────────────────────────
@@ -204,6 +220,12 @@ def tail_rows_text(n: int) -> str:
     return f"새 행 {n}개는 화면 자리가 아니라 시트 끝에 붙음" if n else ""
 
 
+def _short(v: str) -> str:
+    """질문 창에 넣을 예시 — 이름이 ID 가 아닌 열은 여러 줄짜리 긴 글일 수 있다."""
+    v = " ".join(v.split())
+    return v if len(v) <= 60 else v[:59] + "…"
+
+
 def duplicates_text(found) -> str:
     """found = [(시트 이름 또는 None, [Duplicate])] → 질문 본문."""
     lines = []
@@ -211,7 +233,7 @@ def duplicates_text(found) -> str:
         where = f"[{sheet}] " if sheet else ""
         for d in dups:
             lines.append(f"{where}{d.column} {d.count}개가 겹칩니다")
-            lines += [f"    {v}  —  {a} · {b}" for v, a, b in d.examples]
+            lines += [f"    {_short(v)}  —  {_short(a)} · {_short(b)}" for v, a, b in d.examples]
             if d.count > len(d.examples):
                 lines.append("    …")
     return ("병합하면 지금은 하나씩인 값이 두 줄이 됩니다.\n\n" + "\n".join(lines)
@@ -224,11 +246,15 @@ READ_ONLY_HINT = "읽기 전용 파일입니다 — P4V 에서 체크아웃했�
 
 
 def is_read_only(path: str) -> bool:
-    """파일의 쓰기 속성이 꺼져 있나. 파일이 없거나 볼 수 없으면 False(단정하지 않는다)."""
-    try:
-        return bool(path) and os.path.isfile(path) and not (os.stat(path).st_mode & stat.S_IWRITE)
-    except OSError:
+    """파일의 쓰기 속성이 꺼져 있나. 파일이 없거나 볼 수 없으면 False(단정하지 않는다).
+    창이 다시 활성화될 때마다 부른다 — 느린 네트워크 경로를 생각해 파일 상태는 한 번만 묻는다."""
+    if not path:
         return False
+    try:
+        mode = os.stat(path).st_mode
+    except (OSError, ValueError):
+        return False
+    return stat.S_ISREG(mode) and not mode & stat.S_IWRITE
 
 
 def blocked_reason(path: str) -> str:
