@@ -1901,7 +1901,8 @@ class Diff3View(QWidget):
             return
         # 걸 칸 · 풀 칸 · 거절할 행을 먼저 모두 정한 뒤 한 번에 적용한다 — 아래의 안내 숫자도 이 계획에서 센다.
         plan = plan_stage(p, src, changed, lambda k: self._crossed(k, target, source),
-                          leave_conflicts=bool(self._result_path), settle=bool(self._result_path))
+                          leave_conflicts=bool(self._result_path), settle=bool(self._result_path),
+                          key_col=self._matrix_key[0])
         moved = {k for k in plan.put if p.decision_of(k) != src} | plan.release
         held = (f"  | 다른 병합 준비에 물린 {len(plan.crossed)}칸은 뺌" if plan.crossed else "")
         if plan.refused:

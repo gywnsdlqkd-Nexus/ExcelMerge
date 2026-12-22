@@ -52,6 +52,34 @@ def expand_whole_rows(direction: str, diff_matrix: list, row_meta: list, cells,
     return out
 
 
+def deleted_rows(direction: str, diff_matrix: list, row_meta: list, cells) -> dict:
+    """소스에 없는 행의 병합 = 행 삭제 → {화면 행: 받는 파일에서 지울 행 번호(1부터)}.
+
+    저장 엔진의 빈 행 승격에 맡기면 안 된다. 로더는 오류값(#N/A 등)을 빈 글자로 읽어 그 칸이 준비에 들지
+    않는데, 승격은 '아직 값이 있는 행' 으로 봐서 그 칸만 남은 반쪽 행을 남겼다. 받는 파일의 **보이는 값이
+    모두** 준비에 든 행만 지운다 — 일부만 고른 준비는 예전처럼 고른 칸만 비운다. 양쪽에 있는 행은 넣지 않는다.
+    """
+    vi, mi = (2, 1) if direction == DIR_A2B else (1, 0)
+    out = {}
+    for r in {r for r, _c in cells}:
+        if (r < len(diff_matrix) and _one_side_row(direction, row_meta, r) == "remove"
+                and all(cell[vi] == "" or (r, c) in cells
+                        for c, cell in enumerate(diff_matrix[r]))):
+            out[r] = row_meta[r][mi] + 1
+    return out
+
+
+def new_row_blanks(direction: str, diff_matrix: list, row_meta: list, cells) -> set:
+    """새 행에서 비교가 '같음' 이라 준비에 없는 칸 — 저장할 때 소스 좌표와 함께 넘긴다.
+
+    빈 글자로 읽힌 칸이 진짜 빈칸인지 오류값(#N/A 등)인지는 저장 엔진이 소스 칸을 읽을 때 안다. 오류값이면
+    그대로 옮기고 빈칸이면 쓰지 않는다(xlsx_writer._writes_value).
+    """
+    return {(r, c) for r in {r for r, _c in cells}
+            if r < len(diff_matrix) and _one_side_row(direction, row_meta, r) == "insert"
+            for c, cell in enumerate(diff_matrix[r]) if cell[0] == STATUS_SAME}
+
+
 def whole_row_unstage(row_meta: list, cells, staged: dict) -> set:
     """준비를 풀 때도 행째로 — 한쪽에만 있는 행의 칸 하나를 풀면 그 행의 같은 방향 준비를
     모두 푼다(남기면 다시 반쪽 행이 된다). 3파일의 '새 행의 칸 하나를 풀면 행째 풀림' 과 같다."""

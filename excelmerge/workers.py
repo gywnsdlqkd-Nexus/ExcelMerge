@@ -17,7 +17,7 @@ from .xlsx_writer import (RefBreaksError, _is_file_locked, _promote_empty_cols_t
                           _write_patches_to_file)
 from . import native
 from .logutil import log
-from .merge_build import build_side_patches, expand_whole_rows
+from .merge_build import build_side_patches, deleted_rows, expand_whole_rows, new_row_blanks
 from .constants import DIR_A2B, DIR_B2A
 
 _PROGRESS_INTERVAL = 0.1   # 진행률 emit 최소 간격 (초) — 상태바 스팸 방지
@@ -432,10 +432,14 @@ class StagedMergeWorker(QThread):
             cells = expand_whole_rows(
                 direction, diff_matrix, row_meta,
                 {k for k, v in staged.items() if v == direction}, col_meta)
+            # 소스에 없는 행은 지울 행 번호로 바로 넘긴다 — 빈 행 승격에 맡기지 않는다(deleted_rows)
+            gone = deleted_rows(direction, diff_matrix, row_meta, cells)
+            write = {k for k in cells if k[0] not in gone}
+            write |= new_row_blanks(direction, diff_matrix, row_meta, write)
             patches, insert_rows, style_src = build_side_patches(
-                direction, diff_matrix, row_meta, {k: direction for k in cells}, col_meta)
-            delete_rows: set[int] = set()   # 1-based 행 번호(빈행 승격 결과)
-            if not ((patches or insert_rows) and path):
+                direction, diff_matrix, row_meta, dict.fromkeys(write, direction), col_meta)
+            delete_rows: set[int] = set(gone.values())   # 1-based 행 번호. 승격이 더할 수 있다
+            if not ((patches or insert_rows or delete_rows) and path):
                 continue
             # 네이티브 집계 단위 = 이 방향의 저장 하나(memo 2.1). 승격 전에 만들어
             # 승격 · 서식 읽기 · 저장 검증에 그대로 넘긴다. 모드는 여기서 한 번 읽힌다.
