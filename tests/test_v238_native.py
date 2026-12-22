@@ -254,9 +254,8 @@ def _cells_both(monkeypatch, xml, refs, mode=""):
     return S.counts(scope, "cell_styles")
 
 
-def test_source_cells_every_kind_equals_v237(monkeypatch):
-    """종류 × 수식 유무 × 저장값 × 서식 번호 전부 — 네이티브 · 파이썬 · v237 고정 사본이 같다."""
-    S.need_native()
+def _every_kind():
+    """종류 × 수식 유무 × 저장값 × 서식 번호 전부가 든 시트와 그 좌표들."""
     ts = [None, "", "n", "s", "str", "inlineStr", "b", "e", "d", "N", "x", " n"]
     fs = ["", "<f>A2</f>", "<f/>", '<f t="shared" si="0" ref="A1:Z99"> </f>']
     vs = ["", "<v/>", "<v></v>", "<v>1</v>", "<v> </v>", "<v>1.50E+3</v>", "<v>#N/A</v>", "<v>2026-12-21T00:00:00</v>",
@@ -272,8 +271,18 @@ def test_source_cells_every_kind_equals_v237(monkeypatch):
                 ref, s, "" if t is None else ' t="%s"' % t, f, v, is_)
             refs.add(ref)
         body += "</row>"
-    c = _cells_both(monkeypatch, S.sheet(body), refs, "strict")
-    assert c["completions"] == 1
+    return S.sheet(body), refs
+
+
+def test_source_cells_every_kind_in_python():
+    xml, refs = _every_kind()
+    with _zip_of(xml) as z:
+        assert xw._read_source_cells_py(z, "Sheet1", refs) == S.v237_source_cells(z, "Sheet1", refs)
+
+
+def test_source_cells_every_kind_in_native(monkeypatch):
+    S.need_native()
+    assert _cells_both(monkeypatch, *_every_kind(), "strict")["completions"] == 1
 
 
 # 값에 참조나 CR 이 있으면 네이티브가 푼 글자를 확신하지 못한다 → 거절하고 파이썬이 읽는다
