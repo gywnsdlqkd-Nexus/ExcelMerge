@@ -138,8 +138,8 @@ def test_json_wrapper_renders_as_table(tmp_path):
 
 
 def test_json_preserves_newline_code(tmp_path):
-    """JSON 문자열 값의 개행은 실제 줄바꿈이 아니라 리터럴 '\\n' 코드로 보존돼야 한다
-    (게임 텍스트 제어 코드 보존). 표(records) 경로 + 폴백 경로 둘 다."""
+    """JSON 문자열 값의 개행·탭은 **원래 글자 그대로** 남는다(v238). 예전엔 두 글자 '\\n' 으로 바꿔, 글자
+    '\\n' 을 쓴 파일과의 차이를 놓쳤다. 표(records) 경로 + 폴백 경로 둘 다."""
     d = str(tmp_path)
     # 표 경로: 값에 개행/탭 포함
     p_tab = os.path.join(d, "tab.json")
@@ -147,8 +147,7 @@ def test_json_preserves_newline_code(tmp_path):
         json.dump([{"ID": 1, "Text": "line1\nline2\tend"}], f)
     m = load_json_as_matrix(p_tab)
     cell = m[1][1]
-    assert "\n" not in cell and "\t" not in cell, f"실제 개행/탭이 남음: {cell!r}"
-    assert cell == "line1\\nline2\\tend", cell   # 리터럴 \n, \t
+    assert cell == "line1\nline2\tend", cell
 
     # 폴백(평탄화) 경로도 동일 보존
     p_fb = os.path.join(d, "fb.json")
@@ -156,9 +155,9 @@ def test_json_preserves_newline_code(tmp_path):
         json.dump({"meta": {"desc": "a\nb"}}, f)
     mf = load_json_as_matrix(p_fb)
     vals = {row[0]: row[1] for row in mf[1:]}
-    assert vals.get("meta.desc") == "a\\nb", mf
+    assert vals.get("meta.desc") == "a\nb", mf
 
-    # 개행 든 두 JSON 비교 — 같은 값은 same(이스케이프 후에도 일치)
+    # 개행 든 두 JSON 비교 — 같은 값은 same
     from excelmerge.diff_engine import compute_diff
     dm, _ = compute_diff(m, load_json_as_matrix(p_tab), key_col=0, key_row=0)
     assert dm[1][1][0] == "same", dm[1][1]
