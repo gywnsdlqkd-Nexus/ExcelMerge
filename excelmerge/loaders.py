@@ -323,12 +323,11 @@ def _load_values_pass_openpyxl(path: str, progress=None, sheet_name=None) -> lis
 
 
 def _json_value_to_str(v) -> str:
-    """JSON 스칼라/구조 값을 셀 표시용 문자열로 변환.
+    """JSON 스칼라/구조 값을 셀 값 문자열로 변환.
     - dict/list 등 비스칼라는 compact JSON 으로 직렬화 — 셀 한 칸에 들어가도록.
-    - 문자열의 제어 공백(개행/탭/CR)은 **이스케이프 형태(\\n·\\t·\\r)로 보존**한다.
-      json 파싱이 '\\n' 이스케이프를 실제 개행 문자로 디코드하는데, 게임 텍스트 등에서 '\\n'은
-      보존해야 할 제어 코드다. 그대로 두면 그리드가 실제 줄바꿈으로 렌더해 코드가 사라져 보인다.
-      → 셀에 코드 그대로 표시되고 비교/스테이징 값도 일관되게 유지된다.
+    - 문자열은 **그대로** 둔다. 예전엔 진짜 줄바꿈·탭을 두 글자 '\\n'·'\\t' 로 바꿔, 글자 '\\n' 을 쓴
+      파일과 같은 값으로 보였고(변경 누락) 엑셀로 병합하면 그 두 글자가 저장됐다. 표에서 줄바꿈이
+      보이게 하는 일은 그리기(widgets.DiffHighlightDelegate)가 한다.
     """
     if v is None:
         return ""
@@ -337,8 +336,7 @@ def _json_value_to_str(v) -> str:
     if isinstance(v, (int, float)):
         return _cell_to_str(v)
     if isinstance(v, str):
-        return v.replace("\r\n", "\\n").replace("\n", "\\n").replace(
-            "\r", "\\r").replace("\t", "\\t")
+        return v
     return json.dumps(v, ensure_ascii=False)
 
 
