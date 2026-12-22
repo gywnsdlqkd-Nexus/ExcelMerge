@@ -285,13 +285,17 @@ def _trim_grid(grid) -> list:
 
 
 def _expected_after(before, patches, insert_rows=None,
-                    delete_row_nums=None, delete_col_letters=None) -> list:
+                    delete_row_nums=None, delete_col_letters=None, append_at=None) -> list:
     """저장 뒤 시트가 어떤 모습이어야 하는지 — **되읽었을 때 보일 값**으로 계산한다.
 
     _patch_sheet_xml 의 순서를 그대로 흉내 낸다: 덮어쓰기(저장 전 좌표) → 행 삭제
     (아래가 위로 당겨짐) → 열 삭제 → 신규 행 꼬리 추가.
 
     병합 값은 언제나 값으로 쓰인다('=' 로 시작하는 글자도 글자 그대로) — 되읽으면 그 글자다.
+
+    새 행은 **값이 있는 마지막 행 다음**에 붙는다(_append_rows). 끝에 남은 빈 행 뒤로 세면 멀쩡한 저장이
+    '행 수가 다릅니다' 로 막혔다. append_at 은 실제로 붙인 첫 행 번호다 — 결과가 빈 수식 행처럼 값으로는
+    보이지 않지만 파일에는 내용이 있는 행 뒤에 붙은 자리를 맞춘다.
     """
     grid = [list(r) for r in (before or [])]
 
@@ -322,6 +326,11 @@ def _expected_after(before, patches, insert_rows=None,
             if 0 <= c < len(row):
                 row[c] = ""
 
+    if insert_rows:
+        while grid and not any(grid[-1]):
+            grid.pop()
+        while len(grid) < (append_at or 0) - 1:
+            grid.append([])
     for cells in (insert_rows or []):
         width = max((t[0] for t in cells), default=-1) + 1
         row = [""] * width
@@ -769,7 +778,7 @@ def _promote_empty_cols_to_delete(
 def _verify_saved(tmp_path: str, before, patches: dict, insert_rows=None,
                   delete_row_nums=None, delete_col_letters=None,
                   sheet_name=None, base_path=None, self_sheet=None, *,
-                  native_scope=None) -> None:
+                  native_scope=None, append_at=None) -> None:
     """갓 쓴 임시 파일을 되읽어 **화면이 약속한 결과 전체**와 대조. 다르면 예외.
 
     '쓰고 나서 확인'이 아니라 **'확인하고 나서 바꾼다'** — 원본을 교체하기 전에 본다.
@@ -802,15 +811,24 @@ def _verify_saved(tmp_path: str, before, patches: dict, insert_rows=None,
     if not bad:
         # 순환 import 방지 — 저장 시점에만 필요. 검증의 "후" 읽기는 파이썬 경로만 쓴다
         # (읽기 설계 v2 7.4: 네이티브 로더도, 네이티브가 넣은 캐시 항목도 쓰지 않는다).
-        from .loaders import load_values_any, python_only_reads
+        from .loaders import load_pairs_same_way, load_values_any, python_only_reads
+
+        def compare(before, after):
+            found = _patch_mismatches(after, patches, delete_row_nums)
+            if not found and before is not None:
+                found = _grid_mismatches(
+                    after,
+                    _expected_after(before, patches, insert_rows,
+                                    delete_row_nums, delete_col_letters, append_at))
+            return found
         with python_only_reads():
             after = load_values_any(tmp_path, sheet_name=sheet_name)
-        bad = _patch_mismatches(after, patches, delete_row_nums)
-        if not bad and before is not None:
-            bad = _grid_mismatches(
-                after,
-                _expected_after(before, patches, insert_rows,
-                                delete_row_nums, delete_col_letters))
+        bad = compare(before, after)
+        if bad and before is not None and base_path:
+            # #CALC! 같은 칸이 있는 파일은 다른 읽기 도구로 읽혀 날짜 · 오류 칸의 글자가 달라진다 — 저장 전과
+            # 뒤를 같은 도구로 읽어도 다를 때만 잘못 쓴 것이다.
+            if any(not compare(*pair) for pair in load_pairs_same_way(base_path, tmp_path, sheet_name)):
+                bad = []
     if bad:
         raise ValueError(
             "저장 검증 실패 — 원본 파일을 그대로 두었습니다." + \
@@ -907,6 +925,9 @@ def _write_patches_to_file(
             patch_kinds, insert_kinds = _prepare_source_kinds(
                 src_path, src_sheet_name, patch_style_src, insert_rows,
                 target_1904=_workbook_is_1904(zin), source_cells=source_cells)
+            tables = row_shift.read_tables(zin, sheet_path)
+            for ref in row_shift.header_refs(tables) & patches.keys():
+                patch_kinds[ref] = ("s", None)      # 표 머리글은 글자여야 한다 — 숫자 칸이면 열리지 않는다
             # 서식 병합 pre-pass — 실패해도 값 병합은 그대로 진행 (내부 try/except).
             patch_styles, new_styles_bytes, insert_rows = _prepare_style_merge(
                 zin, sheet_path, src_path, src_sheet_name,
@@ -933,15 +954,25 @@ def _write_patches_to_file(
             )}
             deleted = tinfo.get("deleted") or set()
             shifted = tinfo.get("shifted") or {}
+            added = tinfo.get("added") or []
             if deleted:
-                # 이 시트의 메모·그림·표 부품도 같은 행 삭제에 맞춘다.
-                parts, gone, new_sheet = row_shift.shift_related(
-                    zin, sheet_path, replaced[sheet_path], deleted,
-                    tinfo["heights"], shifted.get("controls") or {})
+                # 이 시트의 메모·그림 부품도 같은 행 삭제에 맞춘다.
+                replaced.update(row_shift.shift_related(
+                    zin, sheet_path, deleted, tinfo["heights"], shifted.get("controls") or {}))
+            table_refs, names = None, {}
+            if tables:
+                parts, gone, new_sheet, refs, names = row_shift.edit_tables(
+                    zin, tables, replaced[sheet_path], deleted, added, tinfo.get("merges") or [],
+                    patches, delete_col_letters or set())
                 replaced.update(parts)
                 dropped |= gone
                 if new_sheet is not None:
                     replaced[sheet_path] = new_sheet
+                table_refs = row_shift.TableRefs(refs) if refs else None
+            if shifted.get("filter_removed"):
+                names["_xlnm._FilterDatabase"] = None
+            elif tinfo.get("filter_grew"):
+                names["_xlnm._FilterDatabase"] = tinfo["filter_grew"]
             breaks = list(tinfo.get("breaks") or [])
             has_formula = bool(tinfo.get("has_formula")) or (
                 "has_formula" not in tinfo and _has_formula_bytes(replaced[sheet_path]))
@@ -961,15 +992,14 @@ def _write_patches_to_file(
                     new = new if rules is None else rules
                     if new is not None:
                         replaced[part] = new
+            if table_refs is not None:
+                _rewrite_table_refs(zin, replaced, dropped, table_refs, breaks, sheet_path, deleted)
             wb_part = "xl/workbook.xml"
-            if wb_part in names_in_zip and ((deleted and self_sheet) or has_formula):
-                wb_xml = zin.read(wb_part)
-                if shifted.get("filter_removed") and self_sheet:
-                    wb_xml = row_shift.drop_filter_name(wb_xml, self_sheet)
-                    replaced[wb_part] = wb_xml
-                new = _rewrite_workbook_xml(wb_xml,
+            if wb_part in names_in_zip and ((deleted and self_sheet) or has_formula or names or table_refs):
+                new = _rewrite_workbook_xml(zin.read(wb_part),
                                             deleted if self_sheet else set(),
-                                            self_sheet, breaks, has_formula, sheets=sheets)
+                                            self_sheet, breaks, has_formula, sheets=sheets,
+                                            names=names, table_refs=table_refs)
                 if new is not None:
                     replaced[wb_part] = new
             manual = has_formula and wb_part in names_in_zip and _calc_mode_manual(zin.read(wb_part))
@@ -999,7 +1029,8 @@ def _write_patches_to_file(
         # 원본은 손대지 않는다.
         _verify_saved(tmp, _before_values(path_base, sheet_name), patches,
                       insert_rows, delete_row_nums, delete_col_letters,
-                      sheet_name, path_base, self_sheet, native_scope=native_scope)
+                      sheet_name, path_base, self_sheet, native_scope=native_scope,
+                      append_at=added[0][0] if added else None)
         # 임시 파일을 원자적으로 교체(백업 .bak 은 만들지 않음 — 사용자 요청으로 제거).
         os.replace(tmp, target)
     except Exception:
@@ -1077,26 +1108,78 @@ def _rewrite_other_sheet(data: bytes, deleted, self_sheet, breaks, label, *, she
     return etree.tostring(tree, xml_declaration=True, encoding="UTF-8", standalone=True)
 
 
-def _rewrite_workbook_xml(data: bytes, deleted, self_sheet, breaks, recalc: bool, *, sheets=None):
+def _rewrite_table_refs(zin, replaced, dropped, table_refs, breaks, sheet_path, deleted) -> None:
+    """없어진 표 · 이름이 바뀐 열을 쓰는 수식을 모든 시트와 표에서 고친다(replaced 를 채운다)."""
+    gone = sorted(deleted or ())
+    names = set(zin.namelist())
+    label_of = {part: name for name, part in _worksheet_parts(zin)}
+    for part in [*label_of, *sorted(n for n in names if n.startswith("xl/tables/"))]:
+        if part not in names or part in dropped:
+            continue
+
+        def broke(el, old, new):
+            if _ref_count(new) > _ref_count(old) and el.tag == _TAG_F:
+                ref = el.getparent().get("r", "")
+                at = _ref_parts(ref)
+                if part == sheet_path and at:      # 이 시트는 당겨졌다 — 삭제 전 좌표로 알린다
+                    ref = f"{at[0]}{_unshift_row(at[1], gone)}"
+                breaks.append({"sheet": label_of.get(part), "cell": ref, "formula": "=" + old})
+        new = table_refs.part(replaced[part] if part in replaced else zin.read(part), broke)
+        if new is not None:
+            replaced[part] = new
+
+
+_NAME_END = re.compile(r"(\$?[A-Za-z]{1,3}\$?)(\d+)$")
+
+
+def _grow_name(text: str, rows: int) -> str:
+    """이름 정의 'Data!$A$7:$V$7' 의 끝을 rows 행 늘린다. 범위 모양이 아니면(#REF! 등) 그대로."""
+    m = _NAME_END.search(text)
+    if m is None:
+        return text
+    lead = text if ":" not in text[text.rfind("!") + 1:] else text[:m.start()].rstrip(":")
+    return f"{lead}:{m.group(1)}{int(m.group(2)) + rows}"
+
+
+def _rewrite_workbook_xml(data: bytes, deleted, self_sheet, breaks, recalc: bool, *, sheets=None,
+                          names=None, table_refs=None):
     """workbook.xml — 이름 정의를 행 삭제에 맞추고, recalc 면 calcPr fullCalcOnLoad="1".
-    바뀐 것이 없으면 None."""
+    바뀐 것이 없으면 None.
+
+    names: 이 시트에만 해당하는 숨은 이름(자동 필터 · 외부 데이터 표)에 할 일 — {이름: 더 늘릴 행 수,
+    또는 None 이면 이름을 뺀다}. table_refs: 이름 정의 속 표 참조를 고치는 row_shift.TableRefs."""
     root = etree.fromstring(data)
     if etree.QName(root).namespace != _NS:
         return None                          # Strict 등 — 손대지 않는다
     changed = False
     dn = root.find(f"{{{_NS}}}definedNames")
-    if deleted and self_sheet and dn is not None:
-        for el in dn:
+    if ((deleted and self_sheet) or names or table_refs) and dn is not None:
+        order = [sh.get("name") for sh in root.iter(f"{{{_NS}}}sheet")]
+        here = str(order.index(self_sheet)) if self_sheet in order else None
+        for el in list(dn):
             if el.tag != f"{{{_NS}}}definedName" or not el.text:
                 continue
             old = el.text
-            new = _rewrite_formula_rows(old, deleted, self_sheet, bare_self=False, sheets=sheets)
+            todo = (names or {}).get(el.get("name"), 0) if el.get("localSheetId") == here else 0
+            if todo is None:                 # 풀린 필터 · 없어진 표의 이름
+                dn.remove(el)
+                changed = True
+                continue
+            new = old
+            if deleted and self_sheet:
+                new = _rewrite_formula_rows(old, deleted, self_sheet, bare_self=False, sheets=sheets)
+            if table_refs is not None:
+                new = table_refs.fix(new)
+            if todo:
+                new = _grow_name(new, todo)
             if new != old:
                 el.text = new
                 changed = True
                 if _ref_count(new) > _ref_count(old):
                     breaks.append({"sheet": None, "cell": "이름 " + (el.get("name") or ""),
                                    "formula": "=" + old})
+        if not len(dn):                      # 빈 definedNames 는 Excel 이 거부한다
+            root.remove(dn)
     if recalc:
         calc = root.find(f"{{{_NS}}}calcPr")
         if calc is None:
@@ -1288,6 +1371,15 @@ class _SourceCells:
                 if kind == "n" and pair[1] is not None:
                     num_styles[ref] = pair[1]
         return styles, kinds, num_styles
+
+
+def _source_styles(cells) -> dict:
+    """소스 칸의 서식 번호 {좌표: s} — 값이 있는데 s 속성이 없는 칸은 기본 서식 0 이다.
+
+    빼고 넘기면 대상 칸의 날짜 서식이 남아 숫자 5 가 1900-01-05 로 읽히고, 저장 검증이 저장 전체를 막았다.
+    소스에 칸 자체가 없으면 넣지 않는다(대상의 서식을 그대로 둔다)."""
+    styles, kinds, _num_styles = cells
+    return {**dict.fromkeys(kinds, 0), **styles}
 
 
 class _StyleMerger:
@@ -1496,7 +1588,7 @@ def _prepare_style_merge(zin, sheet_path, src_path, src_sheet_name,
             wanted = set((patch_style_src or {}).values())
             wanted |= {c[2] for cells in (insert_rows or []) for c in cells
                        if len(c) > 2 and c[2] is not None}
-            src_cell_s = source_cells.read(src_zin, src_sheet_name, wanted)[0]
+            src_cell_s = _source_styles(source_cells.read(src_zin, src_sheet_name, wanted))
 
         merger = _StyleMerger(src_styles_root, dst_styles_root)
 
@@ -1569,7 +1661,7 @@ def _prepare_style_merge_multi(zin, sources: dict, patch_style_src, insert_rows,
                 if "xl/styles.xml" not in src_zin.namelist():
                     continue
                 src_root = etree.fromstring(src_zin.read("xl/styles.xml"))
-                src_cell_s = source_cells.read(src_zin, sheet, {r[1] for r in refs})[0]
+                src_cell_s = _source_styles(source_cells.read(src_zin, sheet, {r[1] for r in refs}))
             merger = _StyleMerger(src_root, dst_root)
             for ref in refs:
                 s = src_cell_s.get(ref[1])
@@ -2574,8 +2666,8 @@ def _row_has_value(row_el) -> bool:
     return False
 
 
-def _append_rows(sheetdata, insert_rows, insert_kinds=None):
-    """실제 셀이 있는 마지막 행 다음부터 새 행을 추가.
+def _append_rows(sheetdata, insert_rows, insert_kinds=None) -> list:
+    """실제 셀이 있는 마지막 행 다음부터 새 행을 추가 → [(행 번호, [값을 쓴 열 번호(1부터)])].
 
     새 행은 **셀이 있는** 마지막 행 다음에 놓는다. 그런데 그 자리에 빈 <row> 요소가
     이미 있을 수 있다 — 엑셀이 서식만 준 행을 그렇게 남긴다(실측:
@@ -2587,7 +2679,8 @@ def _append_rows(sheetdata, insert_rows, insert_kinds=None):
     insert_kinds: 새 행마다 {열: 소스 칸 종류} — insert_rows 와 같은 순서.
     """
     if not insert_rows:
-        return
+        return []
+    added = []
     by_num = {}
     for row_el in sheetdata:
         try:
@@ -2607,6 +2700,7 @@ def _append_rows(sheetdata, insert_rows, insert_kinds=None):
         # 그 행에 이미 있는 <c>(서식만 준 빈 칸)를 다시 쓴다 — 새로 만들면 같은
         # 좌표의 셀이 둘 생기고 엑셀이 파일을 거부한다.
         by_col = {}
+        written = []
         for c_el in row_el:
             m = _COL_RE.match(c_el.get("r", ""))
             if m:
@@ -2624,10 +2718,13 @@ def _append_rows(sheetdata, insert_rows, insert_kinds=None):
             _set_cell_value(c_el, val, kinds.get(col_idx))
             if dst_s is not None:
                 c_el.set("s", str(dst_s))
+            written.append(col_idx + 1)
         row_el[:] = sorted(row_el, key=lambda e: column_index_from_string(
             _COL_RE.match(e.get("r", "A1")).group(1)))
+        added.append((next_row, written))
         next_row += 1
     sheetdata[:] = sorted(sheetdata, key=lambda e: int(e.get("r", 0)))
+    return added
 
 
 def _delete_columns(sheetdata, delete_col_letters):
@@ -2692,8 +2789,8 @@ def _patch_sheet_xml(
     self_sheet         : 이 시트의 이름 — 수식이 자기 시트를 이름으로 가리킬 때 필요
     patch_kinds        : {cell_ref: 소스 칸 종류}    덮어쓸 값의 종류(_set_cell_value)
     insert_kinds       : [{col_idx: 소스 칸 종류}]   새 행마다, insert_rows 와 같은 순서
-    out                : 주면 {"deleted": 실제로 지운 행 번호, "breaks": 새 #REF! 수식,
-                         "has_formula": 결과에 수식이 있나} 를 채운다.
+    out                : 주면 {"deleted": 실제로 지운 행 번호, "added": 붙인 행(_append_rows), "breaks": 새
+                         #REF! 수식, "has_formula": 결과에 수식이 있나} 등을 채운다.
     """
     insert_rows = insert_rows or []
     delete_row_nums = delete_row_nums or set()
@@ -2719,7 +2816,7 @@ def _patch_sheet_xml(
     # Data_MailBox_CS.xlsx, 엑셀이 거부). 가운데를 지울 때는 밀림이 모두 같아 우연히
     # 맞아떨어졌던 것이라 오래 드러나지 않았다.
     _renumber_after_delete(sheetdata, deleted)
-    _append_rows(sheetdata, insert_rows, insert_kinds)
+    added = _append_rows(sheetdata, insert_rows, insert_kinds) or []
     _delete_columns(sheetdata, delete_col_letters)
     # 좌표가 다 정해진 뒤에 고친다 — ref 는 **당긴 뒤** 좌표로 써야 한다.
     # 구조를 먼저 되돌린다 — 주인이 지워진 그룹은 여기서 본문이 되살아나고, 그
@@ -2733,12 +2830,16 @@ def _patch_sheet_xml(
     # 셀 밖에서 행을 가리키는 것(병합 칸·조건부 서식·유효성·링크·필터…)도 Excel 처럼 함께 당긴다.
     shifted = (row_shift.shift_sheet(tree, sheetdata, deleted, self_sheet, sheets, heights, old_last)
                if deleted else {})
+    filter_grew = row_shift.grow_filter(tree, added)
     row_shift.set_dimension(tree, sheetdata,
                             bool(deleted or insert_rows or delete_col_letters))
     if out is not None:
         out["heights"] = heights
         out["shifted"] = shifted
         out["deleted"] = set(deleted)
+        out["added"] = added
+        out["filter_grew"] = filter_grew
+        out["merges"] = row_shift.merges_from(tree, added[0][0]) if added else []
         out["breaks"] = breaks
         out["has_formula"] = next(sheetdata.iter(_TAG_F), None) is not None
 

@@ -945,27 +945,148 @@ def _vml_part(data: bytes, dele, heights, controls):
 
 # ── 표 ───────────────────────────────────────────────────────────────────────
 
-def _table_part(data: bytes, dele):
-    """표 부품 → (새 바이트 또는 None, 표를 풀어야 하나).
+class TableHeaderError(ValueError):
+    """표 머리글을 Excel 이 열 수 없는 모양으로 바꾸려 했다 — 쓰지 않고 이유를 알린다."""
+
+
+def read_tables(zin, sheet_path) -> list:
+    """시트의 표들 → [(관계 id, 부품 경로, 루트 요소)]. 못 읽는 표는 빼고 로그에 남긴다(그대로 둔다)."""
+    names = set(zin.namelist())
+    out = []
+    for rid, kind, part in _rels_of(zin, sheet_path, names)[1]:
+        if kind != "table":
+            continue
+        try:
+            root = etree.fromstring(zin.read(part))
+            if _parse_area(root.get("ref") or "") is not None:
+                out.append((rid, part, root))
+        except Exception:
+            log.warning("표를 읽지 못했습니다: %s", part, exc_info=True)
+    return out
+
+
+def _header_cells(root) -> list:
+    """표의 머리글 칸 → [(좌표, 열 문자, tableColumn)]. 머리글 없는 표면 []."""
+    c1, r1, _c2, _r2 = _parse_area(root.get("ref"))
+    if not int(root.get("headerRowCount") or 1):
+        return []
+    first = column_index_from_string(c1)
+    letters = ((get_column_letter(first + i), col) for i, col in enumerate(root.iter(_q("tableColumn"))))
+    return [(f"{letter}{r1}", letter, col) for letter, col in letters]
+
+
+def header_refs(tables) -> set:
+    """표 머리글 칸의 좌표들 — 이 칸은 글자여야 한다(숫자 칸이면 Excel 이 파일을 열지 못한다)."""
+    return {ref for _rid, _part, root in tables for ref, _letter, _col in _header_cells(root)}
+
+
+def _col_name(text) -> str:
+    """tableColumn 의 name 속성 → 보이는 글자(_x000a_ 는 줄바꿈)."""
+    return re.sub(r"_x([0-9A-Fa-f]{4})_", lambda m: chr(int(m.group(1), 16)), text or "")
+
+
+def _rename_headers(root, patches, del_cols, dele) -> dict:
+    """덮어쓴 머리글 칸에 맞춰 표의 열 이름을 바꾼다 → {옛 이름: 새 이름}.
+
+    칸 글자와 열 이름이 다르면 Excel 이 파일을 열지 못한다. 빈칸 · 겹치는 이름은 표가 될 수 없어 저장을
+    막는다. 외부 데이터 표(queryTable)는 어긋나도 열리므로 막지 않는다.
+    """
+    cells = _header_cells(root)
+    if dele and cells and _parse_area(root.get("ref"))[1] in dele:
+        return {}
+    todo = []
+    for ref, letter, col in cells:
+        if letter in del_cols or ref in patches:
+            new = "" if letter in del_cols else (patches[ref] or "")
+            if new != _col_name(col.get("name")):
+                todo.append((ref, col, new))
+    if not todo:
+        return {}
+    query = root.get("tableType") == "queryTable"
+    table = root.get("displayName") or root.get("name")
+    after = {id(col): _col_name(col.get("name")) for _r, _l, col in cells}
+    after.update((id(col), new[:255]) for _r, col, new in todo)      # Excel 의 열 이름은 255자까지다
+    count = {}
+    for name in after.values():
+        count[name.casefold()] = count.get(name.casefold(), 0) + 1
+    renamed = {}
+    for ref, col, _new in todo:
+        old, new = _col_name(col.get("name")), after[id(col)]
+        why = ("빈칸으로 만들 수 없습니다 — Excel 표의 머리글은 비울 수 없습니다." if not new else
+               f"'{new}'(으)로 바꿀 수 없습니다 — 같은 표에 이름이 같은 열이 있습니다."
+               if count[new.casefold()] > 1 else None)
+        if why and query:
+            continue
+        if why:
+            raise TableHeaderError(
+                f"표 '{table}' 의 머리글 칸 {ref}('{old}')을(를) {why}\n이대로 쓰면 Excel 이 파일을 열지 "
+                "못합니다. 그 칸을 병합 준비에서 빼고 다시 저장하세요. 원본 파일은 그대로 두었습니다.")
+        col.set("name", re.sub(r"[\x00-\x1f]", lambda m: f"_x{ord(m.group(0)):04x}_", new))
+        renamed[old] = new
+    return renamed
+
+
+def _grown(c1, c2, lo, hi, added) -> int:
+    """붙인 새 행이 범위에 이어지면 범위의 새 마지막 행, 아니면 hi.
+
+    첫 새 행이 범위의 마지막 행 바로 다음(또는 범위 끝의 빈 행)이고 그 범위의 열에 값이 있어야 한다. 옛 범위로
+    두면 새 행이 표 밖이라 표 이름을 쓰는 수식(SUM(표1[값]) 등)이 새 행을 보지 못했다.
+    """
+    a, b = column_index_from_string(c1), column_index_from_string(c2)
+    rows = [r for r, cols in added if any(a <= c <= b for c in cols)]
+    return max(hi, rows[-1]) if rows and rows[0] == added[0][0] and lo <= rows[0] <= hi + 1 else hi
+
+
+def grow_filter(root, added) -> int:
+    """시트 자동 필터를 이어 붙인 새 행까지 늘린다 → 늘어난 행 수."""
+    af = root.find(_q("autoFilter"))
+    area = _parse_area(af.get("ref") or "") if af is not None and added else None
+    if area is None or area[0] is None:
+        return 0
+    c1, lo, c2, hi = area
+    end = _grown(c1, c2, lo + 1, hi, added)
+    if end > hi:
+        af.set("ref", _area_text((c1, lo, c2, end)))
+    return end - hi
+
+
+def merges_from(root, row) -> list:
+    """row 행부터 아래에 걸친 병합 칸 범위들 — 병합 칸을 담은 표는 Excel 이 열지 못한다."""
+    box = root.find(_q("mergeCells"))
+    areas = [_parse_area(el.get("ref") or "") for el in (box if box is not None else ())
+             if isinstance(el.tag, str)]
+    return [a for a in areas if a and a[0] and a[3] >= row]
+
+
+def _table_part(root, dele, added=(), merges=()):
+    """표 하나를 행 삭제(dele, 없으면 None)와 붙인 새 행에 맞춘다 → (바뀌었나, 표를 풀어야 하나, 늘린 행 수).
 
     머리글 행만 지워지면 **머리글 없는 표**로 둔다(Excel 은 이 조작 자체를 막는다). 옛 범위를 남기면 첫 행
     글자가 열 이름과 달라 Excel 이 파일을 열지 못한다. 데이터 행이 하나도 안 남으면 표를 푼다(값은 그대로).
+    늘린 행 수는 행을 당긴 범위보다 길어진 만큼이다 — 외부 데이터 표는 이름 정의도 같은 만큼 늘려야 열린다.
     """
-    root = etree.fromstring(data)
-    area = _parse_area(root.get("ref") or "")
-    if area is None or area[3] < dele.rows[0]:
-        return None, False
-    c1, r1, c2, r2 = area
+    c1, r1, c2, r2 = _parse_area(root.get("ref"))
     head = int(root.get("headerRowCount") or 1)
     total = int(root.get("totalsRowCount") or 0)
-    new_total = total if total and r2 not in dele else 0
-    new_head = 0 if head and r1 in dele else head
-    body = dele.span(r1 + head, r2 - total)
-    if body is None and not new_head:
-        return None, True
-    lo, hi = dele.span(r1, r2)
-    if body is None:                              # 표에는 데이터 행이 하나는 있어야 한다(Excel 도 빈 행을 남긴다)
-        hi = lo + new_head + new_total
+    cut = bool(dele) and r2 >= dele.rows[0]
+    lo, hi, new_head, new_total, end = r1, r2, head, total, r2
+    if cut:
+        new_total = total if total and r2 not in dele else 0
+        new_head = 0 if head and r1 in dele else head
+        body = dele.span(r1 + head, r2 - total)
+        if body is None and not new_head:
+            return False, True, 0
+        lo, hi = dele.span(r1, r2)
+        # 표에는 데이터 행이 하나는 있어야 한다(Excel 도 빈 행을 남긴다)
+        end = hi if body is not None else lo + new_head + new_total
+    if added and not new_total:                   # 요약 행 아래에 붙은 행은 표가 아니다
+        more = _grown(c1, c2, lo + new_head, end, added)
+        a, b = column_index_from_string(c1), column_index_from_string(c2)
+        if not any(m[1] <= more and column_index_from_string(m[0]) <= b
+                   and a <= column_index_from_string(m[2]) for m in merges):
+            end = more
+    if not cut and end == r2:
+        return False, False, 0
     if new_head != head:
         root.set("headerRowCount", "0")
         for tag in ("autoFilter", "sortState"):   # 필터 단추는 머리글에 달린다
@@ -980,28 +1101,145 @@ def _table_part(data: bytes, dele):
                 col.attrib.pop(k, None)
             for el in col.findall(_q("totalsRowFormula")):
                 col.remove(el)
-    root.set("ref", _area_text((c1, lo, c2, hi)))
+    root.set("ref", _area_text((c1, lo, c2, end)))
     af = root.find(_q("autoFilter"))
     old = _parse_area(af.get("ref") or "") if af is not None else None
     if old is not None:
-        af.set("ref", _area_text((old[0], lo, old[2], max(lo, hi - new_total))))
-        _shift_sort(af, dele)
-    _shift_sort(root, dele)
-    return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True), False
+        af.set("ref", _area_text((old[0], lo, old[2], max(lo, end - new_total))))
+    if cut:
+        if old is not None:
+            _shift_sort(af, dele)
+        _shift_sort(root, dele)
+    return True, False, end - hi
 
 
-_FORMULA_TEXT = re.compile(rb"<(?:[A-Za-z_][\w.-]*:)?(?:f|formula[12]?|definedName)\b[^>]*>([^<]+)<")
+def edit_tables(zin, tables, sheet_xml: bytes, deleted, added, merges, patches, del_cols):
+    """고친 시트의 표들을 이번 저장(행 삭제 · 새 행 · 머리글 덮어쓰기 · 열 비우기)에 맞춘다.
+
+    → ({부품: 새 바이트}, 뺄 부품 집합, 고친 시트 XML 또는 None, 표 이름 바꿀 거리, 이름 정의 바꿀 거리).
+    표 이름 바꿀 거리는 {표 이름: None(표가 없어짐) 또는 {옛 열 이름: 새 이름}} — rename_table_refs 가 쓴다.
+    이름 정의 바꿀 거리는 {이름: 더 늘릴 행 수 또는 None(이름을 뺀다)} — 이 시트의 이름만 해당한다.
+    """
+    dele = Deleted(deleted) if deleted else None
+    names = set(zin.namelist())
+    replaced, dropped, dead, refs, defined = {}, set(), set(), {}, {}
+    for rid, part, root in tables:
+        cols = _rename_headers(root, patches, del_cols, dele)
+        labels = {n for n in (root.get("displayName"), root.get("name")) if n}
+        try:
+            changed, gone, grew = _table_part(root, dele, added, merges)
+        except Exception:
+            log.warning("표를 저장에 맞추지 못했습니다: %s", part, exc_info=True)
+            changed, gone, grew = False, False, 0
+        if cols:
+            refs.update((n, cols) for n in labels)
+        if gone:
+            dead.add(rid)
+            refs.update((n, None) for n in labels)
+        elif changed or cols:
+            replaced[part] = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+        if not gone and not grew:
+            continue
+        t_rels, kids = _rels_of(zin, part, names)
+        queries = [p for _i, k, p in kids if k == "queryTable"]
+        for q in queries:                         # 외부 데이터 표의 범위는 숨은 이름(ExternalData_1)에도 있다
+            name = etree.fromstring(zin.read(q)).get("name")
+            if name:
+                defined[name] = None if gone else grew
+        if gone:
+            dropped |= {part, *queries} | ({t_rels} & names)
+    if not dead:
+        return replaced, dropped, None, refs, defined
+    root = etree.fromstring(sheet_xml)
+    box = root.find(_q("tableParts"))
+    for el in list(box) if box is not None else ():
+        if isinstance(el.tag, str) and el.get(f"{{{_REL}}}id") in dead:
+            box.remove(el)
+    _drop_if_empty(box, "tablePart")
+    sheet_xml = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+    return replaced, dropped, sheet_xml, refs, defined
 
 
-def _table_names_used(zin, sheet_path, sheet_xml, names) -> bool:
-    """그 표 이름(표1 · 표1[열])을 쓰는 수식이 저장 뒤 통합문서에 남나."""
-    pat = re.compile(r"(?<![\w.])(?:%s)(?![\w.(])" % "|".join(map(re.escape, names)), re.I)
-    for n in zin.namelist():
-        if n == "xl/workbook.xml" or (n.startswith("xl/worksheets/") and n.endswith(".xml")):
-            data = sheet_xml if n == sheet_path else zin.read(n)
-            if any(pat.search(m.decode("utf-8", "replace")) for m in _FORMULA_TEXT.findall(data)):
-                return True
-    return False
+def _bracket_end(text, i) -> int:
+    """text[i] 의 '[' 와 짝이 맞는 ']' 다음 자리. 열 이름 속 [ ] ' 앞에는 ' 가 붙는다."""
+    depth = 0
+    while i < len(text):
+        if text[i] == "'":
+            i += 1
+        elif text[i] == "[":
+            depth += 1
+        elif text[i] == "]":
+            depth -= 1
+            if not depth:
+                return i + 1
+        i += 1
+    return len(text)
+
+
+def _rename_spec(spec, cols) -> str:
+    """표 참조의 꺾쇠 부분([값] · [[#This Row],[값]] · [[가]:[나]])에서 열 이름을 바꾼다."""
+    def one(text):
+        new = None if text.startswith("#") else cols.get(re.sub(r"'(.)", r"\1", text).casefold())
+        return text if new is None else re.sub(r"([\[\]#'])", r"'\1", new)
+    inner = spec[1:-1]
+    if not inner.lstrip().startswith("["):
+        return f"[{one(inner)}]"
+    return "[" + re.sub(r"\[((?:'.|[^\[\]'])*)\]", lambda m: f"[{one(m.group(1))}]", inner) + "]"
+
+
+class TableRefs:
+    """없어진 표 · 이름이 바뀐 열을 가리키는 표 참조(표1 · 표1[열])를 고친다. Excel 도 이렇게 고친다.
+
+    없어진 표의 이름이 수식에 남으면 Excel 이 파일을 열지 못한다. refs 는 edit_tables 가 돌려준 것이다."""
+
+    def __init__(self, refs):
+        self.refs = {name.casefold(): cols and {old.casefold(): new for old, new in cols.items()}
+                     for name, cols in refs.items()}
+        alt = "|".join(re.escape(n) for n in sorted(refs, key=len, reverse=True))
+        self._name = re.compile(rf"(?:{alt})(?![\w.(\\])", re.I)
+        self._bytes = re.compile(alt.encode("utf-8"), re.I)
+
+    def fix(self, formula) -> str:
+        out, i, n = [], 0, len(formula or "")
+        while i < n:
+            ch, j = formula[i], i + 1
+            if ch in "\"'":                       # 글자 · 따옴표로 감싼 시트 이름 — 통째로 넘긴다
+                while True:
+                    j = formula.find(ch, j) + 1 or n + 1
+                    if formula[j:j + 1] != ch:
+                        break
+                    j += 1
+            elif ch == "[":                       # 다른 표의 열 이름 · 외부 통합문서 번호
+                j = _bracket_end(formula, i)
+            elif i == 0 or not (formula[i - 1].isalnum() or formula[i - 1] in "_.!\\"):
+                m = self._name.match(formula, i)
+                if m:
+                    end = _bracket_end(formula, m.end()) if formula[m.end():m.end() + 1] == "[" else m.end()
+                    # '표이름!' 은 시트 참조다 — 실데이터에는 표와 시트의 이름이 같은 파일이 많다.
+                    if not formula[end:].lstrip().startswith("!"):
+                        cols = self.refs[m.group(0).casefold()]
+                        out.append("#REF!" if cols is None else
+                                   m.group(0) + (_rename_spec(formula[m.end():end], cols) if end > m.end() else ""))
+                        i = end
+                        continue
+            out.append(formula[i:j])
+            i = j
+        return "".join(out)
+
+    def part(self, data: bytes, on_change=None):
+        """시트 · 표 부품의 수식들을 고친 새 바이트. 바뀐 것이 없으면 None."""
+        if not self._bytes.search(data):
+            return None
+        root = etree.fromstring(data)
+        changed = False
+        for el in root.iter(_q("f"), _q("calculatedColumnFormula"), _q("totalsRowFormula")):
+            new = self.fix(el.text) if el.text else el.text
+            if new != el.text:
+                if on_change is not None:
+                    on_change(el, el.text, new)
+                el.text = new
+                changed = True
+        return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True) if changed else None
 
 
 # ── 시트에 딸린 부품 전부 ────────────────────────────────────────────────────
@@ -1019,17 +1257,14 @@ def _rels_of(zin, part, names):
     return rp, out
 
 
-def shift_related(zin, sheet_path, sheet_xml: bytes, deleted, heights, controls):
-    """고친 시트에 딸린 부품(메모·그림·표)을 행 삭제에 맞춘다.
+def shift_related(zin, sheet_path, deleted, heights, controls) -> dict:
+    """고친 시트에 딸린 부품(메모·그림)을 행 삭제에 맞춘다 → {부품: 새 바이트}. 표는 edit_tables.
 
-    → ({부품: 새 바이트}, 뺄 부품 집합, 고친 시트 XML 또는 None). 한 부품이 뜻밖의 모양이면 그 부품만
-    그대로 두고 로그에 남긴다 — 값 저장까지 막을 일은 아니다.
+    한 부품이 뜻밖의 모양이면 그 부품만 그대로 두고 로그에 남긴다 — 값 저장까지 막을 일은 아니다.
     """
     dele = Deleted(deleted)
-    names = set(zin.namelist())
-    replaced, dropped, dead_tables = {}, set(), {}
-    _rp, rels = _rels_of(zin, sheet_path, names)
-    for rid, kind, part in rels:
+    replaced = {}
+    for _rid, kind, part in _rels_of(zin, sheet_path, set(zin.namelist()))[1]:
         new = None
         try:
             if kind == "comments":
@@ -1040,56 +1275,9 @@ def shift_related(zin, sheet_path, sheet_xml: bytes, deleted, heights, controls)
                 new = _vml_part(zin.read(part), dele, heights, controls)
             elif kind == "drawing":
                 new = _drawing_part(zin.read(part), dele, heights)
-            elif kind == "table":
-                data = zin.read(part)
-                new, dead = _table_part(data, dele)
-                if dead:
-                    dead_tables[rid] = (part, data)
         except Exception:
             log.warning("행 삭제에 맞춰 옮기지 못했습니다: %s", part, exc_info=True)
             continue
         if new is not None:
             replaced[part] = new
-
-    new_sheet = None
-    if dead_tables:
-        roots = {rid: etree.fromstring(data) for rid, (_p, data) in dead_tables.items()}
-        free = [rid for rid, r in roots.items()
-                if not _table_names_used(zin, sheet_path, sheet_xml,
-                                         {n for n in (r.get("displayName"), r.get("name")) if n})]
-        for rid in set(roots) - set(free):
-            log.warning("데이터가 모두 지워진 표를 그대로 둡니다 — 표 이름을 쓰는 수식이 있습니다: %s",
-                        dead_tables[rid][0])
-        if free:
-            root = etree.fromstring(sheet_xml)
-            box = root.find(_q("tableParts"))
-            for el in list(box) if box is not None else ():
-                if isinstance(el.tag, str) and el.get(f"{{{_REL}}}id") in free:
-                    box.remove(el)
-            _drop_if_empty(box, "tablePart")
-            new_sheet = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
-            for rid in free:
-                part = dead_tables[rid][0]
-                t_rels, kids = _rels_of(zin, part, names)
-                dropped |= {part} | {p for _i, k, p in kids if k == "queryTable"}
-                if t_rels in names:
-                    dropped.add(t_rels)
-    return replaced, dropped, new_sheet
-
-
-def drop_filter_name(data: bytes, sheet_name):
-    """자동 필터를 푼 시트의 숨은 이름 _xlnm._FilterDatabase 를 뺀다. 없으면 받은 그대로."""
-    root = etree.fromstring(data)
-    sheets = [el.get("name") for el in root.iter(_q("sheet"))]
-    box = root.find(_q("definedNames"))
-    if box is None or sheet_name not in sheets:
-        return data
-    idx = str(sheets.index(sheet_name))
-    hits = [el for el in box if isinstance(el.tag, str)
-            and el.get("name") == "_xlnm._FilterDatabase" and el.get("localSheetId") == idx]
-    if not hits:
-        return data
-    for el in hits:
-        box.remove(el)
-    _drop_if_empty(box, "definedName")
-    return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+    return replaced
