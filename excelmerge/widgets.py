@@ -281,7 +281,8 @@ class DiffHighlightDelegate(QStyledItemDelegate):
             if squeezed is not None:
                 opt = QStyleOptionViewItem(option)
                 self.initStyleOption(opt, index)
-                opt.text = squeezed
+                # 칸에 들어갈 만큼만 — 수천 자를 통째로 넘기면 줄임표를 만들려고 전부 배치한다
+                opt.text = squeezed[:opt.rect.width() // 2 + 8]
                 style = opt.widget.style() if opt.widget is not None else QApplication.style()
                 style.drawControl(QStyle.CE_ItemViewItem, opt, painter, opt.widget)
                 return
