@@ -3,7 +3,7 @@ import os
 
 from PyQt5.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel,
-    QFileDialog, QShortcut, QStyle, QSplitter,
+    QFileDialog, QShortcut, QSizePolicy, QStyle, QSplitter,
 )
 from PyQt5.QtCore import Qt, pyqtSignal, QSize
 from PyQt5.QtGui import QKeySequence
@@ -57,6 +57,8 @@ class FilePanel(QWidget):
             "color: #8a4b00; background: #fff1d6; border: 1px solid #e0b060;"
             " border-radius: 3px; padding: 0px 5px;")
         self.read_only_label.setToolTip(READ_ONLY_HINT)
+        # 테두리만큼 줄이 높아지면 한쪽만 읽기 전용일 때 좌우 표의 행이 1px 어긋난다 — 제목 높이에 맞춘다
+        self.read_only_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Ignored)
         self.read_only_label.setVisible(False)
         header.addWidget(self.read_only_label)
         self._want_drop_hint = drop_hint

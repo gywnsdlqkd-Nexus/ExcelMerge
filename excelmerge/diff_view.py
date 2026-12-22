@@ -35,6 +35,7 @@ from . import staging
 from .merge_build import expand_whole_rows, opposite_on_one_side_rows, whole_row_unstage
 from . import save_guard
 from . import confirm
+from . import merge_notes
 from .constants import STATUS_SAME, DIR_A2B, DIR_B2A
 from .compare_toolbar import build_find_box, add_legend, make_find_matcher
 from .widgets import (
@@ -128,7 +129,11 @@ class DiffView(QWidget):
         self._diff_worker: DiffWorker | None = None   # compute_diff 백그라운드
         self._diff_token: int = 0                     # 낡은 diff 결과 폐기용
         self._formula_flags_requested: bool = False   # 이번 비교/미리보기에서 로드 시작 여부
-        self._formula_flags: dict = {"a": set(), "b": set()}   # 수식 셀 좌표 {(row0,col0)}
+        # 수식 셀 좌표 {(row0,col0)}. None = 아직 안 읽음 — '수식 없음'(빈 집합)과 구분한다.
+        self._formula_flags: dict = {"a": None, "b": None}
+        self._staged_msg = None    # 마지막 준비 안내 (앞, 뒤, 띄운 문구) — 수식 플래그가 늦게 오면 고쳐 쓴다
+        self._saving_notes: str = ""   # 이번 저장이 덮는 수식·빈칸·끝에 붙는 새 행(저장 완료 창)
+        self._read_only: dict = {"a": False, "b": False}   # 마지막으로 본 쓰기 속성
         self._saving_side: str = "a"
         self._diff_matrix: list[list] = []
         # 행별 '변경된 열' 비트마스크 — _diff_matrix 의 파생 상태(diff_engine.row_change_masks).
@@ -627,7 +632,7 @@ class DiffView(QWidget):
             "staged": dict(self._staged), "merged": set(self._merged_cells),
             "undo": list(self._undo_stack),
             "display": (dict(self.panel_a._staged_display), dict(self.panel_b._staged_display)),
-            "diff_only": self.diff_only_btn.isChecked(),
+            "diff_only": self.diff_only_btn.isChecked(), "flags": dict(self._formula_flags),
         }
 
     def _restore_sheet(self, snap):
@@ -636,8 +641,8 @@ class DiffView(QWidget):
         self._diff_token += 1            # 떠나기 전 시트의 늦은 결과는 버린다
         self._load_worker = None
         self._formula_flag_worker = None
-        self._formula_flags_requested = False
-        self._formula_flags = {"a": set(), "b": set()}
+        self._formula_flags = dict(snap["flags"])    # 못 읽고 떠났으면 None — 셀을 고르면 다시 읽는다
+        self._formula_flags_requested = None not in self._formula_flags.values()
         self._raw_data["a"], self._raw_data["b"] = snap["raw"]
         self._compared_paths = snap["paths"]
         self._compared_stats = snap["stats"]
@@ -719,10 +724,11 @@ class DiffView(QWidget):
 
     def _run_preview(self, side: str, path: str):
         """파일 선택 즉시 해당 패널에 원본 데이터를 색상 없이 표시한다."""
+        self.refresh_read_only()
         self._diff_token += 1
         self._formula_flag_worker = None
         self._formula_flags_requested = False   # 새 미리보기 — 수식 플래그 지연 로드 재무장
-        self._formula_flags = {"a": set(), "b": set()}
+        self._formula_flags = {"a": None, "b": None}
         # 비교 결과가 있으면 비교 상태를 리셋하고 반대쪽 패널도 미리보기로 전환
         if self._diff_matrix:
             self._reset_compare_state()
@@ -807,6 +813,11 @@ class DiffView(QWidget):
         self._formula_flags["a"] = a_flags or set()
         self._formula_flags["b"] = b_flags or set()
         self._apply_formula_flags()
+        # 준비 안내가 아직 떠 있으면 수식 수를 넣어 고쳐 쓴다. 그 사이 다른 안내가 떴으면 덮지 않는다.
+        msg = self._staged_msg
+        if (msg and self._staged and self.isVisible()
+                and self.status.currentMessage() == msg[2]):
+            self._show_staged(msg[0], msg[1])
 
     def _apply_formula_flags(self):
         """보관 중인 수식 플래그를 양쪽 모델에 반영(그리드 파랑 폰트 갱신)."""
@@ -863,12 +874,13 @@ class DiffView(QWidget):
         if not path_a and not path_b:
             QMessageBox.warning(self, "경고", "A 파일과 B 파일 중 하나 이상 선택하세요.")
             return
+        self.refresh_read_only()
 
         self._set_buttons_enabled(False)
         self._diff_token += 1
         self._formula_flag_worker = None
         self._formula_flags_requested = False   # 새 비교 — 수식 플래그 지연 로드 재무장
-        self._formula_flags = {"a": set(), "b": set()}
+        self._formula_flags = {"a": None, "b": None}
         self._merged_cells.clear()   # 제자리 비우기 — 선언부 주석 참조
         self._staged.clear()         # 〃
         self._undo_stack.clear()     # 새 비교 — 옛 좌표 항목은 무효
@@ -1832,8 +1844,46 @@ class DiffView(QWidget):
         names = list_sheet_names(path) if path else []
         return side if names and sheet not in names else ""
 
+    def _notes_of(self, jobs) -> str:
+        """이대로 저장하면 덮이는 수식·빈칸, 시트 끝에 붙는 새 행 — jobs = [(매트릭스, 행 메타, 열 메타,
+        준비, 수식 플래그)]. 방향마다 받는 파일이 달라 따로 세어 합친다. 플래그를 아직 못 읽은 파일의
+        수식은 세지 않는다(0 이라고 말하지도 않는다)."""
+        formulas, blanks, tail = None, 0, 0
+        for matrix, row_meta, col_meta, staged, flags in jobs:
+            dirs = set(staged.values())
+            for side, direction in (("a", DIR_B2A), ("b", DIR_A2B)):
+                if direction not in dirs:
+                    continue
+                layout = merge_notes.layout2(direction)
+                eff = merge_notes.merge_effects(matrix, row_meta, col_meta, staged, layout,
+                                                flags[side])
+                if eff.formulas is not None:
+                    formulas = (formulas or 0) + eff.formulas
+                blanks += eff.blanks
+                tail += merge_notes.misplaced_new_rows(row_meta, staged, layout)
+        return " · ".join(t for t in (
+            merge_notes.effects_text(merge_notes.Effects(formulas, blanks)),
+            merge_notes.tail_rows_text(tail)) if t)
+
+    def _show_staged(self, head: str, tail: str = ""):
+        """준비 칸 수를 말하는 상태바 문구 — 지금 준비 전체가 덮는 것을 함께 적는다."""
+        notes = self._notes_of([(self._diff_matrix, self._diff_row_meta, self._diff_col_meta,
+                                 self._staged, self._formula_flags)])
+        text = head + (f"  | ⚠ {notes}" if notes else "") + tail
+        self._staged_msg = (head, tail, text)
+        self.status.showMessage(text)
+
+    def _refuse_if_saving(self) -> bool:
+        """저장이 도는 동안엔 준비를 바꾸지 않는다 — 저장은 시작할 때의 준비로 쓰는데, 그 사이 Ctrl+Z 가
+        '준비 취소' 라고 말한 칸이 파일에는 그대로 저장됐다(검수 merge_save-08). 3파일과 같은 규칙."""
+        if not (getattr(self, "_save_in_flight", False) or self._saving_now()):
+            return False
+        # 저장 문구로 띄운다 — 저장이 끝나면 함께 지워진다(닫는 탭의 안내가 다른 탭에 남지 않게)
+        self.status.showMessage("저장하는 중입니다 — 끝난 뒤에 하세요.", owner=self._save_owner)
+        return True
+
     def _stage_selected(self, direction: str):
-        if not self._diff_matrix:
+        if not self._diff_matrix or self._refuse_if_saving():
             return
 
         cells = (
@@ -1921,15 +1971,13 @@ class DiffView(QWidget):
             note = f"  | 반대쪽에 없는 열 {len({c for _r, c in skipped})}개는 제외됨"
         if released:
             note += f"  | 같은 행의 반대 방향 준비 {len(released)}칸은 풀림"
-        self.status.showMessage(
-            f"병합 준비 완료 — {len(self._staged)}개 셀 대기 중{note}  "
-            "| '저장'을 클릭하면 파일에 저장됩니다."
-        )
+        self._show_staged(f"병합 준비 완료 — {len(self._staged)}개 셀 대기 중{note}",
+                          "  | '저장'을 클릭하면 파일에 저장됩니다.")
 
     # ── 선택 셀 언스테이징 (병합 준비 취소) ───────────────────────────────────────
 
     def _unstage_selected(self):
-        if not self._staged:
+        if not self._staged or self._refuse_if_saving():
             return
         cells = (
             self.panel_a.table.get_selected_cells()
@@ -1959,9 +2007,8 @@ class DiffView(QWidget):
         self.panel_b.cell_edit.clear()
         self.panel_b.cell_edit.setEnabled(False)
         self._set_save_btn_state()
-        self.status.showMessage(
-            f"병합 준비 취소 — {len(removed)}개 셀 제거됨 | 남은 대기 셀: {len(self._staged)}개"
-        )
+        self._show_staged(
+            f"병합 준비 취소 — {len(removed)}개 셀 제거됨 | 남은 대기 셀: {len(self._staged)}개")
 
     # ── 저장 ─────────────────────────────────────────────────────────────────
 
@@ -2007,8 +2054,24 @@ class DiffView(QWidget):
             return
         self._save_staged(sides[0])
 
-    def _save_staged(self, side: str, *, allow_ref_breaks: bool = False):
-        """side: 'a' 또는 'b' — 해당 파일만 저장. 병합 준비(staged)된 셀만 기록한다."""
+    def _new_duplicates(self, direction: str, staged: dict, jobs) -> list:
+        """이 저장으로 새로 겹치는 ID — [(시트, [Duplicate])]. 지금 시트와 함께 쓰는 다른 시트를 모두 본다."""
+        layout = merge_notes.layout2(direction)
+        found = []
+        for name, matrix, row_meta, col_meta, st, (key_row, key_col) in (
+                [(self._current_sheet, self._diff_matrix, self._diff_row_meta, self._diff_col_meta,
+                  staged, (self._key_row, self._key_col))]
+                + [(name, snap["matrix"], snap["row_meta"], snap["col_meta"], st, snap["key"])
+                   for name, snap, st in jobs]):
+            dups = merge_notes.find_new_duplicates(matrix, row_meta, col_meta, st, layout,
+                                                   key_row or 0, key_col)
+            if dups:
+                found.append((name, dups))
+        return found
+
+    def _save_staged(self, side: str, *, allow_ref_breaks: bool = False, accepted_dups=None):
+        """side: 'a' 또는 'b' — 해당 파일만 저장. 병합 준비(staged)된 셀만 기록한다.
+        accepted_dups: 사용자가 '그래도 저장' 이라고 답한 겹치는 ID 목록(_new_duplicates)."""
         if getattr(self, "_save_in_flight", False) or self._saving_now():
             # 두 번째 저장이 첫 저장과 겹쳐 돌면, 첫 저장 전 좌표로 써서 다른 행을 지우고 덮었다
             # (검토 실측 — 저장 중에 Alt+→ 로 준비하면 버튼이 다시 켜져서 눌렸다).
@@ -2071,11 +2134,14 @@ class DiffView(QWidget):
         if _is_file_locked(path):
             # 쓸 수 없는 이유는 여럿이다 — 파일이 열려 있을 수도 있고, 읽기 전용일
             # 수도 있다(P4V 체크아웃 전이 특히 흔하다). 예전 문구는 '열려 있으므로'
-            # 라고 단정해서, 권한 문제인데 파일을 찾아 닫게 만들었다. 단정하지 않는다.
+            # 라고 단정해서, 권한 문제인데 파일을 찾아 닫게 만들었다. 쓰기 속성으로 확인되는
+            # 읽기 전용만 단정하고 나머지는 가능성으로 쓴다(blocked_reason).
+            self.refresh_read_only()
             QMessageBox.warning(
                 self, "저장할 수 없음",
                 f"파일을 저장할 수 없습니다.\n\n"
-                f"{'A' if side == 'a' else 'B'} 파일 : {path}"
+                f"{'A' if side == 'a' else 'B'} 파일 : {path}\n\n"
+                f"{merge_notes.blocked_reason(path)}"
             )
             return
 
@@ -2103,6 +2169,20 @@ class DiffView(QWidget):
             QMessageBox.warning(self, "저장하지 않음", _SRC_CHANGED_OUTSIDE + src_file)
             return
 
+        if not allow_ref_breaks:             # #REF! 질문 뒤의 재호출 — 이 질문은 이미 답했다
+            found = self._new_duplicates(relevant_direction, staged_for_side, jobs)
+            if found and found != accepted_dups:
+                if not save_guard.ask_duplicates(self, found):
+                    self.status.showMessage(
+                        "저장하지 않음 — 겹치는 ID 가 생기는 저장을 취소했습니다. 병합 준비는 그대로입니다.")
+                    return
+                if self._closing:
+                    return
+                # 질문 창이 떠 있는 동안에도 이벤트는 돈다 — 파일이 밖에서 바뀌거나(P4 sync) 읽던 비교가
+                # 끝날 수 있다. 위의 가드를 처음부터 다시 거친다(같은 목록이면 다시 묻지 않는다).
+                self._save_staged(side, accepted_dups=found)
+                return
+
         # 저장하지 않는 쪽 경로를 빈 문자열로 전달 → Worker가 해당 파일은 건드리지 않음
         path_a = path if side == "a" else ""
         path_b = path if side == "b" else ""
@@ -2123,6 +2203,12 @@ class DiffView(QWidget):
         self._saving_staged = dict(staged_for_side)
         self._saving_ctx = self._carry_ctx()
         self._saving_gen = getattr(self, "_compare_gen", 0)
+        # 저장 완료 창에 적을 숫자 — 끝난 뒤에는 화면 값이 이미 바뀌어 셀 수 없다
+        self._saving_notes = self._notes_of(
+            [(self._diff_matrix, self._diff_row_meta, self._diff_col_meta, staged_for_side,
+              self._formula_flags)]
+            + [(snap["matrix"], snap["row_meta"], snap["col_meta"], st, snap["flags"])
+               for _name, snap, st in jobs])
         self._set_buttons_enabled(False)
         self.status.showMessage("저장 중...", owner=self._save_owner)
         self.status.begin_busy(owner=self._save_owner)
@@ -2222,7 +2308,9 @@ class DiffView(QWidget):
 
     @pyqtSlot(int)
     def _on_staged_saved(self, count: int):
-        done_msg = f"{count}개 셀이 파일에 저장됐습니다." + save_guard.recalc_note(self._staged_merge_worker)
+        notes, self._saving_notes = self._saving_notes, ""
+        done_msg = (f"{count}개 셀이 파일에 저장됐습니다." + (f"\n{notes}" if notes else "")
+                    + save_guard.recalc_note(self._staged_merge_worker))
         self._save_in_flight = False
         self.status.discard_progress(self._save_owner)
         # 저장으로 대상 파일이 바뀌었으니 값 캐시를 무효화(다음 로드가 새 내용을 읽도록).
@@ -2231,6 +2319,7 @@ class DiffView(QWidget):
         if self._closing:
             QMessageBox.information(self, "저장 완료", done_msg)
             return
+        self.refresh_read_only()
         written = getattr(self, "_saving_path", "")
         sheets_note = self._finish_sheet_jobs(written)
         if written:
@@ -2451,6 +2540,8 @@ class DiffView(QWidget):
         저장 확정에서 스택을 비운다(선언부 주석 참조). 그 정리가 없으면 옛 좌표로
         지금 화면의 엉뚱한 셀을 건드린다.
         """
+        if self._refuse_if_saving():
+            return
         if not self._undo_stack:
             self.status.showMessage("되돌릴 병합 준비 동작이 없습니다.")
             return
@@ -2495,7 +2586,7 @@ class DiffView(QWidget):
         self.panel_b._selected_cell = None
         self._notify_cells(cells)
         self._set_save_btn_state()
-        self.status.showMessage(f"{msg}  | 대기 중인 셀: {len(self._staged)}개")
+        self._show_staged(f"{msg}  | 대기 중인 셀: {len(self._staged)}개")
 
     # ── 유틸 ──────────────────────────────────────────────────────────────────
 
@@ -2682,23 +2773,28 @@ class DiffView(QWidget):
         has_a, has_b = "a" in sides, "b" in sides
 
         # JSON/uasset 등 비-xlsx 파일은 저장 미지원 → 버튼 강제 비활성화 + 툴팁 안내
-        def _xlsx_ok(path: str) -> bool:
-            return (not path) or os.path.splitext(path)[1].lower() in _EXCEL_EXTS
-        path_a = self.panel_a.get_path()
-        path_b = self.panel_b.get_path()
-        a_writable = _xlsx_ok(path_a)
-        b_writable = _xlsx_ok(path_b)
+        self.panel_a.save_btn.setEnabled(enabled and has_a and self._savable_format("a"))
+        self.panel_b.save_btn.setEnabled(enabled and has_b and self._savable_format("b"))
+        self._set_save_tips()
 
-        self.panel_a.save_btn.setEnabled(enabled and has_a and a_writable)
-        self.panel_b.save_btn.setEnabled(enabled and has_b and b_writable)
-        self.panel_a.save_btn.setToolTip(
-            "파일 저장" if a_writable
-            else "비-엑셀 형식(CSV/JSON/uasset)은 비교 전용 — 저장은 Excel(.xlsx/.xls/.xlsm)만 지원"
-        )
-        self.panel_b.save_btn.setToolTip(
-            "파일 저장" if b_writable
-            else "비-엑셀 형식(CSV/JSON/uasset)은 비교 전용 — 저장은 Excel(.xlsx/.xls/.xlsm)만 지원"
-        )
+    def _savable_format(self, side: str) -> bool:
+        path = self.panels[side].get_path()
+        return (not path) or os.path.splitext(path)[1].lower() in _EXCEL_EXTS
+
+    def _set_save_tips(self):
+        for side, panel in self.panels.items():
+            if not self._savable_format(side):
+                tip = "비-엑셀 형식(CSV/JSON/uasset)은 비교 전용 — 저장은 Excel(.xlsx/.xls/.xlsm)만 지원"
+            else:
+                tip = "파일 저장" + (f"\n{merge_notes.READ_ONLY_HINT}" if self._read_only[side] else "")
+            panel.save_btn.setToolTip(tip)
+
+    def refresh_read_only(self):
+        """두 파일의 쓰기 속성을 다시 보고 제목 옆 표시와 저장 버튼 툴팁을 맞춘다 — 비교를 열 때·F5·
+        저장 뒤, 그리고 MainWindow 가 창이 다시 활성화되거나 이 탭이 앞에 올 때(P4V 에서 체크아웃하고
+        돌아오면 바로 풀린다). 저장 버튼·병합 준비는 막지 않는다."""
+        self._read_only = {side: panel.refresh_read_only() for side, panel in self.panels.items()}
+        self._set_save_tips()
 
     def _on_file_loaded(self, side: str, path: str):
         add_path_history(side, path)

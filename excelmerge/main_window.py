@@ -11,7 +11,7 @@
 import os
 
 from PyQt5.QtWidgets import (
-    QMainWindow, QWidget, QHBoxLayout, QMessageBox, QPushButton, QTabWidget,
+    QApplication, QMainWindow, QWidget, QHBoxLayout, QMessageBox, QPushButton, QTabWidget,
     QTabBar, QToolButton, QShortcut,
 )
 from PyQt5.QtGui import QKeySequence, QIcon
@@ -57,6 +57,8 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(self.tabs)
         # 탭을 앞에 놓을 때 — 그 탭이 미뤄 둔 다시 비교·안내를 한다(보이지 않는 탭이 공유 상태바를 덮지 않게)
         self.tabs.currentChanged.connect(self._on_tab_changed)
+        # 다른 프로그램(P4V)에서 체크아웃하고 돌아오면 '읽기 전용' 표시를 맞춘다
+        QApplication.instance().applicationStateChanged.connect(self._on_app_state)
 
         # ── 우상단 코너: 새 비교 탭 열기 버튼 (파일/폴더 통합) ──
         corner = QWidget()
@@ -388,6 +390,17 @@ class MainWindow(QMainWindow):
         w = self.tabs.currentWidget()
         if w is not None and hasattr(w, "on_tab_shown"):
             w.on_tab_shown()
+        self._refresh_read_only()
+
+    def _on_app_state(self, state):
+        if state == Qt.ApplicationActive:
+            self._refresh_read_only()
+
+    def _refresh_read_only(self):
+        """보이는 탭의 '읽기 전용' 표시만 다시 본다 — 나머지는 그 탭을 앞에 놓을 때 본다."""
+        w = self.tabs.currentWidget()
+        if w is not None and hasattr(w, "refresh_read_only"):
+            w.refresh_read_only()
 
     def _on_files_written(self, paths: list):
         """폴더 병합이 파일을 덮어썼다 — 그 파일을 연 파일 비교 탭에 알린다(검수 folder-04).

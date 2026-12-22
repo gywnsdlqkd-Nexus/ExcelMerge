@@ -60,9 +60,14 @@ def _try_save(view, monkeypatch, side):
 
 
 def test_it_does_not_claim_the_file_is_open(view, monkeypatch):
-    """쓸 수 없는 이유를 단정하지 않는다 — 읽기 전용일 때 엉뚱한 안내가 된다."""
+    """쓸 수 없는 이유를 단정하지 않는다 — 읽기 전용일 때 엉뚱한 안내가 된다.
+
+    v238 부터 이유를 덧붙인다(merge_notes.blocked_reason): 쓰기 속성으로 확인되는 읽기 전용만
+    단정하고, 모르면 '열려 있거나 … 수 있습니다' 로 가능성만 쓴다. 그래서 '열려' 라는 말 자체가
+    아니라 **단정하는 꼴**이 없는지 본다(읽기 전용 문구는 test_v238_view2 가 본다)."""
     title, text = _try_save(view, monkeypatch, "b")
-    assert "열려" not in text and "열려" not in title, (title, text)
+    assert "열려 있으므로" not in text and "열려" not in title, (title, text)
+    assert text.endswith("열려 있거나 쓰기 권한이 없을 수 있습니다."), text
     assert "닫은" not in text, text
 
 
