@@ -91,9 +91,14 @@ class _Folder:
         return True
 
     def settle(self):
-        ok = _wait(lambda: self.idle() and self.view._entries)
-        _pump(0.05)
-        return ok and self.idle()
+        # 복사 스레드가 끝나고 화면이 그 신호를 받아 다시 스캔하기까지 '아무것도 돌지 않는' 틈이 있다 —
+        # 한 번 쉰 뒤에도 멈춰 있어야 끝난 것이다(PC 가 바쁠 때만 드러났다).
+        def still():
+            if not (self.idle() and self.view._entries and not self.view._merging):
+                return False
+            _pump(0.05)
+            return self.idle() and not self.view._merging
+        return _wait(still)
 
     def slow(self, cls, sec=0.4):
         run = cls.run
