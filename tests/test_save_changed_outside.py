@@ -162,9 +162,14 @@ def _folder_and_file(win, folders, name="r.xlsx"):
     return fv, view, eidx
 
 
+def _folder_staged(fv):
+    """{파일: 방향} — 준비는 목록 순번이 아니라 경로로 기억한다(v238)."""
+    return {st.rel_path: st.direction for st in fv._staged_files.values()}
+
+
 def _folder_merge(win, fv, eidx):
     win.tabs.setCurrentWidget(fv)
-    fv._staged_files = {eidx: DIR_A2B}
+    fv._stage_files([eidx], DIR_A2B)
     fv._merge_execute("b")
     rel = fv._entries[eidx].rel_path
     assert _wait(lambda: any(e.rel_path == rel and e.status == "same" for e in fv._entries)), \
@@ -230,8 +235,7 @@ def test_file_save_keeps_the_folder_staged_color_after_the_refine_pass(win, fold
     from excelmerge.folder_view import DIFF_COLORS
     fv, view, eidx_s = _folder_and_file(win, folders, "s.xlsx")
     eidx_r = next(i for i, e in enumerate(fv._entries) if e.rel_path == "r.xlsx")
-    fv._staged_files = {eidx_r: DIR_A2B}
-    fv._restyle_entry(eidx_r)
+    fv._stage_files([eidx_r], DIR_A2B)
     view._staged[(_row_of(view, "1"), 1)] = DIR_A2B
     view._save_staged("b")
     assert _wait(lambda: not view._saving_now() and _compared(view))
@@ -249,7 +253,7 @@ def test_file_save_keeps_the_folder_staged_color_after_the_refine_pass(win, fold
     for _ in range(5):
         QApplication.instance().processEvents()
     r = next(i for i, e in enumerate(fv._entries) if e.rel_path == "r.xlsx")
-    assert fv._staged_files == {r: DIR_A2B}
+    assert _folder_staged(fv) == {"r.xlsx": DIR_A2B}
     ia, ib = fv._pair_for_entry(r)
     want = DIFF_COLORS["staged"].name()
     assert ia.background(0).color().name() == want and ib.background(0).color().name() == want, \
@@ -312,8 +316,7 @@ def test_staged_folder_file_stays_visible_after_file_save_makes_it_same(win, fol
     덮어썼다(검수 보완 2회차 F2)."""
     fv, view, eidx_s = _folder_and_file(win, folders, "s.xlsx")
     assert fv._diff_only
-    fv._staged_files = {eidx_s: DIR_A2B}
-    fv._restyle_entry(eidx_s)
+    fv._stage_files([eidx_s], DIR_A2B)
     view._staged[(_row_of(view, "1"), 1)] = DIR_A2B
     view._save_staged("b")
     assert _wait(lambda: not view._saving_now() and _compared(view))
@@ -331,7 +334,7 @@ def test_staged_folder_file_stays_visible_after_file_save_makes_it_same(win, fol
     for _ in range(5):
         QApplication.instance().processEvents()
     s = next(i for i, e in enumerate(fv._entries) if e.rel_path == "s.xlsx")
-    assert fv._staged_files == {s: DIR_A2B}
+    assert _folder_staged(fv) == {"s.xlsx": DIR_A2B}
     ia, ib = fv._pair_for_entry(s)
     assert not ia.isHidden() and not ib.isHidden(), "준비된 파일이 '변경점만 보기'에 가려졌다"
 
@@ -374,14 +377,13 @@ def test_staged_folder_file_stays_visible_when_it_becomes_byte_identical(win, fo
     assert _wait(lambda: bool(fv._entries) and not _scanning(fv))
     assert fv._diff_only
     s = next(i for i, e in enumerate(fv._entries) if e.rel_path == "s.xlsx")
-    fv._staged_files = {s: DIR_A2B}
-    fv._restyle_entry(s)
+    fv._stage_files([s], DIR_A2B)
     shutil.copyfile(os.path.join(fa, "s.xlsx"), os.path.join(fb, "s.xlsx"))
     _bump_mtime(os.path.join(fb, "s.xlsx"))
     assert fv.note_file_changed(os.path.join(fb, "s.xlsx"))
     _settle(fv, "s.xlsx")
     s = next(i for i, e in enumerate(fv._entries) if e.rel_path == "s.xlsx")
-    assert fv._staged_files == {s: DIR_A2B}
+    assert _folder_staged(fv) == {"s.xlsx": DIR_A2B}
     ia, ib = fv._pair_for_entry(s)
     assert not ia.isHidden() and not ib.isHidden(), "준비된 파일이 '변경점만 보기'에 가려졌다"
 
@@ -395,10 +397,11 @@ def test_remaining_staged_file_stays_visible_after_folder_merge(win, folders):
     assert _wait(lambda: bool(fv._entries) and not _scanning(fv))
     idx = {e.rel_path: i for i, e in enumerate(fv._entries)}
     assert fv._entries[idx["s.xlsx"]].status == "same"
-    fv._staged_files = {idx["r.xlsx"]: DIR_A2B, idx["s.xlsx"]: DIR_B2A}
+    fv._stage_files([idx["r.xlsx"]], DIR_A2B)
+    fv._stage_files([idx["s.xlsx"]], DIR_B2A)
     fv._merge_execute("b")
     _settle(fv, "r.xlsx")
     s = next(i for i, e in enumerate(fv._entries) if e.rel_path == "s.xlsx")
-    assert fv._staged_files == {s: DIR_B2A}
+    assert _folder_staged(fv) == {"s.xlsx": DIR_B2A}
     ia, ib = fv._pair_for_entry(s)
     assert not ia.isHidden() and not ib.isHidden(), "남은 준비 파일이 '변경점만 보기'에 가려졌다"

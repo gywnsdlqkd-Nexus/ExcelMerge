@@ -222,10 +222,16 @@ def _open_workbook(path: str, data_only: bool):
     **import 를 함수 안에 둔다.** 모듈 수준에 두면 프로그램을 켤 때마다 openpyxl 전체가
     딸려온다(실측 1.14초). 그런데 값 읽기의 주 경로는 calamine(Rust)이고 openpyxl 은
     폴백이라, 보통은 **한 번도 부르지 않는다.**
+
+    저장하며 되읽는 임시 파일(a.xlsx.tmp_merge)은 openpyxl 이 확장자만 보고 거절한다 — 내용으로 넘긴다.
     """
     import openpyxl
     try:
-        return openpyxl.load_workbook(path, read_only=True, data_only=data_only)
+        src = path
+        if os.path.splitext(path)[1].lower() not in _EXCEL_EXTS:
+            with open(path, "rb") as f:
+                src = io.BytesIO(f.read())
+        return openpyxl.load_workbook(src, read_only=True, data_only=data_only)
     except TypeError:
         return openpyxl.load_workbook(
             _sanitize_xlsx_bytes(path), read_only=True, data_only=data_only)
@@ -260,7 +266,7 @@ def _pick_worksheet(wb, sheet_name):
     return None
 
 
-def _load_values_calamine(path: str, sheet_name=None) -> list[list[str]]:
+def _load_values_calamine(path, sheet_name=None) -> list[list[str]]:
     """calamine(Rust)로 캐시 계산값 시트를 읽는다 — openpyxl 대비 3~5×.
     sheet_name 규칙은 _pick_worksheet와 동일(None=첫 시트, 없으면 []).
     사용 불가/파싱 실패 시 예외를 던져 openpyxl 폴백을 유도한다.
@@ -285,6 +291,50 @@ def _load_values_calamine(path: str, sheet_name=None) -> list[list[str]]:
         return [[_cell_to_str(v) for v in r] for r in rows]
     finally:
         _safe_close(wb)
+
+
+# calamine 이 모르는 오류값(#CALC! · #SPILL! …) 칸 — 있으면 파일 전체를 읽지 못한다.
+_ERROR_CELL_RE = re.compile(
+    rb"""(<(?:[\w.-]+:)?c\b[^>]*?\bt=["']e["'][^>]*>(?:(?!</(?:[\w.-]+:)?c>).)*?<(?:[\w.-]+:)?v>)([^<]*)""", re.S)
+_KNOWN_ERRORS = frozenset({b"#DIV/0!", b"#N/A", b"#NAME?", b"#NULL!", b"#NUM!", b"#REF!", b"#VALUE!"})
+
+
+def _without_new_errors(path: str) -> io.BytesIO:
+    """calamine 이 모르는 오류값을 #N/A 로 바꾼 사본(메모리) — 저장 검증이 두 파일을 같은 도구로 읽을 때만 쓴다."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(path) as zin, zipfile.ZipFile(buf, "w") as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename.startswith("xl/worksheets/") and item.filename.endswith(".xml"):
+                data = _ERROR_CELL_RE.sub(
+                    lambda m: m.group(1) + (m.group(2) if m.group(2) in _KNOWN_ERRORS else b"#N/A"), data)
+            zout.writestr(item.filename, data)
+    buf.seek(0)
+    return buf
+
+
+def load_pairs_same_way(before_path: str, after_path: str, sheet_name=None):
+    """저장 전 · 뒤 파일을 **같은 도구로** 읽은 (전, 뒤) 쌍들. 둘 다 calamine 이 읽는 파일이면 없다.
+
+    calamine 은 #CALC! · #SPILL! 이 한 칸만 있어도 파일을 못 읽어 openpyxl 이 대신 읽는데, 둘은 날짜와 오류
+    칸을 다른 글자로 준다('2026-01-01' ↔ '2026-01-01 00:00:00', '' ↔ '#N/A'). 병합 값이 어느 쪽 글자인지는
+    소스 파일이 정하므로 두 방식을 모두 준다.
+    """
+    paths = (before_path, after_path)
+    try:
+        for p in paths:
+            _load_values_calamine(p, sheet_name)
+        return
+    except Exception:
+        pass
+    for read in (lambda p: _load_values_pass_openpyxl(p, None, sheet_name),
+                 lambda p: _load_values_calamine(_without_new_errors(p), sheet_name)):
+        try:
+            pair = tuple(read(p) for p in paths)
+        except Exception:
+            log.debug("저장 전 · 뒤를 같은 도구로 읽지 못했습니다", exc_info=True)
+            continue
+        yield pair
 
 
 def _load_values_pass(path: str, progress=None, sheet_name=None) -> list[list[str]]:
@@ -323,12 +373,11 @@ def _load_values_pass_openpyxl(path: str, progress=None, sheet_name=None) -> lis
 
 
 def _json_value_to_str(v) -> str:
-    """JSON 스칼라/구조 값을 셀 표시용 문자열로 변환.
+    """JSON 스칼라/구조 값을 셀 값 문자열로 변환.
     - dict/list 등 비스칼라는 compact JSON 으로 직렬화 — 셀 한 칸에 들어가도록.
-    - 문자열의 제어 공백(개행/탭/CR)은 **이스케이프 형태(\\n·\\t·\\r)로 보존**한다.
-      json 파싱이 '\\n' 이스케이프를 실제 개행 문자로 디코드하는데, 게임 텍스트 등에서 '\\n'은
-      보존해야 할 제어 코드다. 그대로 두면 그리드가 실제 줄바꿈으로 렌더해 코드가 사라져 보인다.
-      → 셀에 코드 그대로 표시되고 비교/스테이징 값도 일관되게 유지된다.
+    - 문자열은 **그대로** 둔다. 예전엔 진짜 줄바꿈·탭을 두 글자 '\\n'·'\\t' 로 바꿔, 글자 '\\n' 을 쓴
+      파일과 같은 값으로 보였고(변경 누락) 엑셀로 병합하면 그 두 글자가 저장됐다. 표에서 줄바꿈이
+      보이게 하는 일은 그리기(widgets.DiffHighlightDelegate)가 한다.
     """
     if v is None:
         return ""
@@ -337,8 +386,7 @@ def _json_value_to_str(v) -> str:
     if isinstance(v, (int, float)):
         return _cell_to_str(v)
     if isinstance(v, str):
-        return v.replace("\r\n", "\\n").replace("\n", "\\n").replace(
-            "\r", "\\r").replace("\t", "\\t")
+        return v
     return json.dumps(v, ensure_ascii=False)
 
 

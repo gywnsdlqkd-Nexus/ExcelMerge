@@ -114,26 +114,42 @@ pub fn formula_scan(input: &[u8]) -> G<()> {
 
 pub const MAX_PATCHES: usize = 10_000_000;
 
-/// One file cell for N1: (col, val_nonempty, disp_nonempty, disp_is_shared_string).
-/// A shared-string cell (t="s", no formula, non-empty v) shows the text its index points
-/// to, which N1 cannot see (the sharedStrings part is not an input): the Python oracle
-/// resolves it, so a stage-1 answer that depends on one is NOT_SURE (N1.sst).
-type PCell = (u32, bool, bool, bool);
+/// What a file cell shows on its own (the display view of the oracle's stage 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Shown {
+    No,
+    Yes,
+    /// Shared string (t="s", no formula, non-empty v): the text behind this index.
+    Sst(u32),
+    /// Shared string whose index is not a plain number (int() in Python may still read it).
+    SstOdd,
+}
 
-#[derive(Default)]
-struct PromoteSink {
+/// One file cell for N1: (col, val_nonempty, shown).
+type PCell = (u32, bool, Shown);
+
+struct PromoteSink<'a> {
+    input: &'a [u8],
     // rows in document order (strictly increasing in G)
     rows: Vec<(u32, Vec<PCell>)>,
 }
 
-impl Sink for PromoteSink {
+impl Sink for PromoteSink<'_> {
+    const READ_FACTS: bool = true;
+
     fn cell(&mut self, c: &CellInfo) -> G<()> {
         let disp = c.v_nonempty || (c.is_present && c.is_t_nonempty);
         let val = c.f.as_ref().map(|f| f.text_nonempty).unwrap_or(false) || disp;
-        let sst = c.t_s && c.f.is_none() && c.v_nonempty;
+        let shown = match (disp, c.v_at) {
+            (false, _) => Shown::No,
+            (true, Some((v0, v1))) if c.t_s && c.f.is_none() && c.v_nonempty => {
+                parse_si(&self.input[v0..v1]).map_or(Shown::SstOdd, Shown::Sst)
+            }
+            _ => Shown::Yes,
+        };
         match self.rows.last_mut() {
-            Some((r, cells)) if *r == c.row => cells.push((c.col, val, disp, sst)),
-            _ => self.rows.push((c.row, vec![(c.col, val, disp, sst)])),
+            Some((r, cells)) if *r == c.row => cells.push((c.col, val, shown)),
+            _ => self.rows.push((c.row, vec![(c.col, val, shown)])),
         }
         Ok(())
     }
@@ -150,9 +166,15 @@ pub struct PromoteOut {
     pub empty_cols: Vec<String>,
 }
 
-/// N1: the promotion lists of _promote_empty_cols_to_delete for a sheet inside G.
-/// patches: (ref, value_is_empty) in dict order; deletes: delete_row_nums (ints).
-pub fn promote_scan(input: &[u8], patches: &[(String, bool)], deletes: &[i64]) -> G<PromoteOut> {
+/// The walked sheet of one N1 call, so that promote_decide can run again with the shared
+/// string answer without a second walk.
+pub struct PromoteSheet {
+    rows: Vec<(u32, Vec<PCell>)>,
+    pref: Vec<(u32, u32)>,
+}
+
+/// N1, first half: checks the inputs and walks the sheet.
+pub fn promote_read(input: &[u8], patches: &[(String, bool)], deletes: &[i64]) -> G<PromoteSheet> {
     if patches.len() > MAX_PATCHES || deletes.len() > MAX_PATCHES {
         return Err(NotSure("N1.limit"));
     }
@@ -164,9 +186,25 @@ pub fn promote_scan(input: &[u8], patches: &[(String, bool)], deletes: &[i64]) -
             None => return Err(NotSure("N1.patch_ref")),
         }
     }
-    let mut sink = PromoteSink::default();
+    let mut sink = PromoteSink { input, rows: Vec::new() };
     sheet_g::walk(input, &mut sink)?;
+    Ok(PromoteSheet { rows: sink.rows, pref })
+}
 
+/// The refusal of a row that only shared strings can decide; the caller may answer it.
+pub const NEEDS_SST: NotSure = NotSure("N1.sst");
+
+/// N1, second half: the promotion lists of _promote_empty_cols_to_delete.
+/// patches: (ref, value_is_empty) in dict order; deletes: delete_row_nums (ints).
+/// empty_sst: the shared-string indexes whose text is empty (every other index shows a
+/// value, exactly as in the oracle), or None = not known yet -> NEEDS_SST when it matters.
+pub fn promote_decide(
+    sheet: &PromoteSheet,
+    patches: &[(String, bool)],
+    deletes: &[i64],
+    empty_sst: Option<&HashSet<u32>>,
+) -> G<PromoteOut> {
+    let pref = &sheet.pref;
     let mut patch_at: HashMap<(u32, u32), usize> = HashMap::with_capacity(pref.len());
     for (i, k) in pref.iter().enumerate() {
         if patch_at.insert(*k, i).is_some() {
@@ -175,7 +213,7 @@ pub fn promote_scan(input: &[u8], patches: &[(String, bool)], deletes: &[i64]) -
     }
     let mut new_deletes: HashSet<i64> = deletes.iter().copied().collect();
     let file_row = |rn: u32| -> Option<&Vec<PCell>> {
-        sink.rows.binary_search_by_key(&rn, |(r, _)| *r).ok().map(|i| &sink.rows[i].1)
+        sheet.rows.binary_search_by_key(&rn, |(r, _)| *r).ok().map(|i| &sheet.rows[i].1)
     };
 
     // stage 1: rows whose patches are all empty and whose unpatched file cells all
@@ -201,12 +239,23 @@ pub fn promote_scan(input: &[u8], patches: &[(String, bool)], deletes: &[i64]) -
             continue;
         }
         if let Some(cells) = file_row(*rn) {
-            let shown = |&&(col, _val, disp, _sst): &&PCell| disp && !patch_at.contains_key(&(col, *rn));
-            if cells.iter().filter(shown).any(|&(_, _, _, sst)| !sst) {
+            let mut shows = false;
+            let mut undecided = false;
+            for &(col, _val, shown) in cells {
+                if shown == Shown::No || patch_at.contains_key(&(col, *rn)) {
+                    continue;
+                }
+                match (shown, empty_sst) {
+                    (Shown::Sst(i), Some(empty)) => shows |= !empty.contains(&i),
+                    (Shown::Sst(_), None) | (Shown::SstOdd, _) => undecided = true,
+                    _ => shows = true,
+                }
+            }
+            if shows {
                 continue;
             }
-            if cells.iter().filter(shown).next().is_some() {
-                return Err(NotSure("N1.sst"));
+            if undecided {
+                return Err(NEEDS_SST);
             }
         }
         out.pop_idx.extend(idxs.iter().copied());
@@ -216,11 +265,11 @@ pub fn promote_scan(input: &[u8], patches: &[(String, bool)], deletes: &[i64]) -
 
     // stage 2: column emptiness over merged values (formula text counts as content)
     let mut col_nonempty: HashMap<u32, bool> = HashMap::new();
-    for (rn, cells) in &sink.rows {
+    for (rn, cells) in &sheet.rows {
         if new_deletes.contains(&(*rn as i64)) {
             continue;
         }
-        for &(col, val, _, _) in cells {
+        for &(col, val, _) in cells {
             let ne = match patch_at.get(&(col, *rn)) {
                 Some(&i) => !patches[i].1,
                 None => val,
@@ -241,6 +290,92 @@ pub fn promote_scan(input: &[u8], patches: &[(String, bool)], deletes: &[i64]) -
     out.pop_idx.sort_unstable();
     out.add_rows.sort_unstable();
     Ok(out)
+}
+
+/// N4: what the save needs from one requested source cell.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fact {
+    /// index into the request list
+    pub req: usize,
+    /// raw s attribute (Python applies int())
+    pub style: Option<String>,
+    /// _source_cell_kind: the value kind, and the stored value for n / b / e / d
+    pub kind: Option<&'static str>,
+    pub raw: Option<String>,
+}
+
+/// The kind part of _source_cell_kind for a cell type, a formula flag and a non-empty v.
+fn value_kind(t: &[u8], has_f: bool, has_v: bool) -> Option<&'static str> {
+    match (t, has_f) {
+        (b"str", _) | (b"s" | b"inlineStr", false) => Some("s"),
+        (b"" | b"n", _) if has_v => Some("n"),
+        (b"b", _) if has_v => Some("b"),
+        (b"e", _) if has_v => Some("e"),
+        (b"d", false) if has_v => Some("d"),
+        _ => None,
+    }
+}
+
+struct FactSink<'a> {
+    input: &'a [u8],
+    // requested cells in document order (row, col, request index)
+    want: Vec<(u32, u32, usize)>,
+    next: usize,
+    found: Vec<Fact>,
+}
+
+impl FactSink<'_> {
+    fn text(&self, at: (usize, usize)) -> G<String> {
+        let raw = &self.input[at.0..at.1];
+        std::str::from_utf8(raw).map(str::to_owned).map_err(|_| NotSure("W0.utf8"))
+    }
+}
+
+impl Sink for FactSink<'_> {
+    const READ_FACTS: bool = true;
+
+    fn cell(&mut self, c: &CellInfo) -> G<()> {
+        while self.next < self.want.len() && (self.want[self.next].0, self.want[self.next].1) < (c.row, c.col) {
+            self.next += 1;
+        }
+        let req = match self.want.get(self.next) {
+            Some(&(row, col, req)) if (row, col) == (c.row, c.col) => req,
+            _ => return Ok(()),
+        };
+        // raw bytes stand for the parsed value only without references and CR
+        let style = match c.s_at {
+            Some((a, b)) if self.input[a..b].contains(&b'&') => return Err(NotSure("N4.style_reference")),
+            Some(at) => Some(self.text(at)?),
+            None => None,
+        };
+        let t = c.t_at.map_or(&b""[..], |(a, b)| &self.input[a..b]);
+        let kind = value_kind(t, c.f.is_some(), c.v_nonempty);
+        let raw = match (kind, c.v_at) {
+            (None | Some("s"), _) => None,
+            (_, Some((a, b))) if self.input[a..b].iter().any(|&x| x == b'&' || x == b'\r') => {
+                return Err(NotSure("N4.value_form"));
+            }
+            (_, Some(at)) => Some(self.text(at)?),
+            (_, None) => None,
+        };
+        self.found.push(Fact { req, style, kind, raw });
+        Ok(())
+    }
+}
+
+/// N4: style index and value kind of the requested cells, for a sheet inside G. Cells of
+/// G are canonical CELL refs in strictly increasing order, so a request that is not one
+/// matches nothing (as in the oracle) and one pass over the sorted requests is enough.
+pub fn cell_facts(input: &[u8], refs: &[String]) -> G<Vec<Fact>> {
+    let mut want: Vec<(u32, u32, usize)> = refs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| parse_cell(r.as_bytes()).map(|(col, row, _)| (row, col, i)))
+        .collect();
+    want.sort_unstable();
+    let mut sink = FactSink { input, want, next: 0, found: Vec::new() };
+    sheet_g::walk(input, &mut sink)?;
+    Ok(sink.found)
 }
 
 #[cfg(test)]
@@ -275,6 +410,40 @@ mod tests {
         }
     }
 
+    fn promote_scan(input: &[u8], patches: &[(String, bool)], deletes: &[i64]) -> G<PromoteOut> {
+        promote_decide(&promote_read(input, patches, deletes)?, patches, deletes, None)
+    }
+
+    #[test]
+    fn cell_facts_basic() {
+        let s = sheet(concat!(
+            r#"<row r="1"><c r="A1" s="3"><v>1.50</v></c><c r="B1" t="s"><v>7</v></c><c r="C1" t="e"><v>#N/A</v></c>"#,
+            r#"<c r="D1" t="n" s=""/><c r="E1" t="b"><f>X</f><v>1</v></c><c r="F1" t="d"><f>X</f><v>2</v></c></row>"#,
+            r#"<row r="3"><c r="B3" t="n"><v>&#49;</v></c><c r="C3" t="str"><f>X</f><v>&amp;</v></c></row>"#
+        ));
+        let ask = |refs: &[&str]| cell_facts(&s, &refs.iter().map(|r| r.to_string()).collect::<Vec<_>>());
+        let f = |req, style: Option<&str>, kind, raw: Option<&str>| Fact {
+            req,
+            style: style.map(str::to_owned),
+            kind,
+            raw: raw.map(str::to_owned),
+        };
+        assert_eq!(
+            ask(&["C3", "F1", "E1", "D1", "C1", "B1", "A1", "Z9", "A01", "a1", ""]).unwrap(),
+            vec![
+                f(6, Some("3"), Some("n"), Some("1.50")),
+                f(5, None, Some("s"), None),
+                f(4, None, Some("e"), Some("#N/A")),
+                f(3, Some(""), None, None),
+                f(2, None, Some("b"), Some("1")),
+                f(1, None, None, None),
+                f(0, None, Some("s"), None),
+            ]
+        );
+        assert_eq!(ask(&["B3"]), Err(NotSure("N4.value_form")));
+        assert_eq!(ask(&["A2"]).unwrap(), vec![]);
+    }
+
     #[test]
     fn promote_basic() {
         // A1 patched empty, B1 displays empty (formula with empty v) -> row 1 promoted;
@@ -295,7 +464,16 @@ mod tests {
     fn promote_shared_and_rich_strings() {
         // B1 is a shared string the scan cannot read -> the row decision is NOT_SURE
         let s = sheet(r#"<row r="1"><c r="A1"><v>x</v></c><c r="B1" t="s"><v>3</v></c></row>"#);
-        assert_eq!(promote_scan(&s, &[("A1".into(), true)], &[]), Err(NotSure("N1.sst")));
+        let p = [("A1".to_string(), true)];
+        assert_eq!(promote_scan(&s, &p, &[]), Err(NEEDS_SST));
+        // ... until the caller says which indexes are empty; any other index shows a value
+        let read = promote_read(&s, &p, &[]).unwrap();
+        assert_eq!(promote_decide(&read, &p, &[], Some(&HashSet::from([3]))).unwrap().add_rows, vec![1]);
+        assert!(promote_decide(&read, &p, &[], Some(&HashSet::from([4]))).unwrap().add_rows.is_empty());
+        // an index that is not a plain number stays NOT_SURE
+        let odd = sheet(r#"<row r="1"><c r="A1"><v>x</v></c><c r="B1" t="s"><v>03</v></c></row>"#);
+        let read = promote_read(&odd, &p, &[]).unwrap();
+        assert_eq!(promote_decide(&read, &p, &[], Some(&HashSet::from([3]))), Err(NEEDS_SST));
         // ... unless another unpatched cell already shows a value
         let s = sheet(r#"<row r="1"><c r="A1"><v>x</v></c><c r="B1" t="s"><v>3</v></c><c r="C1"><v>1</v></c></row>"#);
         let out = promote_scan(&s, &[("A1".into(), true)], &[]).unwrap();

@@ -175,15 +175,8 @@ def _note_native_save(kind, n0, expected):
                     "counters": s["counters"]} for s in scopes]})
 
 
-def _expected_style_reads(path, sheet, patches, inserts, style_src):
+def _expected_style_reads(patches, inserts, style_src):
     """저장 전 계획에서 서식 좌표가 남을 원본 수를 센다. 네이티브 집계는 참조하지 않는다."""
-    from excelmerge.xlsx_writer import _promote_empty_cols_to_delete_py
-
-    # 원본 행 자체가 없으면 서식 좌표도 없다. 원본 셀이 공백인 경우에만
-    # 행 삭제로 좌표가 사라질 수 있어 원래 Python 판정으로 확인한다.
-    if any(patches[target] == "" for target in style_src):
-        patches, _, _ = _promote_empty_cols_to_delete_py(
-            patches, set(), path, sheet, insert_rows=list(inserts.values()))
     refs = [src for target, src in style_src.items() if target in patches]
     refs.extend(src for cells in inserts.values() for _, _, src in cells if src is not None)
     # 두 파일은 단일 원본 좌표, 세 파일은 (원본 태그, 좌표)다.
@@ -510,7 +503,7 @@ def _drive(win, a, b, sha_a0, sha_b0, dialogs, errors, status, ok, timeout):
 
     # 3) Ctrl+S — B 만 바뀌어야 한다
     from excelmerge.merge_build import build_side_patches
-    styles = _expected_style_reads(b, view._current_sheet, *build_side_patches(
+    styles = _expected_style_reads(*build_side_patches(
         DIR_A2B, view._diff_matrix, view._diff_row_meta, staged, view._diff_col_meta))
     n0 = len(dialogs)
     s0, sheets_b = _scopes_now(), _worksheet_count(b)
@@ -634,7 +627,7 @@ def _drive3(win, a_src, b_src, workdir, dialogs, ok, timeout):
     from excelmerge.merge3_build import build_merge3_patches
     sheets = [s for s in view._sheets_to_write() if s[4]]
     decided = len(sheets)
-    styles = sum(_expected_style_reads(base, name, *build_merge3_patches(matrix, rows, cols, choices))
+    styles = sum(_expected_style_reads(*build_merge3_patches(matrix, rows, cols, choices))
                  for name, matrix, rows, cols, choices in sheets)
     s0, sheets_m = _scopes_now(), _worksheet_count(base)
     QMessageBox.question = staticmethod(question)

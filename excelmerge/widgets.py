@@ -37,6 +37,15 @@ from .theme import (
 # '\n' 만 검사하면 멀티라인 셀까지 단일 라인 경로로 새어 들어가 한 줄로 뭉개진다.
 _LINEBREAK_RE = re.compile("[\n\r\u2028\u2029]")
 
+# 한 줄 높이의 칸에 그릴 때 줄바꿈·탭을 대신하는 기호. 글자 **하나를 하나로** 바꿔
+# diff_char_ranges 의 글자 번호가 그대로 맞는다. 값(셀값란·복사·찾기·병합)은 바꾸지 않는다.
+_ONE_LINE = str.maketrans({"\n": "↵", "\u2028": "↵", "\u2029": "↵", "\r": "←", "\t": "⇥"})
+
+
+def one_line_text(text: str) -> str:
+    """줄바꿈·탭을 기호로 바꾼 한 줄. 바꿀 것이 없으면(대부분) 받은 문자열 그대로."""
+    return text if text.isprintable() else text.translate(_ONE_LINE)
+
 
 def draw_diagonal_hatch(painter, rect, color=HATCH_COLOR, step=6, width=1):
     """rect 안에 등간격 대각선(↗)을 그린다. clip은 이 함수가 rect로 건다.
@@ -233,11 +242,26 @@ class DiffHighlightDelegate(QStyledItemDelegate):
 
     텍스트를 QTextDocument로 그려(셀값란과 동일 방식) 여러 줄('\\n')·문자 인덱스·
     수직 정렬을 그대로 반영한다. 단일 라인 가정으로 위치를 계산하면 멀티라인 셀에서
-    강조가 엉뚱한 곳에 찍히므로, 문자 단위 배경은 QTextCharFormat으로 지정한다."""
+    강조가 엉뚱한 곳에 찍히므로, 문자 단위 배경은 QTextCharFormat으로 지정한다.
+
+    칸 높이가 두 줄이 안 되면(기본 행 높이) 줄바꿈·탭을 기호로 바꿔 **한 줄로** 그린다 —
+    여러 줄로 그리면 첫 줄만 보여 둘째 줄부터의 변경이 화면에 나타나지 않는다."""
+
+    @staticmethod
+    def _squeezed(model, r, c, option):
+        """한 줄로 바꿔 그려야 하는 칸의 글자, 아니면 None."""
+        value = model.display_text(r, c) if hasattr(model, "display_text") else ""
+        text = one_line_text(value)
+        if text is value or text == value:
+            return None
+        if _LINEBREAK_RE.search(value) and option.rect.height() >= 2 * option.fontMetrics.height():
+            return None          # 행을 늘려 두었다 — 여러 줄 그대로 보인다
+        return text
 
     def paint(self, painter, option, index):
         model = index.model()
         r, c = index.row(), index.column()
+        squeezed = self._squeezed(model, r, c, option)
         ranges = (model.diff_char_ranges(r, c)
                   if hasattr(model, "diff_char_ranges") else [])
         # 강조 구간(빨강)이 없으면 기본 델리게이트 렌더 — 빠른 경로.
@@ -254,6 +278,14 @@ class DiffHighlightDelegate(QStyledItemDelegate):
                 style.drawControl(QStyle.CE_ItemViewItem, opt, painter, widget)
                 draw_diagonal_hatch(painter, opt.rect)
                 return
+            if squeezed is not None:
+                opt = QStyleOptionViewItem(option)
+                self.initStyleOption(opt, index)
+                # 칸에 들어갈 만큼만 — 수천 자를 통째로 넘기면 줄임표를 만들려고 전부 배치한다
+                opt.text = squeezed[:opt.rect.width() // 2 + 8]
+                style = opt.widget.style() if opt.widget is not None else QApplication.style()
+                style.drawControl(QStyle.CE_ItemViewItem, opt, painter, opt.widget)
+                return
             super().paint(painter, option, index)
             return
 
@@ -262,7 +294,7 @@ class DiffHighlightDelegate(QStyledItemDelegate):
         widget = opt.widget
         style = widget.style() if widget is not None else QApplication.style()
 
-        text = opt.text
+        text = opt.text if squeezed is None else squeezed
         # 1) 텍스트 없이 배경/선택/프레임만 그린다 (기본 델리게이트와 동일한 배경/선택색).
         opt.text = ""
         style.drawControl(QStyle.CE_ItemViewItem, opt, painter, widget)
@@ -1934,10 +1966,7 @@ class ExcelTableView(QTableView):
                     text = m.display_text(r, c)
                     if not text:
                         continue
-                    if "\n" in text:
-                        tw = max(adv(line) for line in text.split("\n"))
-                    else:
-                        tw = adv(text)
+                    tw = adv(one_line_text(text))   # 기본 행 높이에서는 한 줄로 그린다
                     if tw + pad > w:
                         w = tw + pad
                         if w >= MAX_AUTO_COL_WIDTH_PX:
@@ -3290,9 +3319,14 @@ class CellEditWidget(QPlainTextEdit):
             fmt.setBackground(color)
             fmt.setForeground(CELL_DIFF_FG)   # 강조 구간 폰트도 빨강 (배경 위 가독)
             n = len(val)
+            # 문서는 CRLF 를 한 칸으로 센다 — 그 앞의 CRLF 수만큼 당기지 않으면 강조가 뒤로 밀린다
+            crlf = "\r\n" in val
             for start, end in ranges:
                 start = max(0, start)
                 end = min(n, end)
+                if crlf:
+                    start -= val.count("\r\n", 0, start)
+                    end -= val.count("\r\n", 0, end)
                 if start >= end:
                     continue
                 cur = self.textCursor()

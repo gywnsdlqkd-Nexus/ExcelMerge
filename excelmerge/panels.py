@@ -3,11 +3,12 @@ import os
 
 from PyQt5.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel,
-    QFileDialog, QShortcut, QStyle, QSplitter,
+    QFileDialog, QShortcut, QSizePolicy, QStyle, QSplitter,
 )
 from PyQt5.QtCore import Qt, pyqtSignal, QSize
 from PyQt5.QtGui import QKeySequence
 
+from .merge_notes import READ_ONLY_HINT, is_read_only
 from .theme import CELL_DIFF_HL, DROP_HIGHLIGHT_QSS, ui_font
 from .widgets import (
     AX_COL, AX_ROW, CellEditWidget, DropLineEdit, ExcelTableView, PathHistoryDropdown,
@@ -48,6 +49,19 @@ class FilePanel(QWidget):
         title.setFont(ui_font(10, bold=True))
         self.title_label = title
         header.addWidget(title)
+        # 쓰기 속성이 꺼진 파일(체크아웃 전) 표시 — 저장을 눌러 봐야 알던 것을 미리 보인다.
+        self.read_only_label = QLabel("읽기 전용")
+        self.read_only_label.setObjectName("read_only_label")
+        self.read_only_label.setFont(ui_font(9, bold=True))
+        self.read_only_label.setStyleSheet(
+            "color: #8a4b00; background: #fff1d6; border: 1px solid #e0b060;"
+            " border-radius: 3px; padding: 0px 5px;")
+        self.read_only_label.setToolTip(READ_ONLY_HINT)
+        # 테두리만큼 줄이 높아지면 한쪽만 읽기 전용일 때 좌우 표의 행이 1px 어긋난다 — 제목 높이에 맞춘다
+        self.read_only_label.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Ignored)
+        self.read_only_label.setVisible(False)
+        header.addWidget(self.read_only_label)
+        self._want_drop_hint = drop_hint
         self._drop_hint = QLabel("  엑셀/CSV/JSON/uasset 파일 또는 폴더를 여기에 끌어다 놓으세요")
         self._drop_hint.setStyleSheet("color: #888; font-size: 9pt;")
         self._drop_hint.setFont(ui_font(9))
@@ -123,6 +137,16 @@ class FilePanel(QWidget):
         copy_sc = QShortcut(QKeySequence("Ctrl+C"), self)
         copy_sc.setContext(Qt.WidgetWithChildrenShortcut)
         copy_sc.activated.connect(self._on_copy_shortcut)
+
+    def refresh_read_only(self) -> bool:
+        """지금 경로의 파일이 읽기 전용인지 다시 보고 제목 옆에 표시한다. 저장할 수 있는 형식만 —
+        비교 전용 형식(CSV·JSON·uasset)은 어차피 쓰지 않는다. 안내 글은 자리를 비켜 준다(창 최소 폭 유지)."""
+        path = self.get_path()
+        ro = (os.path.splitext(path)[1].lower() in (".xlsx", ".xlsm", ".xls")
+              and is_read_only(path))
+        self.read_only_label.setVisible(ro)
+        self._drop_hint.setVisible(self._want_drop_hint and not ro)
+        return ro
 
     def _on_table_selection_changed(self):
         if self.table._populating:

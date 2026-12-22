@@ -8,6 +8,7 @@ open_file_pair 시그널로 그 파일 쌍의 diff 탭 열기를 요청한다.
 스크롤·확장/축소·선택은 A↔B 트리가 연동된다(구조가 동일하므로 인덱스로 미러).
 """
 import os
+from collections import namedtuple
 
 from PyQt5.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QLineEdit,
@@ -15,7 +16,7 @@ from PyQt5.QtWidgets import (
     QFrame, QStyle, QShortcut, QStyledItemDelegate, QStyleOptionViewItem,
     QMenu, QMessageBox,
 )
-from PyQt5.QtCore import Qt, pyqtSignal, QSize, QItemSelectionModel
+from PyQt5.QtCore import Qt, pyqtSignal, QSize, QItemSelectionModel, QThread
 from PyQt5.QtGui import QBrush, QKeySequence
 
 from .folder_compare import (
@@ -34,6 +35,20 @@ from .compare_toolbar import build_find_box, add_legend
 _ROLE_PAIR = Qt.UserRole         # 이 항목의 (item_a, item_b) 쌍 인덱스 → self._pairs
 _ROLE_ENTRY = Qt.UserRole + 1    # 파일이면 self._entries 인덱스, 폴더/빈칸이면 -1
 _ROLE_PLACEHOLDER = Qt.UserRole + 2   # 반대쪽에만 있는 파일의 빈 칸(대각선 해치) 표시
+
+# 병합 준비 하나 — 준비할 때 화면에 보이던 파일 쌍(없는 쪽은 "")을 함께 적는다. 다시 스캔한 뒤나 복사
+# 직전에 쌍이 달라졌으면(한쪽이 없어짐 · 없던 쪽에 생김) 사용자가 고른 병합이 아니므로 복사하지 않는다.
+Staged = namedtuple("Staged", "direction path_a path_b rel_path")
+_MERGING_MSG = "폴더 병합이 끝난 뒤에 하세요 — 지금은 파일을 복사하는 중입니다."
+
+
+def _entry_key(entry) -> str:
+    """준비를 기억하는 열쇠 = 비교가 파일을 맞추는 열쇠(scan_folder 의 rel_key)와 같다."""
+    return entry.rel_path.lower()
+
+
+def _same_path(a: str, b: str) -> bool:
+    return os.path.normcase(a) == os.path.normcase(b)
 
 
 class _HatchDelegate(QStyledItemDelegate):
@@ -167,7 +182,12 @@ class FolderCompareView(QWidget):
         self._root_b = ""
         self._entries: list = []          # list[FolderEntry]
         self._pairs: list = []            # list[(item_a, item_b)]
-        self._staged_files: dict = {}     # entry_index → 'a_to_b' | 'b_to_a' (병합 준비)
+        # 병합 준비 {_entry_key: Staged}. 목록 순번으로 기억하면 다시 스캔한 사이 순번이 밀려 다른 파일을
+        # 덮어쓴다 — 스캔을 건너 살아야 하는 것은 모두 경로로 기억한다.
+        self._staged_files: dict = {}
+        self._listed_roots = None         # 지금 목록을 만든 (A, B) 폴더. 폴더를 바꿔 스캔 중이면 다르다
+        self._scan_note = ""              # 이번 스캔에서 준비를 푼 파일 안내(요약 문구에 덧붙인다)
+        self._merging = False             # 병합 실행(복사)이 도는 중
         self._merged_files: set = set()   # 병합 완료된 rel_path (연파랑 표시 + 필터 유지)
         self._diff_only = True            # 폴더 비교 기본: 변경점만 보기 ON
         self._syncing = False             # 선택/확장 미러 재귀 방지
@@ -365,7 +385,18 @@ class FolderCompareView(QWidget):
         if d:
             self._on_folder_chosen(side, d)
 
+    def _refuse_while_merging(self) -> bool:
+        """병합 실행이 도는 동안이면 이유를 알리고 True — 복사할 목록은 이미 정해졌고, 끝나면 다시
+        스캔하므로 그 사이 바꾼 준비·폴더는 화면과 실제가 어긋난다."""
+        if self._merging:
+            self.status.showMessage(_MERGING_MSG)
+        return self._merging
+
     def _on_folder_chosen(self, side: str, path: str):
+        if self._refuse_while_merging():
+            self.path_a.setText(self._root_a)
+            self.path_b.setText(self._root_b)
+            return
         self._set_side(side, path)
         self._rescan()
 
@@ -381,6 +412,8 @@ class FolderCompareView(QWidget):
 
     def _on_refresh(self):
         """새로고침 버튼 — 병합 완료 표시(연파랑)까지 초기화하고 다시 스캔."""
+        if self._refuse_while_merging():
+            return
         self._merged_files = set()
         self._rescan()
 
@@ -398,9 +431,11 @@ class FolderCompareView(QWidget):
 
     # ── 스캔 & 트리 빌드 ─────────────────────────────────────────────────────────
 
-    def _rescan(self, after=None):
-        # 스캔하면 병합 준비는 초기화(엔트리 인덱스가 바뀌므로).
-        self._staged_files = {}
+    def _rescan(self, after=None, keep_staged=False):
+        self._scan_note = ""
+        if not keep_staged and self._staged_files:
+            dropped, self._staged_files = list(self._staged_files), {}
+            self._restyle_keys(dropped)   # 스캔이 끝날 때까지 주황으로 남아 준비가 있는 듯 보이지 않게
         self._update_merge_btn()
         # 버튼 상태: 변경점만 보기는 A/B 모두 등록 시, 새로고침은 하나라도 등록 시.
         self.diff_only_btn.setEnabled(bool(self._root_a) and bool(self._root_b))
@@ -413,10 +448,14 @@ class FolderCompareView(QWidget):
         # 백그라운드 스캔 — UI가 얼지 않도록. 최신 스캔만 반영(토큰).
         self._scan_token += 1
         token = self._scan_token
+        roots = (self._root_a, self._root_b)
         self._say("폴더 비교 중…")
         self._progress(0, 0)
+        # 뷰의 자식으로 둔다 — 스캔이 겹치면 _scan_worker 가 새 워커로 바뀌는데, 앞 워커의 참조가 그것뿐이면
+        # 스레드가 끝나기 전에 파괴돼 앱이 죽었다. 자식은 finished 의 deleteLater 까지 살아 있다.
         w = FolderScanWorker(self._root_a, self._root_b)
-        w.done.connect(lambda es, t=token, cb=after: self._on_scan_done(es, t, cb))
+        w.setParent(self)
+        w.done.connect(lambda es, t=token, cb=after, rt=roots: self._on_scan_done(es, t, cb, rt))
         w.refined.connect(lambda ix, t=token: self._on_scan_refined(ix, t))
         w.progress.connect(self._on_scan_progress)
         w.refine_progress.connect(self._on_refine_progress)
@@ -462,12 +501,14 @@ class FolderCompareView(QWidget):
         self._end_progress()
         self._say(f"폴더 비교 오류: {msg}")
 
-    def _on_scan_done(self, entries, token, after=None):
+    def _on_scan_done(self, entries, token, after=None, roots=None):
         # 더 새 스캔이 시작됐으면(낡은 결과) 무시 — 낡은 after 콜백도 폐기.
         if token != self._scan_token:
             return
         self._end_progress()
         self._entries = entries
+        self._listed_roots = roots or (self._root_a, self._root_b)
+        self._drop_changed_staged()
         self._set_nav_enabled(bool(self._entries))
         self._populate_trees()
         self._say(self._scan_summary_message())
@@ -478,7 +519,33 @@ class FolderCompareView(QWidget):
     def _scan_summary_message(self) -> str:
         c = summarize(self._entries)
         return (f"폴더 비교 — 동일 {c[SAME]} · 변경 {c[MODIFIED]} · "
-                f"A만 {c[ONLY_A]} · B만 {c[ONLY_B]}  (총 {len(self._entries)}개 파일)")
+                f"A만 {c[ONLY_A]} · B만 {c[ONLY_B]}  (총 {len(self._entries)}개 파일)"
+                + self._scan_note)
+
+    def _drop_changed_staged(self):
+        """새 목록에 준비 당시의 파일 쌍이 그대로 없는 준비를 푼다. 스캔 중에 건 준비도 여기서 거른다.
+
+        값이 같아진(동일) 파일의 준비는 둔다 — 복사해도 내용이 그대로고, 파일 탭에서 저장할 때마다
+        준비가 풀리면 안 된다. 병합이 도는 중에 온 결과로는 거르지 않는다(새로 복사되는 파일이 '생긴
+        파일'로 보인다) — 끝나면 다시 스캔한다."""
+        if self._merging:
+            return
+        by_key = {_entry_key(e): e for e in self._entries}
+        gone = []
+        for key, st in list(self._staged_files.items()):
+            e = by_key.get(key)
+            if e is None or not (_same_path(e.path_a, st.path_a)
+                                 and _same_path(e.path_b, st.path_b)):
+                del self._staged_files[key]
+                gone.append(st.rel_path)
+        if gone:
+            self._scan_note = (f"  | ⚠ 준비한 뒤 없어지거나 새로 생긴 파일 {len(gone)}개의 병합 준비를 "
+                               f"풀었습니다: {self._names(gone)}")
+        self._update_merge_btn()
+
+    @staticmethod
+    def _names(rels, limit=3) -> str:
+        return ", ".join(rels[:limit]) + (" …" if len(rels) > limit else "")
 
     def _on_scan_refined(self, indices, token):
         """2단계 결과 반영 — 바이트만 다르고 값은 같은 항목을 MODIFIED → SAME 으로 정정.
@@ -517,12 +584,18 @@ class FolderCompareView(QWidget):
             self._syncing = False
         # 병합 준비(주황)는 상태색으로 다시 칠하면 사라진다 — 준비는 살아 있는데 안 보여, 병합을 누르면
         # 보이지 않는 파일까지 덮어썼다(검수 보완 F2: 파일 탭 저장 뒤 다시 판정의 2단계가 트리를 다시 그림).
-        if self._staged_files:
-            pair_of = {ia.data(0, _ROLE_ENTRY): (ia, ib) for ia, ib in self._pairs}
-            for e in list(self._staged_files):
-                if e in pair_of and 0 <= e < len(self._entries):
-                    self._restyle_entry(e, pair_of[e])
+        self._restyle_keys(self._staged_files)
         self._apply_filter()
+
+    def _restyle_keys(self, keys):
+        """경로 열쇠들의 행을 지금 준비 상태대로 다시 칠한다."""
+        keys = set(keys)
+        if not keys:
+            return
+        for ia, ib in self._pairs:
+            e = ia.data(0, _ROLE_ENTRY)
+            if e >= 0 and _entry_key(self._entries[e]) in keys:
+                self._restyle_entry(e, (ia, ib))
 
     def _add_children(self, node: _Node, parent_a, parent_b):
         for child in node.children.values():
@@ -579,7 +652,7 @@ class FolderCompareView(QWidget):
                 # '폴더로 병합'이 통째로 덮어썼다(검수 보완 2회차 F2).
                 hide = (self._diff_only and e.status == SAME
                         and e.rel_path not in self._merged_files
-                        and eidx not in self._staged_files)
+                        and _entry_key(e) not in self._staged_files)
                 ia.setHidden(hide)
                 ib.setHidden(hide)
         # 보이는 파일이 하나도 없는 폴더 노드는 숨김(양쪽 동일 구조라 각각 계산해도 일치).
@@ -800,13 +873,14 @@ class FolderCompareView(QWidget):
         if clicked is not None and clicked >= 0 and clicked not in eidxs:
             eidxs = [clicked]
         eidxs = [e for e in eidxs if e is not None and e >= 0]
-        if not eidxs:
+        if not eidxs or self._refuse_while_merging():
             return
         # 방향 유효성: A→B는 모든 대상이 A에 존재해야, B→A는 B에 존재해야.
         can_a2b = all(self._entries[e].path_a for e in eidxs)
         can_b2a = all(self._entries[e].path_b for e in eidxs)
-        all_staged = all(e in self._staged_files for e in eidxs)
-        has_staged = any(e in self._staged_files for e in eidxs)
+        keys = [_entry_key(self._entries[e]) for e in eidxs]
+        all_staged = all(k in self._staged_files for k in keys)
+        has_staged = any(k in self._staged_files for k in keys)
         menu = QMenu(self)
         menu.setStyleSheet(MENU_QSS)
         if all_staged:
@@ -822,6 +896,9 @@ class FolderCompareView(QWidget):
         chosen = menu.exec_(tree.viewport().mapToGlobal(pos))
         if chosen is None:
             return
+        # 메뉴가 떠 있는 동안에도 스캔이 끝나 목록이 바뀔 수 있다 — 고른 파일을 경로로 다시 찾는다
+        now = {_entry_key(e): i for i, e in enumerate(self._entries)}
+        eidxs = [now[k] for k in keys if k in now]
         if chosen is act_a2b:
             self._stage_files(eidxs, DIR_A2B)
         elif chosen is act_b2a:
@@ -830,12 +907,19 @@ class FolderCompareView(QWidget):
             self._unstage_files(eidxs)
 
     def _stage_files(self, eidxs, direction: str):
+        if self._refuse_while_merging():
+            return
+        if self._listed_roots != (self._root_a, self._root_b):
+            # 폴더를 바꿨는데 화면은 아직 앞 폴더의 목록이다
+            self.status.showMessage("바꾼 폴더의 목록을 읽은 뒤에 병합 준비하세요.")
+            return
         for e in eidxs:
             entry = self._entries[e]
             src = entry.path_a if direction == DIR_A2B else entry.path_b
             if not src:
                 continue   # 해당 방향 소스 없음 — 건너뜀
-            self._staged_files[e] = direction
+            self._staged_files[_entry_key(entry)] = Staged(
+                direction, entry.path_a, entry.path_b, entry.rel_path)
             self._restyle_entry(e)
         # 선택 해제 — 파란 선택색이 주황 준비색을 가리지 않도록(셀/파일 병합 준비와 동일).
         self._syncing = True
@@ -849,9 +933,10 @@ class FolderCompareView(QWidget):
             f"병합 준비 — {len(self._staged_files)}개 파일 대기 중  | '병합 실행'으로 복사")
 
     def _unstage_files(self, eidxs):
+        if self._refuse_while_merging():
+            return
         for e in eidxs:
-            if e in self._staged_files:
-                del self._staged_files[e]
+            if self._staged_files.pop(_entry_key(self._entries[e]), None) is not None:
                 self._restyle_entry(e)
         self._update_merge_btn()
 
@@ -861,8 +946,9 @@ class FolderCompareView(QWidget):
             return
         ia, ib = pair
         entry = self._entries[eidx]
-        if eidx in self._staged_files:
-            arrow = "A → B" if self._staged_files[eidx] == DIR_A2B else "B → A"
+        staged = self._staged_files.get(_entry_key(entry))
+        if staged is not None:
+            arrow = "A → B" if staged.direction == DIR_A2B else "B → A"
             # 반대쪽(비어 있던) 패널에도 파일명을 노출 — 무엇이 복사될지 보이도록.
             for it in (ia, ib):
                 it.setText(0, entry.name)
@@ -875,54 +961,81 @@ class FolderCompareView(QWidget):
 
     def _update_merge_btn(self):
         # A 폴더로 병합 = b_to_a 준비분 / B 폴더로 병합 = a_to_b 준비분.
-        has_to_a = any(d == DIR_B2A for d in self._staged_files.values())
-        has_to_b = any(d == DIR_A2B for d in self._staged_files.values())
-        self.merge_btn_a.setEnabled(has_to_a)
-        self.merge_btn_b.setEnabled(has_to_b)
+        want = {st.direction for st in self._staged_files.values()}
+        self.merge_btn_a.setEnabled(DIR_B2A in want and not self._merging)
+        self.merge_btn_b.setEnabled(DIR_A2B in want and not self._merging)
+
+    def _merge_plan(self, direction: str):
+        """이 방향 준비분의 (복사 목록 [(src, dst, rel)], 파일 쌍이 준비 당시와 달라진 rel 목록).
+        목록이 아니라 **디스크**를 다시 본다 — 스캔한 뒤에 바뀌었을 수 있다."""
+        pairs, changed = [], []
+        for st in self._staged_files.values():
+            if st.direction != direction:
+                continue
+            rel = st.rel_path.replace("/", os.sep)
+            path_a = st.path_a or os.path.join(self._root_a, rel)
+            path_b = st.path_b or os.path.join(self._root_b, rel)
+            if (os.path.isfile(path_a) != bool(st.path_a)
+                    or os.path.isfile(path_b) != bool(st.path_b)):
+                changed.append(st.rel_path)
+                continue
+            src, dst = (path_a, path_b) if direction == DIR_A2B else (path_b, path_a)
+            pairs.append((src, dst, st.rel_path))
+        return pairs, changed
 
     def _merge_execute(self, side: str):
         """side='a'면 B→A(b_to_a) 준비분을, 'b'면 A→B(a_to_b) 준비분을 복사.
         실제 복사는 FolderMergeWorker(백그라운드)에서 — UI 프리즈 방지."""
+        if self._refuse_while_merging():
+            return
         target_dir = DIR_B2A if side == "a" else DIR_A2B
-        items = [(e, d) for e, d in self._staged_files.items() if d == target_dir]
-        if not items:
+        pairs, changed = self._merge_plan(target_dir)
+        if changed:
+            self._refuse_changed_plan(changed)
+            return
+        if not pairs:
             return
         dest = "A" if side == "a" else "B"
         if QMessageBox.question(
                 self, "병합 실행",
-                f"준비된 {len(items)}개 파일을 {dest} 폴더로 복사(덮어쓰기)합니다.\n"
+                f"준비된 {len(pairs)}개 파일을 {dest} 폴더로 복사(덮어쓰기)합니다.\n"
                 f"계속하시겠습니까?") != QMessageBox.Yes:
             return
-        # 이번에 실행하지 않는 반대 방향 준비분은 스캔 후 rel_path로 재적용.
-        remaining = {self._entries[e].rel_path: d
-                     for e, d in self._staged_files.items() if d != target_dir}
-        # 복사 목록을 UI 스레드에서 미리 해결(스레드 밖으로 FolderEntry 접근 금지).
-        pairs = []
-        for eidx, direction in items:
-            entry = self._entries[eidx]
-            rel = entry.rel_path.replace("/", os.sep)
-            if direction == DIR_A2B:
-                src, dst = entry.path_a, os.path.join(self._root_b, rel)
-            else:
-                src, dst = entry.path_b, os.path.join(self._root_a, rel)
-            pairs.append((src, dst, entry.rel_path))
+        # 묻는 동안 스캔이 끝나거나 파일이 바뀌었으면 대답한 것과 다른 목록이다
+        now, changed = self._merge_plan(target_dir)
+        if changed or now != pairs:
+            seen = {rel for _s, _d, rel in now}
+            self._refuse_changed_plan(changed or [p[2] for p in pairs if p[2] not in seen])
+            return
 
-        self.merge_btn_a.setEnabled(False)
-        self.merge_btn_b.setEnabled(False)
+        self._merging = True
+        self._update_merge_btn()
         self._say(f"병합 중… ({dest} 폴더)")
         self._progress(0, 0)
 
         w = FolderMergeWorker(pairs)
+        w.setParent(self)
         w.progress.connect(self._progress)
-        w.done.connect(lambda d, f, m, dest=dest, rem=remaining:
-                       self._on_merge_done(d, f, m, dest, rem))
+        w.done.connect(lambda d, f, m, dest=dest, rels=[p[2] for p in pairs]:
+                       self._on_merge_done(d, f, m, dest, rels))
         w.error.connect(self._on_merge_error)
         w.finished.connect(w.deleteLater)
         self._merge_worker = w
         w.start()
 
-    def _on_merge_done(self, done, fails, merged_rels, dest, remaining):
+    def _refuse_changed_plan(self, rels):
+        QMessageBox.warning(
+            self, "병합 실행",
+            f"준비한 뒤 파일이 없어지거나 새로 생겨 복사하지 않았습니다({len(rels)}개).\n"
+            + "\n".join(rels[:10])
+            + "\n\n목록을 다시 읽습니다. 남은 준비를 확인한 뒤 다시 실행하세요.")
+        self.rescan_keep_staged()
+
+    def _on_merge_done(self, done, fails, merged_rels, dest, rels):
+        self._merging = False
         self._end_progress()
+        for rel in rels:                         # 실행한 준비는 끝났다. 반대 방향 준비는 남는다
+            self._staged_files.pop(rel.lower(), None)
         self._merged_files.update(merged_rels)   # 연파랑 '병합' 표시 유지
         root = self._root_a if dest == "A" else self._root_b
         written = [os.path.join(root, rel.replace("/", os.sep)) for rel in merged_rels]
@@ -932,26 +1045,18 @@ class FolderCompareView(QWidget):
             self.files_written.emit(written)
 
         def _after():
-            # 재스캔(비동기) 완료 후 실행: 남은 반대 방향 준비분을 새 엔트리 인덱스로 복원.
-            if remaining:
-                idx_of = {e.rel_path: i for i, e in enumerate(self._entries)}
-                for rel, d in remaining.items():
-                    i = idx_of.get(rel)
-                    if i is not None:
-                        self._staged_files[i] = d
-                        self._restyle_entry(i)
-                self._apply_filter()       # 준비를 되살렸으니 다시 거른다(숨은 준비 파일 방지)
-                self._update_merge_btn()
-            if fails:
-                QMessageBox.warning(
-                    self, "병합 일부 실패",
-                    f"{done}개 복사됨.\n실패 {len(fails)}개:\n" + "\n".join(fails[:10]))
-            else:
-                self._say(f"병합 완료 — {done}개 파일 복사됨 ({dest} 폴더)")
+            if not fails:
+                self._say(f"병합 완료 — {done}개 파일 복사됨 ({dest} 폴더)" + self._scan_note)
 
-        self._rescan(after=_after)   # 상태 갱신(복사된 파일은 동일로) — _staged_files 초기화됨
+        self._rescan(after=_after, keep_staged=True)   # 상태 갱신(복사된 파일은 동일로)
+        if fails:
+            # after 에 맡기지 않는다 — 스캔이 겹치면 낡은 after 는 버려져 실패를 알리지 못한다
+            QMessageBox.warning(
+                self, "병합 일부 실패",
+                f"{done}개 복사됨.\n실패 {len(fails)}개:\n" + "\n".join(fails[:10]))
 
     def _on_merge_error(self, msg: str):
+        self._merging = False
         self._end_progress()
         self._update_merge_btn()
         self._say(f"병합 오류: {msg}")
@@ -993,46 +1098,20 @@ class FolderCompareView(QWidget):
             self._say(held)
 
     def rescan_keep_staged(self):
-        """다시 스캔하되 파일 병합 준비(주황)와 병합 표시(연파랑)는 그대로 둔다(경로 기준으로 되살린다).
+        """다시 스캔하되 파일 병합 준비(주황)와 병합 표시(연파랑)는 그대로 둔다. 겹쳐 불러도 준비는 그대로다.
         폴더 병합이 도는 중이면 하지 않는다 — 끝나면 어차피 다시 스캔한다."""
-        w = self._merge_worker
-        try:
-            if w is not None and w.isRunning():
-                return
-        except RuntimeError:
-            pass
-        keep = {self._entries[e].rel_path: d for e, d in self._staged_files.items()
-                if 0 <= e < len(self._entries)}
-
-        def _after():
-            if keep:
-                idx_of = {e.rel_path: i for i, e in enumerate(self._entries)}
-                for rel, d in keep.items():
-                    i = idx_of.get(rel)
-                    if i is not None:
-                        self._staged_files[i] = d
-                        self._restyle_entry(i)
-                # 1단계가 바로 '동일'로 낸 파일은 준비 없이 거른 트리에서 이미 숨었다 — 준비를 되살린
-                # 뒤 다시 걸러야 보인다(파일 탭 저장으로 바이트까지 같아진 경우, 검수 보완 3회차 F2).
-                self._apply_filter()
-                self._update_merge_btn()
-
-        self._rescan(after=_after)
+        if not self._merging:
+            self._rescan(keep_staged=True)
 
     # ── MainWindow 공개 API ─────────────────────────────────────────────────────
 
     def shutdown(self):
         """탭/앱 종료 시 실행 중 워커를 안전하게 정리(QThread 파괴 크래시 방지).
-        취소 미지원 — 스캔/병합이 끝날 때까지 대기한다. 특히 병합은 파일을 쓰는 중이므로
-        중단하지 않고 완주시킨다(저장 워커와 동일 원칙)."""
-        for w in (self._scan_worker, self._merge_worker):
-            if w is not None:
-                try:
-                    w.blockSignals(True)
-                    if w.isRunning():
-                        w.wait()
-                except RuntimeError:
-                    pass
+        취소 미지원 — 겹친 스캔까지 모든 스캔/병합이 끝날 때까지 대기한다. 특히 병합은 파일을 쓰는
+        중이므로 중단하지 않고 완주시킨다(저장 워커와 동일 원칙)."""
+        for w in self.findChildren(QThread):
+            w.blockSignals(True)
+            w.wait()
 
     def folder_a(self) -> str:
         return self._root_a
@@ -1041,6 +1120,8 @@ class FolderCompareView(QWidget):
         return self._root_b
 
     def set_folders(self, path_a: str = "", path_b: str = ""):
+        if self._refuse_while_merging():
+            return
         if path_a:
             self._set_side("a", path_a)
         if path_b:

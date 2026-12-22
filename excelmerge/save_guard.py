@@ -11,6 +11,8 @@
 """
 from PyQt5.QtWidgets import QMessageBox
 
+from .merge_notes import duplicates_text
+
 # Excel 의 계산 방식은 통합문서가 아니라 **Excel 전체**에 걸린다 — 처음 연 통합문서의 방식을 따른다. 수동 계산
 # 통합문서(44차에 37개)를 먼저 열어 둔 Excel 에서는 fullCalcOnLoad 를 둔 자동 계산 저장본도 다시 계산되지 않는다
 # (숨은 Excel 실측). 그래서 '열 때 다시 계산됩니다' 만 쓰면 사실과 다른 경우가 있다 — 그 경우와 F9 를 함께
@@ -54,6 +56,16 @@ def ref_breaks_text(breaks) -> str:
 
 def ask_ref_breaks(parent, breaks) -> bool:
     ans = QMessageBox.question(parent, "수식이 깨집니다", ref_breaks_text(breaks),
+                               QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+    return ans == QMessageBox.Yes
+
+
+def ask_duplicates(parent, found) -> bool:
+    """found = [(시트, [Duplicate])] — 비어 있으면 묻지 않고 True. 저장 워커를 띄우기 전에 부른다."""
+    found = [(sheet, dups) for sheet, dups in found if dups]
+    if not found:
+        return True
+    ans = QMessageBox.question(parent, "겹치는 ID 가 생깁니다", duplicates_text(found),
                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
     return ans == QMessageBox.Yes
 

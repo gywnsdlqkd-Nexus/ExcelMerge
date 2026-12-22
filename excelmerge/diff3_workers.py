@@ -10,10 +10,12 @@ import time
 
 from PyQt5.QtCore import QThread, pyqtSignal
 
+from .colref import column_index_from_string
 from .diff3_engine import compute_diff3, conflict_masks, count_dropped3
 from .diff_engine import count_changed_masked, keep_mask, row_change_masks
-from .loaders import load_values_any
-from .merge3_build import build_merge3_patches
+from .loaders import load_formula_flags_any, load_values_any
+from .merge3_build import build_merge3_patches, deleted_rows3
+from .merge_notes import layout3, merge_effects, misplaced_new_rows
 from .xlsx_writer import (RefBreaksError, _is_file_locked, _promote_empty_cols_to_delete,
                           _write_patches_to_file)
 from . import native, native_read
@@ -141,6 +143,30 @@ class Sheet3DiffWorker(QThread):
             log.info(scope.finish())
 
 
+class Formula3Worker(QThread):
+    """받는 파일이 될 수 있는 파일들의 수식 칸 좌표 — 병합 준비가 수식을 값으로 덮는지 미리 세는 데 쓴다."""
+    done = pyqtSignal(object)            # {역할: {(행, 열)}}
+
+    def __init__(self, paths: dict, sheet_name):
+        super().__init__()
+        self.paths = dict(paths)
+        self.sheet_name = sheet_name
+
+    def run(self):
+        self.done.emit({role: load_formula_flags_any(p, self.sheet_name)
+                        for role, p in self.paths.items()})
+
+
+def _count_filled(letters, matrix, col_meta) -> int:
+    """지운 열 가운데 가운데 원본에 값이 있던 열 수 — 서식만 있던 빈 열은 사용자에게 지워진 것이 아니다."""
+    if not letters:
+        return 0
+    cols = {column_index_from_string(x) - 1 for x in letters}
+    return sum(1 for c in range(len(matrix[0]) if matrix else 0)
+               if (col_meta[c][1] if col_meta else c) in cols
+               and any(row[c][2] != "" for row in matrix))
+
+
 def write_merge3(template: str, out_path: str, sheets: list, sources: dict, *,
                  allow_ref_breaks: bool = True, info: dict | None = None) -> int:
     """결과 = 가운데 원본(template) + 모든 시트의 결정. 쓴 칸·행 수를 돌려준다.
@@ -155,9 +181,12 @@ def write_merge3(template: str, out_path: str, sheets: list, sources: dict, *,
 
     allow_ref_breaks=False 면 모든 시트를 쓴 뒤 행 삭제로 새로 #REF! 가 된 수식을 모아
     RefBreaksError 로 알리고 결과 파일은 바꾸지 않는다(한 번에 묻도록 시트마다 멈추지 않는다).
-    info 를 주면 {"recalc", "manual_calc", "ref_breaks"} 를 채운다(_write_patches_to_file).
+    info 를 주면 {"recalc", "manual_calc", "ref_breaks"} 를 채운다(_write_patches_to_file). "counts" 는 결과가
+    원본과 달라진 것의 합계(모든 시트) — 저장 완료 창이 이 숫자를 그대로 보인다.
     """
     info = {} if info is None else info
+    counts = dict.fromkeys(("cells", "new_rows", "del_rows", "del_cols",
+                            "formulas", "blanks", "tail"), 0)
     target = out_path
     if _is_file_locked(target):
         raise PermissionError(f"파일을 저장할 수 없습니다.\n{target}")
@@ -172,11 +201,15 @@ def write_merge3(template: str, out_path: str, sheets: list, sources: dict, *,
         for name, matrix, row_meta, col_meta, decisions in sheets:
             if not decisions:
                 continue
+            # 지운 행은 행 번호로 바로 넘긴다 — 빈 행 승격에 맡기지 않는다(merge_build.deleted_rows)
+            gone = deleted_rows3(matrix, row_meta, decisions)
             patches, inserts, style_src = build_merge3_patches(
-                matrix, row_meta, col_meta, decisions)
+                matrix, row_meta, col_meta,
+                {k: d for k, d in decisions.items() if k[0] not in gone})
             insert_list = list(inserts.values())
             patches, delete_rows, del_cols = _promote_empty_cols_to_delete(
-                patches, set(), stage, name, insert_rows=insert_list, native_scope=scope)
+                patches, set(gone.values()), stage, name, insert_rows=insert_list,
+                promote_rows=False, native_scope=scope)
             style_src = {k: v for k, v in style_src.items() if k in patches}
             if patches or insert_list or delete_rows or del_cols:
                 src = {tag: (p, name) for tag, p in sources.items() if p}
@@ -184,9 +217,19 @@ def write_merge3(template: str, out_path: str, sheets: list, sources: dict, *,
                                        name, src, None, style_src, native_scope=scope,
                                        info=info)
             total += len(patches) + len(insert_list) + len(delete_rows)
+            eff = merge_effects(matrix, row_meta, col_meta, decisions, layout3(),
+                                load_formula_flags_any(template, name) if patches else None)
+            for key, n in (("cells", len(patches)), ("new_rows", len(insert_list)),
+                           ("del_rows", len(delete_rows)), ("del_cols", _count_filled(del_cols, matrix, col_meta)),
+                           ("formulas", eff.formulas or 0), ("blanks", eff.blanks),
+                           ("tail", misplaced_new_rows(
+                               row_meta, {k: d for k, d in decisions.items() if k[0] in inserts},
+                               layout3()))):
+                counts[key] += n
         if info.get("ref_breaks") and not allow_ref_breaks:
             raise RefBreaksError(info["ref_breaks"])
         os.replace(stage, target)
+        info["counts"] = counts
     except Exception:
         if os.path.exists(stage):
             os.remove(stage)
@@ -209,6 +252,7 @@ class Merge3Worker(QThread):
         self.allow_ref_breaks = allow_ref_breaks
         self.recalc = False
         self.manual_calc = False
+        self.counts = None               # 결과에 실제로 들어간 것(write_merge3 의 counts)
 
     def run(self):
         try:
@@ -216,6 +260,7 @@ class Merge3Worker(QThread):
             n = write_merge3(*self.args, allow_ref_breaks=self.allow_ref_breaks, info=info)
             self.recalc = bool(info.get("recalc"))
             self.manual_calc = bool(info.get("manual_calc"))
+            self.counts = info.get("counts")
             self.done.emit(n)
         except RefBreaksError as e:
             self.ref_breaks.emit(e.breaks)

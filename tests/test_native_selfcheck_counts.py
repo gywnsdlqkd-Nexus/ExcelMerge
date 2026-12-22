@@ -111,16 +111,15 @@ def test_selfcheck_mixed_style_sources(mode, tmp_path):
     assert styles["attempts"] == styles["completions"] == 3
 
 
-def test_expected_style_reads_after_promotion(tmp_path):
+def test_expected_style_reads():
     from excelmerge.selfcheck import _expected_style_reads
-    path = _book(tmp_path / "base.xlsx", {"Data": [H, ["alone"], ["keep", "old"]]})
-    # A2가 비면 행이 사라져 왼쪽 원본 서식은 불필요하다. B3은 같은 행에 키가 남는다.
+    # 빈칸으로 덮는 칸도 행이 남으므로(빈 행 승격 없음) 원본 서식을 읽는다.
     patches = {"A2": "", "B3": ""}
     refs = {"A2": ("left", "A2"), "B3": ("right", "B3")}
-    assert _expected_style_reads(path, "Data", patches, {}, refs) == 1
+    assert _expected_style_reads(patches, {}, refs) == 2
     inserts = {3: [(0, "x", ("left", "A4")), (1, "y", ("left", "B4"))]}
-    assert _expected_style_reads(path, "Data", patches, inserts, refs) == 2
-    assert _expected_style_reads(path, "Data", {"A2": ""}, {}, {"A2": "A2"}) == 0
+    assert _expected_style_reads(patches, inserts, refs) == 2
+    assert _expected_style_reads({"A2": ""}, {}, {"A2": "A2"}) == 1
 
 
 @pytest.mark.parametrize("mode", ["required", "strict"])
