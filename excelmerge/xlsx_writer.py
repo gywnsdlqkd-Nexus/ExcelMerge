@@ -10,7 +10,7 @@ from collections import defaultdict
 from lxml import etree
 from .colref import get_column_letter, column_index_from_string
 
-from . import native, ooxml
+from . import native, ooxml, row_shift
 from .logutil import log
 
 
@@ -851,7 +851,8 @@ def _write_patches_to_file(
     info               : 주면 {"recalc": 통합문서에 수식이 있어 열 때 다시 계산하게 했나,
                          "ref_breaks": [새 #REF! 수식]} 를 채운다(3파일은 시트마다 누적).
 
-    행을 지우면 **다른 시트**의 수식 중 이 시트를 이름으로 가리키는 것('Data'!A5 · Data!A5)과
+    행을 지우면 그 시트의 병합 칸·조건부 서식·유효성·링크·필터·메모·그림·표도 함께 당긴다(row_shift).
+    행을 지우면 **다른 시트**의 수식·조건부 서식·유효성 중 이 시트를 이름으로 가리키는 것('Data'!A5 · Data!A5)과
     통합문서 이름 정의(definedNames)도 Excel 처럼 고친다. 통합문서에 수식이 있으면
     workbook.xml 의 calcPr 에 fullCalcOnLoad="1" 을 둔다 — 값을 바꾸면 수식 캐시(<v>)가 낡는데
     calcChain 을 빼는 것만으로는 Excel 이 다시 계산하지 않아 옛 결과가 보였다.
@@ -910,6 +911,16 @@ def _write_patches_to_file(
                 sheets=sheets,
             )}
             deleted = tinfo.get("deleted") or set()
+            shifted = tinfo.get("shifted") or {}
+            if deleted:
+                # 이 시트의 메모·그림·표 부품도 같은 행 삭제에 맞춘다.
+                parts, gone, new_sheet = row_shift.shift_related(
+                    zin, sheet_path, replaced[sheet_path], deleted,
+                    tinfo["heights"], shifted.get("controls") or {})
+                replaced.update(parts)
+                dropped |= gone
+                if new_sheet is not None:
+                    replaced[sheet_path] = new_sheet
             breaks = list(tinfo.get("breaks") or [])
             has_formula = bool(tinfo.get("has_formula")) or (
                 "has_formula" not in tinfo and _has_formula_bytes(replaced[sheet_path]))
@@ -924,11 +935,18 @@ def _write_patches_to_file(
                 if deleted and self_sheet:
                     new = _rewrite_other_sheet(odata, deleted, self_sheet, breaks, other_name,
                                                sheets=sheets)
+                    rules = row_shift.rewrite_other_rules(
+                        odata if new is None else new, deleted, self_sheet, sheets)
+                    new = new if rules is None else rules
                     if new is not None:
                         replaced[part] = new
             wb_part = "xl/workbook.xml"
             if wb_part in names_in_zip and ((deleted and self_sheet) or has_formula):
-                new = _rewrite_workbook_xml(zin.read(wb_part),
+                wb_xml = zin.read(wb_part)
+                if shifted.get("filter_removed") and self_sheet:
+                    wb_xml = row_shift.drop_filter_name(wb_xml, self_sheet)
+                    replaced[wb_part] = wb_xml
+                new = _rewrite_workbook_xml(wb_xml,
                                             deleted if self_sheet else set(),
                                             self_sheet, breaks, has_formula, sheets=sheets)
                 if new is not None:
@@ -1874,7 +1892,9 @@ _F_A1 = r"\$?[A-Za-z]{1,3}\$?\d+"
 _F_ROW = r"\$?\d+"
 _F_TOKEN = re.compile(
     rf"(?P<prefix>{_F_PREFIX})?"
-    rf"(?P<ref>{_F_A1}:{_F_A1}|{_F_A1}|{_F_ROW}:{_F_ROW})")
+    rf"(?P<ref>{_F_A1}:{_F_A1}|{_F_A1}|{_F_ROW}:{_F_ROW})(?![\w.(\[])")
+# 끝의 부정 전방탐색: LOG10( · DEC2BIN( · 표2_[열] 처럼 좌표로 시작하는 함수·이름은 참조가 아니다. 없을 때는
+# 3행을 지우면 LOG10(A5) 가 LOG9(A4) 가 돼 Excel 에서 #REF! 로 보였다.
 _F_A1_PARTS = re.compile(r"^(\$?)([A-Za-z]{1,3})(\$?)(\d+)$")
 _F_ROW_PARTS = re.compile(r"^(\$?)(\d+)$")
 REF_ERROR = "#REF!"
@@ -2087,6 +2107,22 @@ def _formula_tokens(formula: str, sheets=None):
                 yield ("ref", m.group("prefix"), m.group("ref"))
                 i = m.end()
                 continue
+        if ch == "[":
+            # 표 참조의 열 이름(표1[U2])은 좌표처럼 생겨도 글자다 — 짝이 맞는 ']' 까지 통째로 넘긴다.
+            depth, j = 0, i
+            while j < n:
+                if formula[j] == "'":             # 열 이름 속 [ ] ' 앞에 붙는 표시
+                    j += 1
+                elif formula[j] == "[":
+                    depth += 1
+                elif formula[j] == "]":
+                    depth -= 1
+                    if not depth:
+                        break
+                j += 1
+            buf.append(formula[i:j + 1])
+            i = j + 1
+            continue
         buf.append(ch)
         i += 1
     if buf:
@@ -2657,6 +2693,8 @@ def _patch_sheet_xml(
     # 공유 수식 그룹은 **건드리기 전에** 잡아 둔다 — 주인을 덮어쓰거나 그 행을 지우고
     # 나면 수식 본문을 되살릴 방법이 없다.
     shared = _shared_groups(sheetdata)
+    heights = row_shift.Heights(tree, sheetdata) if delete_row_nums else None
+    old_last = max(row_map, default=0)
     deleted = _delete_rows(sheetdata, row_map, delete_row_nums)
     _apply_patches(sheetdata, existing, row_map, patches, patch_styles, patch_kinds)
     # 당기기를 **삽입보다 먼저** 한다. _append_rows 는 살아남은 마지막 행 다음에
@@ -2677,7 +2715,14 @@ def _patch_sheet_xml(
         sheetdata, deleted, self_sheet,
         {c: o for g in shared.values() for c, o in g["cells"]},
         breaks=breaks, sheet_label=self_sheet, sheets=sheets)
+    # 셀 밖에서 행을 가리키는 것(병합 칸·조건부 서식·유효성·링크·필터…)도 Excel 처럼 함께 당긴다.
+    shifted = (row_shift.shift_sheet(tree, sheetdata, deleted, self_sheet, sheets, heights, old_last)
+               if deleted else {})
+    row_shift.set_dimension(tree, sheetdata,
+                            bool(deleted or insert_rows or delete_col_letters))
     if out is not None:
+        out["heights"] = heights
+        out["shifted"] = shifted
         out["deleted"] = set(deleted)
         out["breaks"] = breaks
         out["has_formula"] = next(sheetdata.iter(_TAG_F), None) is not None
