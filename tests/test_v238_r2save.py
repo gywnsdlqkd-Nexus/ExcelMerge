@@ -201,7 +201,7 @@ def test_swapped_headers_are_fine(tmp_path):
 def test_a_header_excel_cannot_open_is_refused(tmp_path, patches, cols, word):
     p = _table(tmp_path / "r.xlsx")
     before = hashlib.sha256(open(p, "rb").read()).hexdigest()
-    with pytest.raises(rs.TableHeaderError, match=word) as e:
+    with pytest.raises(rs.TableEditError, match=word) as e:
         _save(p, patches, cols=cols)
     assert "표1" in str(e.value) and "병합 준비에서 빼고" in str(e.value)
     assert hashlib.sha256(open(p, "rb").read()).hexdigest() == before
@@ -304,3 +304,46 @@ def test_the_check_still_catches_a_wrong_value_there(tmp_path, monkeypatch):
     monkeypatch.setattr(xw, "_set_cell_value", lambda el, v, src=None: real(el, v + "!", src))
     with pytest.raises(ValueError, match="저장 검증 실패"):
         _save(p, {"A2": "바뀐 글"})
+
+
+# ── 표의 데이터가 모두 지워질 때 (재검증 save-01 · 02 · 06) ─────────────────────
+
+def test_a_totals_row_does_not_become_the_only_data_row(tmp_path):
+    """요약 행 자리에 새 행이 들어가 Excel 이 열지 못하는 파일이 됐다 — 쓰지 않고 이유를 알린다."""
+    p = _table(tmp_path / "t.xlsx", attrs='totalsRowCount="1"')
+    before = open(p, "rb").read()
+    with pytest.raises(rs.TableEditError, match="요약 행"):
+        xw._write_patches_to_file(p, {}, NEW, set(range(2, 8)), set(), "Data")
+    assert open(p, "rb").read() == before
+
+
+def test_two_tables_never_overlap(tmp_path):
+    """위 표의 데이터가 모두 지워지면 바로 아래 붙은 표의 머리글 행까지 위 표에 들어갔다(Excel 이 열지 못한다)."""
+    p = _table(tmp_path / "t.xlsx", ref="A1:C4")
+    with zipfile.ZipFile(p) as z:
+        items = {n: z.read(n).decode() for n in z.namelist()}
+    items["xl/tables/table2.xml"] = items[T].replace("표1", "표2").replace('id="1" name="표2"', 'id="2" name="표2"') \
+        .replace("A1:C4", "A5:C8")
+    sheet, rels = "xl/worksheets/sheet1.xml", "xl/worksheets/_rels/sheet1.xml.rels"
+    items[sheet] = items[sheet].replace('<tablePart r:id="rId1"/>', '<tablePart r:id="rId1"/><tablePart r:id="rId2"/>')
+    items[rels] = items[rels].replace("</Relationships>", f'<Relationship Id="rId2" Type="{_R}/table" '
+                                      'Target="../tables/table2.xml"/></Relationships>')
+    with zipfile.ZipFile(p, "w") as z:
+        for n, d in items.items():
+            z.writestr(n, d)
+    with pytest.raises(rs.TableEditError, match="겹치게"):
+        xw._write_patches_to_file(p, {}, None, {2, 3, 4}, set(), "Data")
+
+
+def test_a_table_left_with_only_a_blank_row_is_dissolved(tmp_path):
+    """머리글과 값 있는 행이 모두 지워지고 범위 안에 빈 행만 남으면 표가 아니다."""
+    p = _table(tmp_path / "t.xlsx", ref="A1:C9")            # 9행은 빈 행
+    xw._write_patches_to_file(p, {}, NEW, set(range(1, 9)), set(), "Data")
+    assert T not in _names(p)
+
+
+def test_a_3d_reference_is_not_a_table(tmp_path):
+    fix = rs.TableRefs({"Data": None}, ["Data", "Other"]).fix
+    assert fix("SUM(Data:Other!C8)+SUM(Data:'Other'!C8)") == "SUM(Data:Other!C8)+SUM(Data:'Other'!C8)"
+    assert fix("SUM(Data[값])") == "SUM(#REF!)"
+    assert rs.TableRefs({"Tbl": None}, ["Data"]).fix("SUM(Tbl:Data!C8)") == "SUM(#REF!:Data!C8)"

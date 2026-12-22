@@ -209,7 +209,7 @@ def write_merge3(template: str, out_path: str, sheets: list, sources: dict, *,
             insert_list = list(inserts.values())
             patches, delete_rows, del_cols = _promote_empty_cols_to_delete(
                 patches, set(gone.values()), stage, name, insert_rows=insert_list,
-                native_scope=scope)
+                promote_rows=False, native_scope=scope)
             style_src = {k: v for k, v in style_src.items() if k in patches}
             if patches or insert_list or delete_rows or del_cols:
                 src = {tag: (p, name) for tag, p in sources.items() if p}

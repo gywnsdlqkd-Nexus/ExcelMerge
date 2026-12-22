@@ -137,6 +137,23 @@ def test_rows_in_both_files_are_never_removed(tmp_path, mode):
     assert _cells(b) == [H, [1, None, NA], [2, "b", "y"]]
 
 
+def test_a_row_in_both_files_is_blanked_not_removed(tmp_path, mode):
+    """행 순서 비교에서 상대의 빈 줄로 덮으면 행이 지워져 아래 행이 한 줄씩 당겨졌다."""
+    a = _xlsx(tmp_path / "a.xlsx", [["제목", None], ["가", 1], [None, None], ["나", 2], ["다", 3]])
+    b = _xlsx(tmp_path / "b.xlsx", [["제목", None], ["가", 1], ["지울줄", 9], ["나", 2], ["다", 3]])
+    got, _w = _merge2(a, b, key_col=-1)
+    assert got == ("done", 2)
+    assert _cells(b) == _cells(a)
+
+
+def test_a_title_cell_above_the_header_is_blanked_not_removed(tmp_path, mode):
+    a = _xlsx(tmp_path / "a.xlsx", [[None, None], ["ID", "V"], [1, "a"]])
+    b = _xlsx(tmp_path / "b.xlsx", [["메모", None], ["ID", "V"], [1, "a"]])
+    got, _w = _merge2(a, b, key_col=-1)
+    assert got == ("done", 1)
+    assert _cells(b) == _cells(a)
+
+
 def test_ref_break_question_counts_the_removed_error_row(tmp_path, mode):
     """지우는 행을 가리키던 수식 — 행이 남던 때는 묻지도 않았다."""
     a = _xlsx(tmp_path / "a.xlsx", [H, [1, "a", "x"], [3, "c", "=1+1"]])

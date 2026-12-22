@@ -10,6 +10,7 @@ xlsx_writer 는 <c> 좌표와 수식 본문만 당겼다. 그래서 7행을 지�
   · 고칠 것이 없는 부품은 다시 쓰지 않는다(None). 모르는 모양은 건드리지 않는다.
 """
 import bisect
+import io
 import posixpath
 import re
 import uuid
@@ -33,6 +34,7 @@ _MAX_GROUPS = 500
 _MAX_SEGMENTS = 20000
 
 _AREA_RE = re.compile(r"^\$?([A-Za-z]{1,3})?\$?(\d+)(?::\$?([A-Za-z]{1,3})?\$?(\d+))?$")
+_CELL = re.compile(r"([A-Z]+)(\d+)")
 
 
 def _q(name, ns=_NS):
@@ -945,8 +947,15 @@ def _vml_part(data: bytes, dele, heights, controls):
 
 # ── 표 ───────────────────────────────────────────────────────────────────────
 
-class TableHeaderError(ValueError):
-    """표 머리글을 Excel 이 열 수 없는 모양으로 바꾸려 했다 — 쓰지 않고 이유를 알린다."""
+class TableEditError(ValueError):
+    """표를 Excel 이 열 수 없는 모양으로 바꾸려 했다 — 쓰지 않고 이유를 알린다."""
+
+
+_KEEP_ONE = "이대로 쓰면 Excel 이 파일을 열지 못합니다. 표에서 지울 행 하나를 병합 준비에서 빼고 다시 저장하세요."
+
+
+def _refuse(root, why):
+    raise TableEditError(f"표 '{root.get('displayName') or root.get('name')}' {why} 원본 파일은 그대로 두었습니다.")
 
 
 def read_tables(zin, sheet_path) -> list:
@@ -1003,7 +1012,6 @@ def _rename_headers(root, patches, del_cols, dele) -> dict:
     if not todo:
         return {}
     query = root.get("tableType") == "queryTable"
-    table = root.get("displayName") or root.get("name")
     after = {id(col): _col_name(col.get("name")) for _r, _l, col in cells}
     after.update((id(col), new[:255]) for _r, col, new in todo)      # Excel 의 열 이름은 255자까지다
     count = {}
@@ -1018,9 +1026,8 @@ def _rename_headers(root, patches, del_cols, dele) -> dict:
         if why and query:
             continue
         if why:
-            raise TableHeaderError(
-                f"표 '{table}' 의 머리글 칸 {ref}('{old}')을(를) {why}\n이대로 쓰면 Excel 이 파일을 열지 "
-                "못합니다. 그 칸을 병합 준비에서 빼고 다시 저장하세요. 원본 파일은 그대로 두었습니다.")
+            _refuse(root, f"의 머리글 칸 {ref}('{old}')을(를) {why}\n이대로 쓰면 Excel 이 파일을 열지 "
+                          "못합니다. 그 칸을 병합 준비에서 빼고 다시 저장하세요.")
         col.set("name", re.sub(r"[\x00-\x1f]", lambda m: f"_x{ord(m.group(0)):04x}_", new))
         renamed[old] = new
     return renamed
@@ -1058,11 +1065,27 @@ def merges_from(root, row) -> list:
     return [a for a in areas if a and a[0] and a[3] >= row]
 
 
-def _table_part(root, dele, added=(), merges=()):
+def _filled(sheet_xml, area, added) -> bool:
+    """고친 시트의 area(열 문자, 첫 행, 열 문자, 끝 행)에 이번에 붙인 새 행 말고 내용이 있는 칸이 있나."""
+    c1, lo, c2, hi = area
+    a, b, new = column_index_from_string(c1), column_index_from_string(c2), {r for r, _cols in added}
+    for _ev, cell in etree.iterparse(io.BytesIO(sheet_xml), tag=_q("c")):
+        letters, row = _CELL.match(cell.get("r") or "A0").groups()
+        if (len(cell) and lo <= int(row) <= hi and int(row) not in new
+                and a <= column_index_from_string(letters) <= b):
+            return True
+        cell.clear()
+    return False
+
+
+def _table_part(root, dele, added=(), merges=(), filled=lambda area: False):
     """표 하나를 행 삭제(dele, 없으면 None)와 붙인 새 행에 맞춘다 → (바뀌었나, 표를 풀어야 하나, 늘린 행 수).
+    filled 는 고친 시트의 그 범위에 남은 내용이 있는지 알려 준다(드문 경우에만 부른다).
 
     머리글 행만 지워지면 **머리글 없는 표**로 둔다(Excel 은 이 조작 자체를 막는다). 옛 범위를 남기면 첫 행
-    글자가 열 이름과 달라 Excel 이 파일을 열지 못한다. 데이터 행이 하나도 안 남으면 표를 푼다(값은 그대로).
+    글자가 열 이름과 달라 Excel 이 파일을 열지 못한다. 데이터가 하나도 안 남으면 표를 푼다(값은 그대로).
+    머리글은 남고 데이터 행만 모두 지워지면 바로 아래 행을 표의 데이터 행으로 쓴다. 요약 행이 있으면 그 자리에
+    요약 행이 올라와 있어 저장을 막는다(바로 아래가 다른 표면 edit_tables 의 겹침 검사가 막는다).
     늘린 행 수는 행을 당긴 범위보다 길어진 만큼이다 — 외부 데이터 표는 이름 정의도 같은 만큼 늘려야 열린다.
     """
     c1, r1, c2, r2 = _parse_area(root.get("ref"))
@@ -1077,6 +1100,10 @@ def _table_part(root, dele, added=(), merges=()):
         if body is None and not new_head:
             return False, True, 0
         lo, hi = dele.span(r1, r2)
+        if head and not new_head and not filled((c1, lo, c2, hi)):
+            return False, True, 0                 # 머리글도 값도 없는 빈 행만 남았다
+        if body is None and new_total:
+            _refuse(root, "의 데이터 행이 모두 지워지고 요약 행만 남아 저장할 수 없습니다.\n" + _KEEP_ONE)
         # 표에는 데이터 행이 하나는 있어야 한다(Excel 도 빈 행을 남긴다)
         end = hi if body is not None else lo + new_head + new_total
     if added and not new_total:                   # 요약 행 아래에 붙은 행은 표가 아니다
@@ -1122,15 +1149,24 @@ def edit_tables(zin, tables, sheet_xml: bytes, deleted, added, merges, patches, 
     """
     dele = Deleted(deleted) if deleted else None
     names = set(zin.namelist())
-    replaced, dropped, dead, refs, defined = {}, set(), set(), {}, {}
+    replaced, dropped, dead, refs, defined, areas = {}, set(), set(), {}, {}, []
     for rid, part, root in tables:
         cols = _rename_headers(root, patches, del_cols, dele)
         labels = {n for n in (root.get("displayName"), root.get("name")) if n}
         try:
-            changed, gone, grew = _table_part(root, dele, added, merges)
+            changed, gone, grew = _table_part(root, dele, added, merges,
+                                              lambda area: _filled(sheet_xml, area, added))
+        except TableEditError:
+            raise
         except Exception:
             log.warning("표를 저장에 맞추지 못했습니다: %s", part, exc_info=True)
             changed, gone, grew = False, False, 0
+        if not gone:
+            c1, lo, c2, hi = _parse_area(root.get("ref"))
+            box = (column_index_from_string(c1), lo, column_index_from_string(c2), hi)
+            if any(box[0] <= o[2] and o[0] <= box[2] and lo <= o[3] and o[1] <= hi for o in areas):
+                _refuse(root, "의 범위가 같은 시트의 다른 표와 겹치게 되어 저장할 수 없습니다.\n" + _KEEP_ONE)
+            areas.append(box)
         if cols:
             refs.update((n, cols) for n in labels)
         if gone:
@@ -1187,12 +1223,17 @@ def _rename_spec(spec, cols) -> str:
     return "[" + re.sub(r"\[((?:'.|[^\[\]'])*)\]", lambda m: f"[{one(m.group(1))}]", inner) + "]"
 
 
+_3D_REST = re.compile(r":(?:'(?:[^']|'')+'|[\w.]+)!")
+
+
 class TableRefs:
     """없어진 표 · 이름이 바뀐 열을 가리키는 표 참조(표1 · 표1[열])를 고친다. Excel 도 이렇게 고친다.
 
-    없어진 표의 이름이 수식에 남으면 Excel 이 파일을 열지 못한다. refs 는 edit_tables 가 돌려준 것이다."""
+    없어진 표의 이름이 수식에 남으면 Excel 이 파일을 열지 못한다. refs 는 edit_tables 가 돌려준 것이다.
+    sheets 는 통합문서의 시트 이름들 — 표와 이름이 같은 시트로 시작하는 3D 참조(Data:Data2!A1)를 가려낸다."""
 
-    def __init__(self, refs):
+    def __init__(self, refs, sheets=()):
+        self._sheets = {s.casefold() for s in sheets or ()}
         self.refs = {name.casefold(): cols and {old.casefold(): new for old, new in cols.items()}
                      for name, cols in refs.items()}
         alt = "|".join(re.escape(n) for n in sorted(refs, key=len, reverse=True))
@@ -1216,7 +1257,8 @@ class TableRefs:
                 if m:
                     end = _bracket_end(formula, m.end()) if formula[m.end():m.end() + 1] == "[" else m.end()
                     # '표이름!' 은 시트 참조다 — 실데이터에는 표와 시트의 이름이 같은 파일이 많다.
-                    if not formula[end:].lstrip().startswith("!"):
+                    sheet = m.group(0).casefold() in self._sheets and _3D_REST.match(formula, end)
+                    if not sheet and not formula[end:].lstrip().startswith("!"):
                         cols = self.refs[m.group(0).casefold()]
                         out.append("#REF!" if cols is None else
                                    m.group(0) + (_rename_spec(formula[m.end():end], cols) if end > m.end() else ""))

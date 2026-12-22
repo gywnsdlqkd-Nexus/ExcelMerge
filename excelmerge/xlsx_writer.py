@@ -119,10 +119,15 @@ def _promote_empty_cols_to_delete_py(
     path: str | None,
     sheet_name=None,
     insert_rows=None,
+    promote_rows=True,
 ) -> tuple[dict[str, str], set[int], set[str]]:
     """
     1단계: 패치 적용 후 모든 셀이 빈값인 행 → delete_row_nums로 승격 (patches에서 제거)
     2단계: 행 삭제 반영 후 모든 셀이 빈값인 열 → delete_col_letters 반환
+
+    ★ promote_rows=False 면 1단계를 하지 않는다 — 앱의 저장은 늘 이렇게 부른다. 지울 행(받는 파일에만 있는 행)은
+    부르는 쪽이 번호로 넘기므로(merge_build.deleted_rows), 여기서 더 찾은 '빈 행'은 **양쪽에 다 있는** 행이다.
+    그 행을 지우면 아래 행이 한 줄씩 당겨져 화면이 약속한 결과와 달라졌다(행 순서 비교, 머리글 위 제목 행).
 
     ★ 1단계의 '빈값'은 **화면에 보이는 값**(수식이면 계산 결과)으로 판단한다.
     한쪽에만 있는 행을 지울 때, 그 행의 어떤 셀이 양쪽 모두 빈값이면 변경이 아니라
@@ -208,7 +213,7 @@ def _promote_empty_cols_to_delete_py(
         if m:
             patch_rows[int(m.group(2))].add(ref)
 
-    for row_num, patched_refs in patch_rows.items():
+    for row_num, patched_refs in (patch_rows.items() if promote_rows else ()):
         if row_num in new_deletes:
             continue
         # 이 행의 모든 패치값이 빈값인지 확인
@@ -735,6 +740,7 @@ def _promote_empty_cols_to_delete(
     sheet_name=None,
     insert_rows=None,
     *,
+    promote_rows=True,
     native_scope=None,
 ) -> tuple[dict[str, str], set[int], set[str]]:
     """N1 — 빈 행 승격·빈 열 감지. 결과는 _promote_empty_cols_to_delete_py 와 같다."""
@@ -743,7 +749,7 @@ def _promote_empty_cols_to_delete(
 
     def oracle():
         return _promote_empty_cols_to_delete_py(patches, delete_row_nums, path, sheet_name,
-                                                insert_rows)
+                                                insert_rows, promote_rows)
     scope = _native_scope(native_scope, "promote")
     if not scope.native_enabled():
         scope.bypass("promote", "off")
@@ -759,6 +765,8 @@ def _promote_empty_cols_to_delete(
     if res is native.FALLBACK:
         return oracle()
     _code, pop_idx, add_rows, empty_cols = res
+    if add_rows and not promote_rows:
+        return oracle()              # 네이티브는 늘 승격까지 한다 — 승격한 행이 없을 때만 결과가 같다
     keys = list(patches)
     new_patches = dict(patches)
     for i in pop_idx:
@@ -968,7 +976,7 @@ def _write_patches_to_file(
                 dropped |= gone
                 if new_sheet is not None:
                     replaced[sheet_path] = new_sheet
-                table_refs = row_shift.TableRefs(refs) if refs else None
+                table_refs = row_shift.TableRefs(refs, sheets) if refs else None
             if shifted.get("filter_removed"):
                 names["_xlnm._FilterDatabase"] = None
             elif tinfo.get("filter_grew"):

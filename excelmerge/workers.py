@@ -438,7 +438,7 @@ class StagedMergeWorker(QThread):
             write |= new_row_blanks(direction, diff_matrix, row_meta, write)
             patches, insert_rows, style_src = build_side_patches(
                 direction, diff_matrix, row_meta, dict.fromkeys(write, direction), col_meta)
-            delete_rows: set[int] = set(gone.values())   # 1-based 행 번호. 승격이 더할 수 있다
+            delete_rows: set[int] = set(gone.values())   # 1-based 행 번호
             if not ((patches or insert_rows or delete_rows) and path):
                 continue
             # 네이티브 집계 단위 = 이 방향의 저장 하나(memo 2.1). 승격 전에 만들어
@@ -450,7 +450,8 @@ class StagedMergeWorker(QThread):
                 # 저장 검증이 막는다.
                 patches, delete_rows, del_cols = _promote_empty_cols_to_delete(
                     patches, delete_rows, path, sheet_name,
-                    insert_rows=list(insert_rows.values()), native_scope=scope)
+                    insert_rows=list(insert_rows.values()), promote_rows=False,
+                    native_scope=scope)
             except BaseException:
                 log.info(scope.finish())
                 raise
