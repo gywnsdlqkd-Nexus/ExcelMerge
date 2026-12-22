@@ -60,14 +60,16 @@ pub struct CellInfo {
     pub is_t_nonempty: bool,
     /// The cell's unprefixed t attribute is exactly "s" (shared string: main:v is an index).
     pub t_s: bool,
+    /// Byte spans in the input, only for sinks with READ_FACTS: the raw values of the
+    /// unprefixed t and s attributes and the raw character data of main:v.
+    pub t_at: Option<(usize, usize)>,
+    pub s_at: Option<(usize, usize)>,
+    pub v_at: Option<(usize, usize)>,
 }
 
 pub trait Sink {
     fn cell(&mut self, c: &CellInfo) -> G<()>;
-    const READ_STYLES: bool = false;
-    fn style(&mut self, _reference: &[u8], _style: &[u8], _has_reference: bool) -> G<()> {
-        Ok(())
-    }
+    const READ_FACTS: bool = false;
 }
 
 /// Sink that ignores cells (validator alone, N2).
@@ -512,6 +514,9 @@ impl<'a, S: Sink> Walker<'a, S> {
             Some(Kind::V) => {
                 let st = scan_text(raw)?;
                 self.cell.v_nonempty = st.decoded_len > 0;
+                if S::READ_FACTS {
+                    self.cell.v_at = Some((t0, t1));
+                }
             }
             Some(Kind::IsT) => {
                 let st = scan_text(raw)?;
@@ -706,6 +711,13 @@ impl<'a, S: Sink> Walker<'a, S> {
         None
     }
 
+    fn attr_span(&self, name: &[u8]) -> Option<(usize, usize)> {
+        self.attrs
+            .iter()
+            .find(|a| a.colon.is_none() && &self.input[a.q0..a.q1] == name)
+            .map(|a| (a.v0, a.v1))
+    }
+
     fn start(&mut self, off: usize, span: &[u8], empty: bool) -> G<()> {
         let inp = self.input;
         let (q0, q1, qcolon) = self.parse_start(off, span, empty)?;
@@ -779,6 +791,7 @@ impl<'a, S: Sink> Walker<'a, S> {
         };
 
         // W5 / W6: attribute names, prefixes and uniqueness (QName and expanded name).
+        let mut space_preserve = false;
         for k in 0..self.attrs.len() {
             let a = self.attrs[k];
             let q = &inp[a.q0..a.q1];
@@ -797,9 +810,17 @@ impl<'a, S: Sink> Walker<'a, S> {
                     return ns("W6.attr_local_xmlns");
                 }
                 if p == b"xml" {
-                    // V3-01: every attribute in the XML namespace (xml:id, xml:lang,
-                    // xml:space, xml:base, any other) has parser-level semantics in libxml2
-                    // (xml:id must be a unique NCName document-wide). Refused conservatively.
+                    // V3-01: attributes in the XML namespace (xml:id, xml:lang, xml:base, any
+                    // other) have parser-level semantics in libxml2 (xml:id must be a unique
+                    // NCName document-wide). Refused conservatively. The one exception is
+                    // exactly xml:space="preserve" on a cell's own text element (checked below,
+                    // when the element kind is known): libxml2 accepts that value, lxml keeps
+                    // every text node with or without it, and no Python oracle reads it. We write
+                    // it ourselves on inline strings with leading or trailing whitespace.
+                    if l == b"space" && &inp[a.v0..a.v1] == b"preserve" {
+                        space_preserve = true;
+                        continue;
+                    }
                     return ns("W6.xml_attr");
                 }
                 let u = {
@@ -910,6 +931,10 @@ impl<'a, S: Sink> Walker<'a, S> {
             }
         };
 
+        if space_preserve && !matches!(kind, Kind::IsT | Kind::V | Kind::F) {
+            return ns("W6.xml_attr");
+        }
+
         match kind {
             Kind::Row => {
                 let (r, amp) = match self.attr_unprefixed(b"r") {
@@ -956,12 +981,11 @@ impl<'a, S: Sink> Walker<'a, S> {
                     Some((v, false)) => v == b"s",
                     None => false,
                 };
-                if S::READ_STYLES {
-                    if let Some((value, has_reference)) = self.attr_unprefixed(b"s") {
-                        self.sink.style(r, value, has_reference)?;
-                    }
-                }
                 self.cell = CellInfo { row: self.cur_row, col, t_s, ..Default::default() };
+                if S::READ_FACTS {
+                    self.cell.t_at = self.attr_span(b"t");
+                    self.cell.s_at = self.attr_span(b"s");
+                }
             }
             Kind::F => {
                 let mut f = FInfo::default();
@@ -1215,7 +1239,16 @@ mod tests {
             r#"<row r="1" xml:id="2"/>"#,
             r#"<row r="1" xml:id="dup"/><row r="2" xml:id="dup"/>"#,
             r#"<row r="1" xml:id="ok"/>"#,
-            r#"<row r="1"><c r="A1" t="inlineStr"><is><t xml:space="preserve"> a </t></is></c></row>"#,
+            r#"<row r="1" xml:space="preserve"/>"#,
+            r#"<row r="1"><c r="A1" xml:space="preserve"/></row>"#,
+            r#"<row r="1"><c r="A1" t="inlineStr"><is xml:space="preserve"><t> a </t></is></c></row>"#,
+            r#"<row r="1"><c r="A1" t="inlineStr"><is><r xml:space="preserve"><t> a </t></r></is></c></row>"#,
+            r#"<row r="1"><c r="A1" t="inlineStr"><is><t xml:space="default"> a </t></is></c></row>"#,
+            r#"<row r="1"><c r="A1" t="inlineStr"><is><t xml:space="Preserve"> a </t></is></c></row>"#,
+            r#"<row r="1"><c r="A1" t="inlineStr"><is><t xml:space=" preserve"> a </t></is></c></row>"#,
+            r#"<row r="1"><c r="A1" t="inlineStr"><is><t xml:space="preserv&#101;"> a </t></is></c></row>"#,
+            r#"<row r="1"><c r="A1" t="inlineStr"><is><t xml:lang="ko"> a </t></is></c></row>"#,
+            r#"<row r="1"><c r="A1" t="inlineStr"><is><t xml:space="preserve" xml:id="i"> a </t></is></c></row>"#,
             r#"<row r="1" xml:lang="ko"/>"#,
             r#"<row r="1" xml:base="x"/>"#,
             r#"<row r="1" xml:other="x"/>"#,
@@ -1226,6 +1259,24 @@ mod tests {
         // outside sheetData too
         let x = br#"<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xml:lang="en"><sheetData/></worksheet>"#;
         assert_eq!(classify(x), Some("W6.xml_attr"));
+    }
+
+    #[test]
+    fn xml_space_preserve_only_on_cell_text() {
+        for body in [
+            r#"<c r="A1" t="inlineStr"><is><t xml:space="preserve"> a </t></is></c>"#,
+            r#"<c r="A1" t="inlineStr"><is><t xml:space='preserve'/></is></c>"#,
+            r#"<c r="A1" t="inlineStr"><is><r><t xml:space="preserve"> a </t></r><rPh sb="0" eb="1"><t xml:space = "preserve"> b </t></rPh></is></c>"#,
+            r#"<c r="A1" t="str"><f xml:space="preserve"> A2 </f><v xml:space="preserve"> </v></c>"#,
+        ] {
+            assert_eq!(classify(&sheet(&format!(r#"<row r="1">{}</row>"#, body))), None, "{}", body);
+        }
+        let twice = r#"<row r="1"><c r="A1"><is><t xml:space="preserve" xml:space="preserve">a</t></is></c></row>"#;
+        assert_eq!(classify(&sheet(twice)), Some("W5.dup_attr"));
+        // a t element outside sheetData is not a cell text
+        assert_eq!(classify(br#"<w><t xml:space="preserve"> </t></w>"#), Some("W6.xml_attr"));
+        let own = r#"<w xmlns:xml="http://www.w3.org/XML/1998/namespace"/>"#;
+        assert_eq!(classify(own.as_bytes()), Some("W6.reserved_prefix"));
     }
 
     #[test]

@@ -173,23 +173,18 @@ def test_a_shared_string_with_text_still_blocks(target, monkeypatch, mode):
 
 
 def test_native_and_oracle_agree_on_shared_strings(target, monkeypatch):
-    """Rust(N1)는 공유 문자열 글자를 못 보므로 그것으로 갈리는 행은 NOT_SURE(N1.sst) →
-    파이썬이 판단한다. 어느 쪽이든 결과는 같아야 하고, 갈리지 않는 경우는 Rust 가 끝낸다."""
+    """공유 문자열로 갈리는 행은 Rust(N1)가 '빈 글자인 번호' 를 물어보고 끝낸다(v238 —
+    v237 은 N1.sst 로 거절해 큰 시트에서 파이썬으로 4초 넘게 걸렸다). 결과는 파이썬과 같다."""
     import native_s1_support as S
     S.need_native()
-    cases = [({"A3": "", "B3": ""}, "refused"), ({"A3": ""}, "refused"),
-             ({"B2": ""}, "completions"), ({"A2": "", "B2": "", "C2": ""}, "completions")]
-    for patches, how in cases:
+    for patches in ({"A3": "", "B3": ""}, {"A3": ""}, {"B2": ""}, {"A2": "", "B2": "", "C2": ""}):
         scope = S.scope_in(monkeypatch, "")
         a = xw._promote_empty_cols_to_delete(dict(patches), set(), target, "Data",
                                              native_scope=scope)
         b = xw._promote_empty_cols_to_delete_py(dict(patches), set(), target, "Data")
         assert a == b, patches
         c = S.counts(scope, "promote")
-        if how == "refused":
-            assert c["refused"] == {"N1.sst": 1}, c
-        else:
-            assert c["completions"] == 1, (patches, c)
+        assert c["completions"] == 1 and not c["refused"], (patches, c)
 
 
 def test_rich_inline_text_counts_as_a_value(tmp_path):

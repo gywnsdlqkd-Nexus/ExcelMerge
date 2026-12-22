@@ -80,61 +80,58 @@ fn formula_scan(py: Python<'_>, data: &Bound<'_, PyBytes>) -> PyResult<Option<&'
 }
 
 /// N1: (None, pop_idx, add_rows, empty_cols) on success, (code, [], [], []) on NOT_SURE.
+/// empty_sst (optional): called at most once, only when a row depends on shared strings;
+/// returns the indexes whose text is empty. Its exception propagates as is.
 #[pyfunction]
+#[pyo3(signature = (data, patches, deletes, empty_sst=None))]
 #[allow(clippy::type_complexity)]
 fn promote_scan(
     py: Python<'_>,
     data: &Bound<'_, PyBytes>,
     patches: Vec<(String, bool)>,
     deletes: Vec<i64>,
+    empty_sst: Option<Bound<'_, PyAny>>,
 ) -> PyResult<(Option<&'static str>, Vec<usize>, Vec<u32>, Vec<String>)> {
+    let refuse = |code| Ok((Some(code), Vec::new(), Vec::new(), Vec::new()));
     let bytes: &[u8] = data.as_bytes();
-    match run(py, "promote", || s1_ports::promote_scan(bytes, &patches, &deletes))? {
+    let first = run(py, "promote", || {
+        let sheet = s1_ports::promote_read(bytes, &patches, &deletes)?;
+        let out = s1_ports::promote_decide(&sheet, &patches, &deletes, None);
+        Ok((sheet, out))
+    })?;
+    let (sheet, mut out) = match first {
+        Ok(x) => x,
+        Err(code) => return refuse(code),
+    };
+    if let (Err(s1_ports::NEEDS_SST), Some(ask)) = (&out, empty_sst) {
+        let empty: std::collections::HashSet<u32> = ask.call0()?.extract::<Vec<u32>>()?.into_iter().collect();
+        out = crate::guarded("promote", || {
+            Ok(py.detach(|| s1_ports::promote_decide(&sheet, &patches, &deletes, Some(&empty))))
+        })?;
+    }
+    match out {
         Ok(o) => Ok((None, o.pop_idx, o.add_rows, o.empty_cols)),
-        Err(code) => Ok((Some(code), Vec::new(), Vec::new(), Vec::new())),
+        Err(NotSure(code)) => refuse(code),
     }
 }
 
-/// Test-hooks builds only: the scan marker (memo 2.5, repeated at step 4).
-struct Styles {
-    wanted: std::collections::HashSet<String>,
-    found: Vec<(String, String)>,
-}
-
-impl sheet_g::Sink for Styles {
-    const READ_STYLES: bool = true;
-
-    fn cell(&mut self, _: &sheet_g::CellInfo) -> sheet_g::G<()> {
-        Ok(())
-    }
-
-    fn style(&mut self, reference: &[u8], style: &[u8], has_reference: bool) -> sheet_g::G<()> {
-        let key = std::str::from_utf8(reference).map_err(|_| NotSure("W0.utf8"))?;
-        if self.wanted.contains(key) {
-            if has_reference {
-                return Err(NotSure("N4.style_reference"));
-            }
-            let value = std::str::from_utf8(style).map_err(|_| NotSure("W0.utf8"))?;
-            self.found.push((key.to_owned(), value.to_owned()));
-        }
-        Ok(())
-    }
-}
-
+/// N4: (None, [(request index, s, kind, stored value)]) or (NOT_SURE code, []).
+/// Fault hook operation name: "cell_styles" (the dispatch operation).
 #[pyfunction]
-fn cell_styles(py: Python<'_>, data: &Bound<'_, PyBytes>, refs: Vec<String>)
-    -> PyResult<(Option<&'static str>, Vec<(String, String)>)> {
-    let bytes = data.as_bytes();
-    match run(py, "cell_styles", move || {
-        let mut styles = Styles { wanted: refs.into_iter().collect(), found: Vec::new() };
-        sheet_g::walk(bytes, &mut styles)?;
-        Ok(styles.found)
-    })? {
-        Ok(found) => Ok((None, found)),
+#[allow(clippy::type_complexity)]
+fn cell_facts(
+    py: Python<'_>,
+    data: &Bound<'_, PyBytes>,
+    refs: Vec<String>,
+) -> PyResult<(Option<&'static str>, Vec<(usize, Option<String>, Option<&'static str>, Option<String>)>)> {
+    let bytes: &[u8] = data.as_bytes();
+    match run(py, "cell_styles", || s1_ports::cell_facts(bytes, &refs))? {
+        Ok(found) => Ok((None, found.into_iter().map(|f| (f.req, f.style, f.kind, f.raw)).collect())),
         Err(code) => Ok((Some(code), Vec::new())),
     }
 }
 
+/// Test-hooks builds only: the scan marker (memo 2.5, repeated at step 4).
 #[cfg(feature = "test-hooks")]
 #[pyfunction]
 fn scan_active() -> PyResult<bool> {
@@ -146,7 +143,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(order_scan, m)?)?;
     m.add_function(wrap_pyfunction!(formula_scan, m)?)?;
     m.add_function(wrap_pyfunction!(promote_scan, m)?)?;
-    m.add_function(wrap_pyfunction!(cell_styles, m)?)?;
+    m.add_function(wrap_pyfunction!(cell_facts, m)?)?;
     #[cfg(feature = "test-hooks")]
     m.add_function(wrap_pyfunction!(scan_active, m)?)?;
     Ok(())
