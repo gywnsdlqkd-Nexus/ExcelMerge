@@ -237,7 +237,8 @@ def test_sheet_deleted_on_one_side_is_not_emptied(win, tmp_path):
     assert view._staged == {}
     _select(view, [(1, 1)])
     view._stage_selected(SRC_RIGHT)              # 남은 쪽(오른쪽) 값은 가져올 수 있다
-    assert view._staged == {(1, 1): SRC_RIGHT}
+    # v238 — 남긴 행의 값이 같은 충돌 칸(키 등)도 함께 정리된다(three_way-05). 결과 값은 같다.
+    assert view._staged == {(1, c): SRC_RIGHT for c in range(3)}
     _goto_sheet(view, "Data")
     _save(view)
     assert _vals(res, "Old") == [["ID", "V", "W"], ["7", "X", "y"], ["8", "z", "w"]]
