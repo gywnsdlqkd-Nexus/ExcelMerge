@@ -1,4 +1,5 @@
 """UE5 DataTable .uasset 바이너리 파서 (excel_diff_merge.py에서 분리)."""
+import hashlib
 import struct
 
 from .constants import bool_to_str
@@ -30,6 +31,19 @@ ROW_SCORE_CAP = 64  # RowMap 후보 검증 시 시도할 최대 row 수
 ROW_PROP_SAFETY_LIMIT = 1000  # row 1개당 property 파싱 루프 상한
 MAX_ROW_PROP_SIZE = 1024 * 1024  # RowMap 첫 PropertyTag size 상한 (1MB)
 MAX_SOFT_PATHS = 1_000_000  # PackageSummary SoftObjectPathsCount 상한
+
+# FText 의 히스토리 종류(ETextHistoryType)와 남길 플래그
+TEXT_NONE = -1               # 빈 글자 또는 번역하지 않는 글자
+TEXT_BASE = 0                # 네임스페이스 + 키 + 원문
+TEXT_STRING_TABLE = 11       # 문자열표 이름(FName) + 키
+TEXT_CULTURE_INVARIANT = 2   # 나머지 플래그는 만들어진 경로 표시라 내용이 아니다
+
+# 태그 없이 숫자만 이어 쓰는 엔진 struct → 가능한 바이트 수(float · double 판).
+# 이름표를 가리키는 값이 없는 것만 적는다 — 바이트가 같으면 내용이 같고, 다르면 내용이 다르다.
+_RAW_STRUCT_SIZES = {
+    "Vector": (12, 24), "Rotator": (12, 24), "Vector2D": (8, 16), "Vector4": (16, 32),
+    "LinearColor": (16,), "DeprecateSlateVector2D": (8,), "Box2f": (17,),
+}
 
 # UE5 패키지 버전 중 소프트 경로 직렬화가 바뀐 두 지점 (EUnrealEngineObjectUE5Version)
 UE5_SOFTPATH_TOP_LEVEL = 1007  # FSOFTOBJECTPATH_REMOVE_ASSET_PATH_FNAMES: 경로 = 패키지 FName + 에셋 FName
@@ -405,6 +419,59 @@ def _fmt_num(v) -> str:
     return str(v)
 
 
+def _digest(data: bytes) -> str:
+    """풀어 보이지 못하는 값의 짧은 표지 — 바이트 수가 같은 변경도 다른 글자로 보이게 한다."""
+    return "#" + hashlib.sha1(data).hexdigest()[:6]
+
+
+def _text_content(raw: bytes, names) -> bytes | None:
+    """FText 바이트에서 파일마다 달라지는 것을 걷어 낸 내용. 모르는 종류면 None.
+
+    문자열표를 가리키는 글자는 표 이름이 이름 테이블 **번호**로 들어 있어, 이름이 하나 늘기만 해도
+    같은 글자의 바이트가 달라진다 — 번호를 이름으로 푼다(FName 은 대소문자를 가리지 않는다).
+    그 밖의 종류(서식 · 날짜 …)는 안에 이름 번호가 있을 수 있어 표지를 붙이지 않는다.
+    """
+    if len(raw) < 5:
+        return None
+    flags, kind = struct.unpack_from("<Ib", raw, 0)
+    head = struct.pack("<Ib", flags & TEXT_CULTURE_INVARIANT, kind)
+    if kind in (TEXT_NONE, TEXT_BASE):
+        return head + raw[5:]
+    if kind == TEXT_STRING_TABLE:
+        table, key_off = _read_fname(raw, 5, names)
+        return head + table.lower().encode("utf-8", "replace") + b"\0" + raw[key_off:]
+    return None
+
+
+def _read_text_value(buf, off, end, names) -> str:
+    """TextProperty → `text(21B #a1b2c3)`. 같은 글자면 어느 파일에서 읽어도 같은 표기다."""
+    try:
+        content = _text_content(buf[off:end], names)
+    except Exception:
+        content = None
+    if content is None:
+        return f"text({end - off}B)"
+    return f"text({end - off}B {_digest(content)})"
+
+
+def _read_struct_property(buf, off, end, tag, names) -> str:
+    """StructProperty 값. 태그 없이 쓰인 엔진 struct 는 `{}` 로 나와 값이 바뀌어도 같아 보였다.
+
+    태그로 풀어 보고 실패하면 바꾸는 방식은 쓰지 않는다 — 0 이 이어진 값은 이름 0번으로 읽히는데
+    그 이름이 파일마다 달라, 같은 값이 두 파일에서 다르게 나올 수 있다. 이름과 크기로만 가른다."""
+    name, size = tag.get("struct_name"), end - off
+    if size in _RAW_STRUCT_SIZES.get(name, ()):
+        return "{" + f"{size}B {_digest(buf[off:end])}" + "}"
+    if name == "SoftObjectPath":
+        try:
+            path, cur = _read_soft_path(buf, off, names)
+        except Exception:
+            return f"soft({size}B)"
+        if cur == end:
+            return path
+    return _read_struct_value(buf, off, end, names)
+
+
 def _read_struct_value(buf, off, end, names) -> str:
     """중첩 struct = TaggedProperties 시퀀스. {k=v, k=v} 표기."""
     parts = []
@@ -526,7 +593,7 @@ def _read_property_value(buf, value_off, value_end, tag, names) -> str:
             s, _ = _read_fstring(buf, value_off)
             return s
         if t == "TextProperty":
-            return f"text({value_end - value_off}B)"
+            return _read_text_value(buf, value_off, value_end, names)
         if t == "ObjectProperty":
             idx = struct.unpack_from("<i", buf, value_off)[0]
             return f"Obj({idx})"
@@ -536,7 +603,7 @@ def _read_property_value(buf, value_off, value_end, tag, names) -> str:
             except Exception:
                 return f"soft({value_end - value_off}B)"
         if t == "StructProperty":
-            return _read_struct_value(buf, value_off, value_end, names)
+            return _read_struct_property(buf, value_off, value_end, tag, names)
         if t in ("ArrayProperty", "SetProperty"):
             return _read_array_value(buf, value_off, value_end, tag, names)
         if t == "MapProperty":
