@@ -261,11 +261,11 @@ def test_staging_and_saving_say_what_gets_overwritten(win, dialogs, tmp_path):
     v._stage_selected(DIR_B2A)                       # 플래그가 오기 전
     msg = v.status.currentMessage()
     assert msg.startswith("병합 준비 완료 — 5개 셀 대기 중") and "수식" not in msg
-    assert "값이 있던 1칸이 빈칸이 됨" in msg and "새 행 1개는" in msg
+    assert "값이 있던 1칸이 빈칸이나 오류 값(#N/A 등)이 됨" in msg and "새 행 1개는" in msg
     assert _wait(lambda: v._formula_flags["a"] is not None)
     assert v._formula_flags == {"a": {(1, 1), (3, 1)}, "b": set()}
     msg = v.status.currentMessage()                  # 플래그가 오면 같은 안내를 고쳐 쓴다
-    assert "수식 1칸이 값으로 바뀜 · 값이 있던 1칸이 빈칸이 됨 · 새 행 1개는" in msg
+    assert "수식 1칸이 값으로 바뀜 · 값이 있던 1칸이 빈칸이나 오류 값(#N/A 등)이 됨 · 새 행 1개는" in msg
     assert msg.startswith("병합 준비 완료 — 5개 셀 대기 중") and "'저장'을 클릭" in msg
 
     _stage(v, [(_row(v, "4"), 1)], DIR_B2A)          # 숫자는 준비 전체 기준
@@ -278,7 +278,7 @@ def test_staging_and_saving_say_what_gets_overwritten(win, dialogs, tmp_path):
                         ["2", "n", "n"]], "안내한 대로 저장되지 않았다"
     done = dialogs.of("저장 완료")[0]
     assert done.startswith("5개 셀이 파일에 저장됐습니다.\n")
-    assert "수식 1칸이 값으로 바뀜 · 값이 있던 1칸이 빈칸이 됨 · 새 행 1개는" in done
+    assert "수식 1칸이 값으로 바뀜 · 값이 있던 1칸이 빈칸이나 오류 값(#N/A 등)이 됨 · 새 행 1개는" in done
 
 
 def test_both_directions_are_added_up(win, tmp_path):
@@ -313,7 +313,7 @@ def test_the_saved_message_includes_other_sheets_and_their_flags(win, dialogs, t
     v._save_staged("a")
     _idle(v)
     done = dialogs.of("저장 완료")[0]
-    assert "수식 1칸이 값으로 바뀜 · 값이 있던 1칸이 빈칸이 됨 · 새 행 1개는" in done
+    assert "수식 1칸이 값으로 바뀜 · 값이 있던 1칸이 빈칸이나 오류 값(#N/A 등)이 됨 · 새 행 1개는" in done
 
 
 def test_a_sheet_left_and_reopened_keeps_its_flags(win, tmp_path):

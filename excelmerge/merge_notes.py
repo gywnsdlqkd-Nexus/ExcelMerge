@@ -3,7 +3,7 @@
 
 · find_new_duplicates : 병합하면 **새로** 겹치는 ID(원래 유일하던 열). 신규 행만 골라 병합하면 다른 번호의
   같은 TextID 가 두 줄이 되는데, 데이터 변환기는 첫 키 열만 봐서 걸러지지 않는다.
-· merge_effects       : 수식이 값으로 바뀌는 칸 · 값이 빈칸으로 덮이는 칸.
+· merge_effects       : 수식이 값으로 바뀌는 칸 · 값이 빈칸이나 오류값으로 덮이는 칸.
 · misplaced_new_rows  : 화면에서는 사이에 보이지만 저장하면 시트 끝에 붙는 새 행.
 · is_read_only        : 쓰기 속성이 꺼진 파일(P4V 체크아웃 전이 대부분).
 
@@ -166,8 +166,9 @@ def find_new_duplicates(matrix, row_meta, col_meta, decisions: dict, layout: Lay
 
 def merge_effects(matrix, row_meta, col_meta, decisions: dict, layout: Layout,
                   formulas=None) -> Effects:
-    """받는 파일에 이미 있는 칸 중 (수식이 값으로 바뀌는 칸, 값이 빈칸으로 덮이는 칸).
+    """받는 파일에 이미 있는 칸 중 (수식이 값으로 바뀌는 칸, 값이 빈칸이나 오류값으로 덮이는 칸).
 
+    로더가 오류값(#N/A 등)을 빈 글자로 읽어 여기서는 빈칸과 구분되지 않는다(저장은 오류값을 그대로 옮긴다).
     formulas = 받는 파일의 수식 칸 {(파일 행, 파일 열)}, 아직 읽지 못했으면 None(→ Effects.formulas 도 None).
     행 삭제로 사라지는 칸과 값이 같아 쓰지 않는 칸은 세지 않는다.
     """
@@ -207,12 +208,12 @@ def misplaced_new_rows(row_meta, decisions: dict, layout: Layout) -> int:
 # ── 문구 ─────────────────────────────────────────────────────────────────────
 
 def effects_text(eff: Effects) -> str:
-    """'수식 3칸이 값으로 바뀜 · 값이 있던 2칸이 빈칸이 됨'. 알릴 것이 없으면 ''."""
+    """'수식 3칸이 값으로 바뀜 · 값이 있던 2칸이 빈칸이나 오류 값(#N/A 등)이 됨'. 알릴 것이 없으면 ''."""
     parts = []
     if eff.formulas:
         parts.append(f"수식 {eff.formulas}칸이 값으로 바뀜")
     if eff.blanks:
-        parts.append(f"값이 있던 {eff.blanks}칸이 빈칸이 됨")
+        parts.append(f"값이 있던 {eff.blanks}칸이 빈칸이나 오류 값(#N/A 등)이 됨")
     return " · ".join(parts)
 
 

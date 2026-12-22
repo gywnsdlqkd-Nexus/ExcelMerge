@@ -16,7 +16,7 @@ from PyQt5.QtWidgets import (
     QFrame, QStyle, QShortcut, QStyledItemDelegate, QStyleOptionViewItem,
     QMenu, QMessageBox,
 )
-from PyQt5.QtCore import Qt, pyqtSignal, QSize, QItemSelectionModel
+from PyQt5.QtCore import Qt, pyqtSignal, QSize, QItemSelectionModel, QThread
 from PyQt5.QtGui import QBrush, QKeySequence
 
 from .folder_compare import (
@@ -451,7 +451,10 @@ class FolderCompareView(QWidget):
         roots = (self._root_a, self._root_b)
         self._say("폴더 비교 중…")
         self._progress(0, 0)
+        # 뷰의 자식으로 둔다 — 스캔이 겹치면 _scan_worker 가 새 워커로 바뀌는데, 앞 워커의 참조가 그것뿐이면
+        # 스레드가 끝나기 전에 파괴돼 앱이 죽었다. 자식은 finished 의 deleteLater 까지 살아 있다.
         w = FolderScanWorker(self._root_a, self._root_b)
+        w.setParent(self)
         w.done.connect(lambda es, t=token, cb=after, rt=roots: self._on_scan_done(es, t, cb, rt))
         w.refined.connect(lambda ix, t=token: self._on_scan_refined(ix, t))
         w.progress.connect(self._on_scan_progress)
@@ -1011,6 +1014,7 @@ class FolderCompareView(QWidget):
         self._progress(0, 0)
 
         w = FolderMergeWorker(pairs)
+        w.setParent(self)
         w.progress.connect(self._progress)
         w.done.connect(lambda d, f, m, dest=dest, rels=[p[2] for p in pairs]:
                        self._on_merge_done(d, f, m, dest, rels))
@@ -1103,16 +1107,11 @@ class FolderCompareView(QWidget):
 
     def shutdown(self):
         """탭/앱 종료 시 실행 중 워커를 안전하게 정리(QThread 파괴 크래시 방지).
-        취소 미지원 — 스캔/병합이 끝날 때까지 대기한다. 특히 병합은 파일을 쓰는 중이므로
-        중단하지 않고 완주시킨다(저장 워커와 동일 원칙)."""
-        for w in (self._scan_worker, self._merge_worker):
-            if w is not None:
-                try:
-                    w.blockSignals(True)
-                    if w.isRunning():
-                        w.wait()
-                except RuntimeError:
-                    pass
+        취소 미지원 — 겹친 스캔까지 모든 스캔/병합이 끝날 때까지 대기한다. 특히 병합은 파일을 쓰는
+        중이므로 중단하지 않고 완주시킨다(저장 워커와 동일 원칙)."""
+        for w in self.findChildren(QThread):
+            w.blockSignals(True)
+            w.wait()
 
     def folder_a(self) -> str:
         return self._root_a

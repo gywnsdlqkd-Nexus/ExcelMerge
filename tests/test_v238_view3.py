@@ -377,7 +377,7 @@ def test_effects_in_status_and_save_dialog_cover_all_sheets(win, tmp_path):
     _select(view, [(1, 1)])
     assert _wait(lambda: view._formulas.get("Data"))
     msg = _stage(view, _all(view), "l>b")
-    assert ("수식 1칸이 값으로 바뀜 · 값이 있던 1칸이 빈칸이 됨 · "
+    assert ("수식 1칸이 값으로 바뀜 · 값이 있던 1칸이 빈칸이나 오류 값(#N/A 등)이 됨 · "
             "새 행 1개는 화면 자리가 아니라 시트 끝에 붙음") in msg, msg
     view.sheet_tabs.setCurrentIndex(1)
     assert _wait(lambda: view._current_sheet == "Other" and _done(view))
@@ -385,7 +385,7 @@ def test_effects_in_status_and_save_dialog_cover_all_sheets(win, tmp_path):
     msg = _save(view)
     assert "고친 칸 3개 · 새 행 1개" in msg, msg
     text = win.dialogs[-1][1]
-    assert "수식 1칸이 값으로 바뀜 · 값이 있던 2칸이 빈칸이 됨 · 새 행 1개는" in text, text
+    assert "수식 1칸이 값으로 바뀜 · 값이 있던 2칸이 빈칸이나 오류 값(#N/A 등)이 됨 · 새 행 1개는" in text, text
     # 실제 파일과 맞는 숫자인가
     assert _vals(paths[1]) == [H, ["1", "", "11"], ["2", "b", "20"], ["9", "z", "90"], ["4", "n", "40"]]
     assert _vals(paths[1], "Other")[1] == ["1", "", "10"]
