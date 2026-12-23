@@ -107,6 +107,24 @@ def first_sheet_path(z, require_worksheet_type: bool = False) -> str:
     return path_for_rid(z, entries[0][1], require_worksheet_type)
 
 
+def readable_sheet_path(z, sheet_name=None) -> str:
+    """읽기용 — 이름(None 이면 첫 시트)의 실제 zip 멤버. 없으면 None(다른 시트로 물러서지 않는다).
+    'Strict Open XML' 처럼 이름공간이 다른 통합문서도 찾는다(값 읽기 도구가 읽는 파일이다)."""
+    path = sheet_path_by_name(z, sheet_name) if sheet_name else first_sheet_path(z)
+    if path is None:
+        try:
+            found = [el for el in ET.fromstring(z.read(WORKBOOK_XML)).iter()
+                     if el.tag.rpartition("}")[2] == "sheet"]
+        except Exception:
+            return None
+        el = next((x for x in found if sheet_name is None or x.get("name") == sheet_name), None)
+        rid = next((v for k, v in el.attrib.items() if k.endswith("}id")), None) if el is not None else None
+        path = path_for_rid(z, rid, False)
+    if path is None or path in z.namelist():
+        return path
+    return next((n for n in z.namelist() if n.lower() == path.lower()), None)
+
+
 def active_sheet_path(z, require_worksheet_type: bool = True) -> str:
     """activeTab 이 가리키는 시트의 경로. 범위를 넘으면 마지막 시트로 clamp. 못 찾으면 None."""
     entries = sheet_entries(z)

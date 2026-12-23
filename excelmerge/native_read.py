@@ -15,7 +15,8 @@ import logging
 import os
 
 from . import native
-from .loaders import EXCEL_EXTS, list_sheet_names, python_cache_misses, watch_sheet_loads
+from .loaders import (EXCEL_EXTS, list_sheet_names, python_cache_misses, same_uncached_formulas,
+                      watch_sheet_loads)
 
 log = logging.getLogger("excelmerge.native")
 
@@ -108,7 +109,7 @@ def content_equal(path_a, path_b, oracle, native_scope=None) -> bool:
             result = compare(name)
             if result is native.FALLBACK:
                 break
-            if not result:
+            if not result or not same_uncached_formulas(path_a, path_b, name):
                 return False
         else:
             return True
@@ -121,12 +122,17 @@ def changed_sheets(paths, names, scope, ref, sheet_changed):
 
     paths: 쪽마다 경로("" = 그쪽 파일 없음 → 모든 시트가 []), ref: 기준 쪽 번호,
     sheet_changed(name) -> bool: 원래 시트 블록(예외면 True).
+    값이 같아도 결과가 저장되지 않은 수식의 본문이 다르면 바뀐 시트다(폴더 비교와 같은 규칙).
     """
     names = list(names)
+
+    def same_formulas(name):
+        return all(same_uncached_formulas(paths[ref], p, name) for i, p in enumerate(paths) if i != ref)
+
     reason = _bypass_reason(scope, paths)
     if reason is not None:
         scope.bypass("read_open", reason)
-        return {n for n in names if sheet_changed(n)}
+        return {n for n in names if sheet_changed(n) or not same_formulas(n)}
     changed = set()
     with _comparison([p or None for p in paths], names, scope, ref, whole_book=False) as compare:
         for name in names:
@@ -134,6 +140,6 @@ def changed_sheets(paths, names, scope, ref, sheet_changed):
             if result is native.FALLBACK:
                 with python_cache_misses():
                     result = not sheet_changed(name)
-            if not result:
+            if not result or not same_formulas(name):
                 changed.add(name)
     return changed

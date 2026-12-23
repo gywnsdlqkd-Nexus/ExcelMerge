@@ -41,7 +41,7 @@ def test_p1_values(tmp_path):
     assert oracle_values(p, "S") == [
         ["1.5", "3", "1e-05", "0.30000000000000004", "0", "abc", " 12 ", "0x10", "5", "5e-324"],
         # observed: the literal CR LF of an inline string reads as LF (same engine natively)
-        ["", "", "true", "false", "true", "a\nb", "", "", "", ""]]
+        ["#DIV/0!", "#N/A", "true", "false", "true", "a\nb", "", "", "", ""]]
 
 
 def test_p1_nonfinite_leaves_calamine(tmp_path, monkeypatch):
@@ -68,7 +68,7 @@ def test_p3_geometry_and_p5_trailing_error(tmp_path):
                                          ("Empty", [])])
     assert oracle_values(p, "S") == [["", "", ""], ["", "", ""], ["", "", "3"]]
     e = oracle_values(p, "E")
-    assert len(e) == 4 and all(len(r) == 6 for r in e) and e[2][2] == "3" and e[3][5] == ""
+    assert len(e) == 4 and all(len(r) == 6 for r in e) and e[2][2] == "3" and e[3][5] == "#N/A"
     assert oracle_values(p, "Empty") == []
     assert oracle_values(p, "missing") == []
     assert oracle_values(p, None) == oracle_values(p, "S")
@@ -87,12 +87,12 @@ def test_sheet_names_entities_and_order(tmp_path):
 
 def test_content_equal_quirks_mode0(tmp_path, monkeypatch):
     """2.2: text comparison quirks of the oracle (number 1 == text "1", True == "true",
-    date == its ISO text, error == empty, missing sheet == empty sheet)."""
+    date == its ISO text, error == its text, missing sheet == empty sheet)."""
     monkeypatch.setenv("EXCELMERGE_NATIVE", "0")
     a = write_book(tmp_path / "a.xlsx", [("S", [num(0, 0, "1"), boolean(0, 1, "1"),
                                                 num(0, 2, "45000", s=XF_DATE), err(0, 3), num(0, 4, "9")])])
     b = write_book(tmp_path / "b.xlsx", [("S", [istr(0, 0, "1"), istr(0, 1, "true"),
-                                                istr(0, 2, "2023-03-15"), num(0, 4, "9")])])
+                                                istr(0, 2, "2023-03-15"), istr(0, 3, "#N/A"), num(0, 4, "9")])])
     assert folder_compare.content_equal(a, b) is True
     c = write_book(tmp_path / "c.xlsx", [("S", [num(0, 0, "1"), num(0, 1, "2")])])
     d = write_book(tmp_path / "d.xlsx", [("S", [num(0, 0, "1")])])

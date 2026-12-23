@@ -14,8 +14,8 @@ import threading
 import contextlib
 from collections import OrderedDict
 
-from . import ooxml
-from .constants import bool_to_str
+from . import cell_scan, ooxml
+from .constants import ErrorText, bool_to_str
 from .uasset_parser import load_uasset_as_matrix
 from .logutil import log
 
@@ -142,6 +142,7 @@ def clear_values_cache() -> None:
     """값 캐시 비우기(테스트/저장 후 강제 무효화용). 진행 중 로드는 건드리지 않는다."""
     with _values_cache_lock:
         _values_cache.clear()
+        _uncached_cache.clear()
 
 
 # 파이썬 전용 읽기 문맥(읽기 설계 v2 6.3·7.4) — 스레드마다 따로. 이 안의 load_values_any 는
@@ -273,11 +274,24 @@ def _load_values_calamine(path, sheet_name=None) -> list[list[str]]:
     sheet_name 규칙은 _pick_worksheet와 동일(None=첫 시트, 없으면 []).
     사용 불가/파싱 실패 시 예외를 던져 openpyxl 폴백을 유도한다.
     skip_empty_area=False 로 openpyxl과 좌표(선행 빈 행/열)를 일치시킨다.
-    문자열화는 _cell_to_str로 통일해 openpyxl 경로와 동일한 표기를 보장한다."""
+    문자열화는 _cell_to_str로 통일해 openpyxl 경로와 동일한 표기를 보장한다.
+    calamine 은 오류 칸을 빈 글자로 주므로 시트 XML 에서 오류 글자를 채운다(_fill_errors). 모르는 오류값
+    (#CALC! …)이 있으면 파일을 읽지 못하므로, 그 값만 바꾼 사본으로 읽고 원래 글자를 채운다."""
     cal = _get_calamine()
     if cal is None:
         raise RuntimeError("calamine unavailable")
-    wb = cal.load_workbook(path)
+    try:
+        rows = _calamine_rows(cal, path, sheet_name)
+    except Exception:
+        copy = _without_new_errors(path)
+        if copy is None:
+            raise
+        rows = _calamine_rows(cal, copy, sheet_name)
+    return _fill_errors(rows, path, sheet_name)
+
+
+def _calamine_rows(cal, src, sheet_name) -> list[list[str]]:
+    wb = cal.load_workbook(src)
     try:
         names = list(wb.sheet_names)
         if sheet_name is None:
@@ -301,26 +315,70 @@ _ERROR_CELL_RE = re.compile(
 _KNOWN_ERRORS = frozenset({b"#DIV/0!", b"#N/A", b"#NAME?", b"#NULL!", b"#NUM!", b"#REF!", b"#VALUE!"})
 
 
-def _without_new_errors(path: str) -> io.BytesIO:
-    """calamine 이 모르는 오류값을 #N/A 로 바꾼 사본(메모리) — 저장 검증이 두 파일을 같은 도구로 읽을 때만 쓴다."""
+def _fill_errors(rows: list, path: str, sheet_name=None) -> list:
+    """읽은 값(rows)의 오류 칸을 오류 글자(ErrorText)로 채운다. xlsx/xlsm 이 아니면(.xls · .xlsb) 그대로 둔다."""
+    data = _sheet_xml(path, sheet_name)
+    try:
+        cells = cell_scan.error_cells(data) if data else ()
+    except Exception:
+        log.warning("오류 칸을 찾지 못했습니다: %s", path, exc_info=True)
+        return rows
+    for r, c, text in cells:
+        if r < len(rows) and c < len(rows[r]):
+            rows[r][c] = ErrorText(text)
+    return rows
+
+
+def _sheet_xml(path: str, sheet_name=None):
+    """시트 XML 바이트. xlsx/xlsm 모양이 아니거나 그 시트가 없으면 None.
+
+    파일을 통째로 읽고 바로 닫는다 — 압축을 푸는 동안 열어 두면 그 사이의 저장이 파일을 바꿔 넣지 못한다."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(2)
+            raw = head + f.read() if head == b"PK" else b""
+        if not raw:
+            return None
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            part = ooxml.readable_sheet_path(z, sheet_name)
+            return z.read(part) if part else None
+    except (OSError, zipfile.BadZipFile, KeyError):
+        return None
+    except Exception:                       # 지원하지 않는 압축 등 — 값은 calamine 이 읽었다
+        log.warning("시트 XML 을 읽지 못했습니다: %s", path, exc_info=True)
+        return None
+
+
+def _without_new_errors(path: str):
+    """calamine 이 모르는 오류값을 #N/A 로 바꾼 사본(메모리). 바꿀 칸이 없으면 None."""
+    changed = [False]
+
+    def known(m):
+        if m.group(2) in _KNOWN_ERRORS:
+            return m.group(0)
+        changed[0] = True
+        return m.group(1) + b"#N/A"
+
     buf = io.BytesIO()
-    with zipfile.ZipFile(path) as zin, zipfile.ZipFile(buf, "w") as zout:
+    try:
+        zin = zipfile.ZipFile(path)
+    except (OSError, zipfile.BadZipFile):
+        return None
+    with zin, zipfile.ZipFile(buf, "w") as zout:
         for item in zin.infolist():
             data = zin.read(item.filename)
             if item.filename.startswith("xl/worksheets/") and item.filename.endswith(".xml"):
-                data = _ERROR_CELL_RE.sub(
-                    lambda m: m.group(1) + (m.group(2) if m.group(2) in _KNOWN_ERRORS else b"#N/A"), data)
+                data = _ERROR_CELL_RE.sub(known, data)
             zout.writestr(item.filename, data)
     buf.seek(0)
-    return buf
+    return buf if changed[0] else None
 
 
 def load_pairs_same_way(before_path: str, after_path: str, sheet_name=None):
     """저장 전 · 뒤 파일을 **같은 도구로** 읽은 (전, 뒤) 쌍들. 둘 다 calamine 이 읽는 파일이면 없다.
 
-    calamine 은 #CALC! · #SPILL! 이 한 칸만 있어도 파일을 못 읽어 openpyxl 이 대신 읽는데, 둘은 날짜와 오류
-    칸을 다른 글자로 준다('2026-01-01' ↔ '2026-01-01 00:00:00', '' ↔ '#N/A'). 병합 값이 어느 쪽 글자인지는
-    소스 파일이 정하므로 두 방식을 모두 준다.
+    calamine 이 못 읽는 파일은 openpyxl 이 대신 읽는데, 둘은 날짜를 다른 글자로 준다
+    ('2026-01-01' ↔ '2026-01-01 00:00:00').
     """
     paths = (before_path, after_path)
     try:
@@ -329,14 +387,12 @@ def load_pairs_same_way(before_path: str, after_path: str, sheet_name=None):
         return
     except Exception:
         pass
-    for read in (lambda p: _load_values_pass_openpyxl(p, None, sheet_name),
-                 lambda p: _load_values_calamine(_without_new_errors(p), sheet_name)):
-        try:
-            pair = tuple(read(p) for p in paths)
-        except Exception:
-            log.debug("저장 전 · 뒤를 같은 도구로 읽지 못했습니다", exc_info=True)
-            continue
-        yield pair
+    try:
+        pair = tuple(_load_values_pass_openpyxl(p, None, sheet_name) for p in paths)
+    except Exception:
+        log.debug("저장 전 · 뒤를 같은 도구로 읽지 못했습니다", exc_info=True)
+        return
+    yield pair
 
 
 def _load_values_pass(path: str, progress=None, sheet_name=None) -> list[list[str]]:
@@ -369,7 +425,7 @@ def _load_values_pass_openpyxl(path: str, progress=None, sheet_name=None) -> lis
                 progress(i + 1, total)
         if progress is not None:
             progress(len(values), total)
-        return values
+        return _fill_errors(values, path, sheet_name)
     finally:
         _safe_close(wb)
 
@@ -710,7 +766,7 @@ def _native_load(mod, path, sheet_name):
     if sheet_name is not None and not isinstance(sheet_name, str):
         from . import native
         raise native.NativeRefused("R.arg")
-    r = mod.load_values(path, sheet_name)
+    r = mod.load_values(path, sheet_name, ErrorText)
     if not isinstance(r, list):
         from . import native
         raise native.NativeRefused("R.result")
@@ -838,6 +894,67 @@ def load_formula_flags_any(path: str, sheet_name=None) -> set:
         if row0 >= 0 and col0 >= 0:
             flags.add((row0, col0))
     return flags
+
+
+# 결과가 저장되지 않은 수식 — 비교를 읽을 때(백그라운드) 채우고 화면 · 저장 확인이 다시 쓴다.
+_UNCACHED_MAX = 32
+_uncached_cache: "OrderedDict[tuple, dict]" = OrderedDict()
+
+
+def uncached_formulas(path: str, sheet_name=None, *, scan: bool = True) -> dict:
+    """계산 결과가 저장되지 않은 수식 칸 {(행0, 열0): 수식} (cell_scan.uncached_formulas). 없거나 못 읽으면 {}.
+    값으로는 빈 셀로 보인다. scan=False 면 이미 읽어 둔 것만 본다(화면 스레드용)."""
+    if not path or os.path.splitext(path)[1].lower() not in _EXCEL_EXTS:
+        return {}
+    key = _values_cache_key(path, sheet_name)
+    with _values_cache_lock:
+        if key in _uncached_cache:
+            _uncached_cache.move_to_end(key)
+            return _uncached_cache[key]
+    if not scan:
+        return {}
+    try:
+        data = _sheet_xml(path, sheet_name)
+        found = cell_scan.uncached_formulas(data) if data else {}
+    except Exception:
+        log.warning("결과가 없는 수식을 찾지 못했습니다: %s", path, exc_info=True)
+        found = {}
+    with _values_cache_lock:
+        _uncached_cache[key] = found
+        while len(_uncached_cache) > _UNCACHED_MAX:
+            _uncached_cache.popitem(last=False)
+    return found
+
+
+def _same_sheet_xml(path_a: str, path_b: str, sheet_name) -> bool:
+    """두 파일의 시트 XML 이 바이트까지 같은가 — zip 의 크기 · CRC 만 본다(압축을 풀지 않는다)."""
+    seen = []
+    for p in (path_a, path_b):
+        with zipfile.ZipFile(p) as z:
+            part = ooxml.readable_sheet_path(z, sheet_name)
+            info = z.getinfo(part) if part else None
+            seen.append((info.file_size, info.CRC) if info else None)
+    return seen[0] == seen[1]
+
+
+def same_uncached_formulas(path_a: str, path_b: str, sheet_name=None) -> bool:
+    """**값이 모두 같은** 두 시트에서 결과가 저장되지 않은 수식의 본문도 같은가.
+
+    결과가 없는 수식은 값으로는 빈 셀이라, 본문이 다르거나 한쪽에만 수식이 있어도 같은 파일로 보였다. 결과가
+    저장된 수식은 본문을 견주지 않는다(값으로 비교한다)."""
+    if not path_a or not path_b:
+        return True
+    try:
+        if _same_sheet_xml(path_a, path_b, sheet_name):
+            return True
+    except Exception:                       # .xls 등 zip 이 아닌 파일 — 결과가 없는 수식을 알 수 없다
+        return True
+    a, b = uncached_formulas(path_a, sheet_name), uncached_formulas(path_b, sheet_name)
+    if a == b:
+        return True
+    where = {pos for pos in a.keys() | b.keys() if a.get(pos) != b.get(pos)}
+    fa, fb = (cell_scan.formulas_at(_sheet_xml(p, sheet_name) or b"<x/>", where) for p in (path_a, path_b))
+    return all(fa.get(pos) == fb.get(pos) for pos in where)
 
 
 def list_sheet_names(path: str) -> list[str]:

@@ -8,8 +8,13 @@
 · 통합문서에 수식이 있으면 저장 완료 안내에 '열 때 다시 계산된다' 를 붙인다(저장이
   workbook.xml 에 fullCalcOnLoad 를 둔다 — 그 전까지 파일의 수식 결과 캐시는 옛 값이다). Excel 이 이미
   수동 계산이면 따르지 않으므로 F9 도 함께 알린다.
+· 가져올 칸에 **계산 결과가 저장되지 않은 수식**이 있으면 저장을 시작하기 전에 묻는다(confirm_uncached) —
+  값으로 병합하므로 그 칸은 빈 셀이 된다.
 """
 from PyQt5.QtWidgets import QMessageBox
+
+from . import cell_scan, merge_notes
+from .loaders import uncached_formulas
 
 # Excel 의 계산 방식은 통합문서가 아니라 **Excel 전체**에 걸린다 — 처음 연 통합문서의 방식을 따른다. 수동 계산
 # 통합문서(44차에 37개)를 먼저 열어 둔 Excel 에서는 fullCalcOnLoad 를 둔 자동 계산 저장본도 다시 계산되지 않는다
@@ -65,6 +70,44 @@ def _wait(worker):
             worker.wait(10000)
     except RuntimeError:
         pass
+
+
+def uncached_text(cells) -> str:
+    """cells = [(셀 이름, 수식 본문)] — 가져올 칸 중 계산 결과가 저장되지 않은 수식."""
+    where, body = cells[0]
+    more = " …" if len(cells) > 1 else ""
+    return (f"가져올 셀 중 수식 {len(cells):,}개에 계산 결과가 저장되어 있지 않습니다. "
+            "계속하면 해당 셀은 빈 셀로 저장됩니다.\n"
+            f"예: {where} ={body[:80]}{more}\n\n"
+            "값을 가져올 파일을 Excel에서 열어 저장한 후 다시 비교하면 계산 결과를 병합할 수 있습니다.\n"
+            "빈 셀로 저장하시겠습니까?")
+
+
+def confirm_uncached(view, cells) -> bool:
+    """결과가 없는 수식이 빈 셀로 저장되기 전에 묻는다. 가져올 것 중에 없으면 묻지 않고 True."""
+    if not cells:
+        return True
+    ans = QMessageBox.question(view, "계산 결과가 없는 수식", uncached_text(cells),
+                               QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+    if ans == QMessageBox.Yes:
+        return True
+    view.status.showMessage("저장이 취소되었습니다. 계산 결과가 없는 수식이 포함되어 있습니다.")
+    return False
+
+
+def uncached_sources(sheets, layout, paths: dict) -> list:
+    """저장할 준비 전체에서 결과가 없는 수식 → [(셀 이름, 수식 본문)].
+
+    sheets = [(시트, 매트릭스, 행 메타, 열 메타, 준비)], paths = {결정: 값을 가져올 파일}."""
+    out = []
+    for name, matrix, row_meta, col_meta, decisions in sheets:
+        if not decisions:
+            continue
+        found = {d: uncached_formulas(p, name) for d, p in paths.items() if p}
+        out += [(merge_notes.cell_name(name, r, c), cell_scan.formula_text((r, c), found[d][(r, c)]))
+                for d, r, c in merge_notes.uncached_cells(matrix, row_meta, col_meta, decisions, layout,
+                                                          found)]
+    return out
 
 
 _DECLINED = "저장이 취소되었습니다. 수식 참조 오류가 발생하는 행 삭제가 포함되어 있습니다."

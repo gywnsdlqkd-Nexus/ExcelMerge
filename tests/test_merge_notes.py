@@ -22,11 +22,11 @@ def test_effects_and_tail_rows():
     m, rm = _two(a, b, [(0, 0), (1, 1), (2, None), (None, 2), (3, 3)])
     st = {(r, c): DIR_B2A for r in (1, 2, 3) for c in range(3)}
     lay = mn.layout2(DIR_B2A)
-    assert mn.merge_effects(m, rm, None, st, lay, {(1, 1), (2, 1)}) == (1, 1)   # 지울 행은 안 셈
+    assert mn.merge_effects(m, rm, None, st, lay, {(1, 1), (2, 1)}) == (1, 1, 0)   # 지울 행은 안 셈
     assert mn.merge_effects(m, rm, None, st, lay).formulas is None
     assert mn.misplaced_new_rows(rm, st, lay) == 1
     assert mn.misplaced_new_rows(rm[:-1], st, lay) == 0
-    assert mn.effects_text(mn.Effects(1, 1)) == "값으로 대체: 수식 1개 · 빈 셀 또는 오류 값으로 대체: 셀 1개"
+    assert mn.effects_text(mn.Effects(1, 1)) == "값으로 대체: 수식 1개 · 빈 셀로 대체: 셀 1개"
     assert mn.effects_text(mn.Effects(None, 0)) == ""
 
 
@@ -34,7 +34,7 @@ def test_source_only_column_is_ignored():
     m = [[("x", "ID", "ID"), ("x", "", "NewID")], [("x", "1", "1"), ("x", "", "5")]]
     cm = [(0, 0), (None, 1)]
     st = {(1, 1): DIR_B2A}
-    assert mn.merge_effects(m, [(0, 0), (1, 1)], cm, st, mn.layout2(DIR_B2A), set()) == (0, 0)
+    assert mn.merge_effects(m, [(0, 0), (1, 1)], cm, st, mn.layout2(DIR_B2A), set()) == (0, 0, 0)
 
 
 def test_read_only(tmp_path):

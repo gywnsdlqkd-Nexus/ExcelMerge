@@ -397,7 +397,8 @@ class DiffTableModel(QAbstractTableModel):
         r, c = index.row(), index.column()
         if role in (Qt.DisplayRole, Qt.EditRole):
             text = self.display_text(r, c)
-            return text if text != "" else None
+            # 오류 칸의 글자(ErrorText)는 str 하위 클래스라 Qt 가 글자로 받지 않는다 — 보통 글자로 넘긴다
+            return str(text) if text != "" else None
         if role == Qt.BackgroundRole:
             if self._mode != MODE_DIFF or not self.is_data_cell(r, c):
                 return None   # 기본(흰색) — 기존 아이템 없는 여분 셀과 동일

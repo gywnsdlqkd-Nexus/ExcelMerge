@@ -79,6 +79,7 @@ excel_diff_merge.py        진입점(인자 파싱 · 크래시로깅 설치 · 
 excelmerge/
   diff_engine.py           순수 diff 계산(키/행 매칭)
   diff_model.py            Qt 뷰-모델
+  cell_scan.py             시트 XML 에서 오류 칸 · 결과가 없는 수식 찾기
   loaders.py               값 로딩(calamine → openpyxl 폴백) · 시트명 · 수식 플래그
   xlsx_writer.py           sheet XML 직접 패치 저장(수식/서식 보존)
   folder_compare.py        폴더 비교 백엔드(바이트→내용 비교, 스레드풀)
