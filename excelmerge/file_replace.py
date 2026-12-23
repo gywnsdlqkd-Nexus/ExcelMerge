@@ -2,7 +2,8 @@
 
 대상 옆에 다 쓰고 확인한 임시 파일로 대상을 한 번에 바꾼다. 도중에 무엇이 실패해도 대상은 옛 내용이거나 완성된
 새 내용이다. Windows 에서는 ReplaceFileW 를 써서 대상의 권한 · 숨김 속성 · 대체 스트림 · 만든 날짜가 남는다
-(os.replace 는 임시 파일이 그 자리를 대신해 모두 초기화된다).
+(os.replace 는 임시 파일이 그 자리를 대신해 모두 초기화된다). ReplaceFileW 는 옛 파일을 치운 뒤 새 파일을 놓아 대상이
+잠깐 없어지므로, 대상의 다른 이름(하드 링크)에 대고 쓴 뒤 os.replace 로 한 번에 바꾼다(_swap_linked).
 """
 import ctypes
 import hashlib
@@ -81,7 +82,7 @@ def _remove(path: str, timeout: float = 1.0) -> None:
             time.sleep(0.05)
 
 
-def _replace_file_w(dst: str, src: str, backup: str) -> int:
+def _replace_file_w(dst: str, src: str, backup) -> int:
     """ReplaceFileW → 0(성공) 또는 Windows 오류 번호."""
     fn = ctypes.WinDLL("kernel32", use_last_error=True).ReplaceFileW
     fn.argtypes = [ctypes.c_wchar_p] * 3 + [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p]
@@ -119,8 +120,49 @@ def _open_to_delete(path: str, probe: bool = False) -> int:
         k.CloseHandle(h)
 
 
+def _swap_linked(src: str, dst: str, expect=None):
+    """대상이 한순간도 없어지지 않게, 권한 · 속성을 지키며 바꾼다 → 0 또는 '사용 중' 오류 번호. 이 방법을 쓸 수 없는
+    곳(하드 링크를 지원하지 않는 위치 등)이면 None. 실패하면 src 와 dst 는 처음 그대로다.
+
+    대상에 이름을 둘 더 붙인다. link 를 ReplaceFileW 로 바꾸면 대상의 권한 · 속성이 옮겨진 새 파일이 link 에 놓이고,
+    그것으로 대상을 한 번에 바꾼다. old 는 바꾸기 직전에 대상을 연 프로그램이 저장했는지 볼 옛 파일이다."""
+    link, old = _side_path(dst), _side_path(dst)
+    watch = dst in (expect or {})
+    try:
+        try:
+            os.link(dst, link)
+            if watch:
+                os.link(dst, old)
+        except OSError:
+            return None
+        err = _replace_file_w(link, src, None)
+        if err:
+            return err if err in _IN_USE else None
+        try:
+            changed = changed_file(expect)
+            if changed is not None:
+                raise FileChangedError(changed)
+            os.replace(link, dst)
+        except BaseException as e:
+            if os.path.lexists(link):
+                os.replace(link, src)            # 다시 해 볼 수 있게 되돌린다
+            if isinstance(e, PermissionError):
+                return 32                        # 지울 권한은 위에서 확인됐다 — 그 사이 누가 열었다
+            raise
+        if watch and file_stat(old) != expect[dst]:
+            keep, old = old, link                # 되돌리지 못하면 외부에서 저장한 내용은 여기에만 있다
+            _bring_back(keep, dst)
+            raise FileChangedError(dst)
+        return 0
+    finally:
+        for p in (link, old):
+            if os.path.lexists(p):
+                _remove(p)
+
+
 def _swap_keeping(src: str, dst: str, expect=None) -> int:
-    """대상의 권한 · 속성을 지키며 바꾼다 → 0 또는 오류 번호. 실패해도 대상은 그 자리에 있다.
+    """대상의 권한 · 속성을 지키며 바꾼다 → 0 또는 오류 번호. 실패해도 대상은 그 자리에 있다. 하드 링크를 쓸 수 없는
+    위치에서만 쓴다 — 바꾸는 사이 대상이 아주 잠깐 없어진다.
 
     옛 파일을 옮겨 둘 이름을 직접 준다. 1177(옛 파일은 옮겼는데 새 파일을 못 옮김)이면 대상 자리가 비는데, 이름을
     주지 않으면 옛 파일이 어디로 갔는지 알 수 없다. 1175 · 1176 은 두 파일 모두 제자리에 있다.
@@ -194,7 +236,9 @@ def replace_file(src: str, dst: str, timeout: float = 3.0, *, expect=None):
         late = time.monotonic() >= end
         err = 0
         if sys.platform == "win32" and os.path.isfile(dst) and not os.path.islink(dst):
-            err = _swap_keeping(src, dst, expect)
+            err = _swap_linked(src, dst, expect)
+            if err is None:
+                err = _swap_keeping(src, dst, expect)
             if not err:
                 return file_stat(dst)
             tries += err not in _IN_USE

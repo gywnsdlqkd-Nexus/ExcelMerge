@@ -94,7 +94,7 @@ def _dress(path):
 # ── 1) 파일 바꾸기 ────────────────────────────────────────────────────────────
 
 @windows
-def test_saving_a_cell_keeps_permissions_and_attributes(tmp_path):
+def test_saving_a_cell_keeps_permissions_and_attributes(tmp_path, links):
     p = _book(tmp_path / "Inventaire.xlsx", {"Stock": [["Réf", "Qté"], ["A-1", 4]]})
     check, before = _dress(p), os.stat(p).st_mtime_ns
     xlsx_writer._write_patches_to_file(p, {"B2": "9"}, sheet_name="Stock")
@@ -113,7 +113,7 @@ def _fake_replace(code, times, *, moved=False, gone=False):
         if left[0] <= 0:
             return real(dst, src, backup)
         left[0] -= 1
-        if moved:
+        if moved and backup:                     # 옮겨 둘 이름이 없으면 옮긴 채 멈추지 않는다
             os.rename(dst, backup)
         if gone:
             os.remove(dst)
@@ -121,11 +121,99 @@ def _fake_replace(code, times, *, moved=False, gone=False):
     return fake
 
 
+@pytest.fixture(params=["links", "no-links"])
+def links(request, monkeypatch):
+    """하드 링크를 쓸 수 있는 위치와 없는 위치(FAT · 일부 파일 서버)."""
+    from excelmerge import file_replace
+    if request.param == "no-links":
+        def unsupported(*_a, **_k):
+            raise OSError(1, "Incorrect function")
+        monkeypatch.setattr(file_replace.os, "link", unsupported)
+    return request.param
+
+
+@windows
+def test_target_never_disappears_while_it_is_replaced(tmp_path):
+    """바꾸는 순간에 다른 프로그램이 열어도 파일이 있어야 한다 — ReplaceFileW 만 쓰면 잠깐 없어진다."""
+    from excelmerge import file_replace
+    dst = tmp_path / "orders.xlsx"
+    dst.write_bytes(b"old")
+    look = ctypes.WinDLL("kernel32").GetFileAttributesW
+    look.argtypes, look.restype = [ctypes.c_wchar_p], ctypes.c_uint32
+    seen, stop = [0, 0], threading.Event()
+
+    def watch():
+        while not stop.is_set():
+            seen[look(str(dst)) == 0xFFFFFFFF] += 1
+    t = threading.Thread(target=watch)
+    t.start()
+    try:
+        for i in range(300):
+            src = tmp_path / "new.tmp"
+            src.write_bytes(b"%d" % i)
+            file_replace.replace_file(str(src), str(dst), expect={str(dst): file_replace.file_stat(str(dst))})
+    finally:
+        stop.set()
+        t.join()
+    assert seen[0] > 300 and not seen[1], seen
+    assert dst.read_bytes() == b"299" and _names(tmp_path) == ["appdata", "orders.xlsx"]
+
+
+@windows
+def test_file_opened_at_the_last_moment_is_waited_for(tmp_path, monkeypatch):
+    """권한을 옮긴 뒤 바꾸기 직전에 누가 연 경우 — 새 내용을 잃지 않고 기다렸다 바꾼다."""
+    from excelmerge import file_replace
+    src, dst = tmp_path / "new.tmp", tmp_path / "orders.xlsx"
+    src.write_bytes(b"new")
+    dst.write_bytes(b"old")
+    check, real, held = _dress(dst), file_replace._replace_file_w, []
+
+    def then_open(*a):
+        err = real(*a)
+        if not held:
+            held.append(open(dst, "rb"))
+            threading.Timer(0.3, held[0].close).start()
+        return err
+    monkeypatch.setattr(file_replace, "_replace_file_w", then_open)
+    file_replace.replace_file(str(src), str(dst), expect={str(dst): file_replace.file_stat(str(dst))})
+    assert held and dst.read_bytes() == b"new"
+    check()
+    assert _names(tmp_path) == ["appdata", "orders.xlsx"]
+
+
+@windows
+@pytest.mark.parametrize("stuck", [False, True])
+def test_change_saved_during_the_replacement_itself_is_not_lost(tmp_path, monkeypatch, stuck):
+    """마지막 확인을 지난 뒤 대상을 연 프로그램이 저장한 경우 — 되돌리고, 못 되돌리면 어디 있는지 알린다."""
+    from excelmerge import file_replace
+    src, dst = tmp_path / "new.tmp", tmp_path / "plan.xlsx"
+    src.write_bytes(b"ours")
+    dst.write_bytes(b"old")
+    real, calls = os.replace, []
+
+    def replace(a, b):
+        calls.append(a)
+        if len(calls) == 1:
+            with open(b, "r+b") as f:
+                f.write(b"theirs")
+        elif stuck:
+            raise PermissionError(13, "denied", a, 5, b)
+        return real(a, b)
+    monkeypatch.setattr(file_replace.os, "replace", replace)
+    monkeypatch.setattr(file_replace._bring_back, "__defaults__", (0.1,))
+    with pytest.raises(file_replace.OriginalMovedError if stuck else file_replace.FileChangedError) as e:
+        file_replace.replace_file(str(src), str(dst), expect={str(dst): file_replace.file_stat(str(dst))})
+    if stuck:
+        assert open(str(e.value).splitlines()[-1], "rb").read() == b"theirs"
+    else:
+        assert dst.read_bytes() == b"theirs" and _names(tmp_path) == ["appdata", "plan.xlsx"]
+
+
 @windows
 @pytest.mark.parametrize("times", [2, 10_000])
 @pytest.mark.parametrize("code,state", [(1175, {}), (1176, {}), (1176, {"gone": True}), (1177, {"moved": True}),
                                         (32, {}), (5, {}), (50, {}), (1, {})])
-def test_target_is_never_missing_after_a_failed_replace(tmp_path, monkeypatch, code, state, times):
+def test_target_is_never_missing_after_a_failed_replace(tmp_path, monkeypatch, links, code, state, times):
     from excelmerge import file_replace
     src, dst = tmp_path / "new.tmp", tmp_path / "orders.xlsx"
     src.write_bytes(b"complete new")
@@ -138,7 +226,7 @@ def test_target_is_never_missing_after_a_failed_replace(tmp_path, monkeypatch, c
 
 @windows
 @pytest.mark.parametrize("code,state", [(1175, {}), (1176, {}), (1177, {"moved": True}), (5, {}), (32, {})])
-def test_old_contents_stay_when_nothing_can_replace_the_file(tmp_path, monkeypatch, code, state):
+def test_old_contents_stay_when_nothing_can_replace_the_file(tmp_path, monkeypatch, links, code, state):
     from excelmerge import file_replace
     src, dst = tmp_path / "new.tmp", tmp_path / "orders.xlsx"
     src.write_bytes(b"complete new")
@@ -172,7 +260,7 @@ def test_moved_original_that_is_locked_still_leaves_a_target(tmp_path, monkeypat
 
 
 @windows
-def test_a_reader_that_stays_open_is_reported_as_in_use(tmp_path):
+def test_a_reader_that_stays_open_is_reported_as_in_use(tmp_path, links):
     src, dst = tmp_path / "new.tmp", tmp_path / "orders.xlsx"
     src.write_bytes(b"new")
     dst.write_bytes(b"old")
@@ -182,7 +270,7 @@ def test_a_reader_that_stays_open_is_reported_as_in_use(tmp_path):
     assert dst.read_bytes() == b"old"
 
 
-def test_change_made_while_waiting_for_the_file_is_not_overwritten(tmp_path):
+def test_change_made_while_waiting_for_the_file_is_not_overwritten(tmp_path, links):
     """바꾸려고 기다리던 파일을 연 프로그램이 그 사이에 저장하고 닫는 경우."""
     from excelmerge.file_replace import FileChangedError, file_stat, replace_file
     src, dst = tmp_path / "new.tmp", tmp_path / "plan.xlsx"
@@ -203,7 +291,7 @@ def test_change_made_while_waiting_for_the_file_is_not_overwritten(tmp_path):
 
 
 @windows
-def test_change_made_between_the_check_and_the_replacement_is_brought_back(tmp_path, monkeypatch):
+def test_change_made_between_the_check_and_the_replacement_is_brought_back(tmp_path, monkeypatch, links):
     from excelmerge import file_replace
     src, dst = tmp_path / "new.tmp", tmp_path / "plan.xlsx"
     src.write_bytes(b"ours")
@@ -235,7 +323,7 @@ def test_file_that_appeared_after_the_comparison_is_not_overwritten(tmp_path):
 
 @windows
 @pytest.mark.parametrize("code", [1175, 1176, 1177])
-def test_location_that_always_refuses_replacefile_does_not_wait_long(tmp_path, monkeypatch, code):
+def test_location_that_always_refuses_replacefile_does_not_wait_long(tmp_path, monkeypatch, links, code):
     """ReplaceFileW 를 늘 거절하는 파일 서버에서 파일마다 3초씩 기다리면 폴더 병합이 몇 분씩 걸린다."""
     from excelmerge import file_replace
     src, dst = tmp_path / "new.tmp", tmp_path / "orders.xlsx"
@@ -272,7 +360,7 @@ def test_failed_copy_leaves_the_target_as_it_was(tmp_path):
 
 
 @windows
-def test_folder_merge_keeps_the_target_attributes(tmp_path):
+def test_folder_merge_keeps_the_target_attributes(tmp_path, links):
     a, b = tmp_path / "A", tmp_path / "B"
     a.mkdir(), b.mkdir()
     src = _book(a / "給与.xlsx", {"表": [["社員", "額"], ["佐藤", 30]]})
