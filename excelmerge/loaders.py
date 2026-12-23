@@ -649,7 +649,7 @@ def _utf16_broken(path: str) -> ValueError:
         f"원본 파일을 확인하세요.\n{path}")
 
 
-# 글자 파일을 읽은 방법 안내 {경로(normcase): 문구} — 화면이 '비교 완료' 에 덧붙인다(text_decode_note).
+# 글자 파일을 읽은 방법 안내 {경로(normcase): (파일 이름 앞 글, 뒤 글)} — 화면이 '비교 완료' 에 덧붙인다(text_decode_note).
 _text_notes: dict = {}
 # 손상되어 \xNN 꼴로 표시한 자리의 원래 값 {경로(normcase): (값, …)} — 폴더 비교가 원본에 '\xNN' 글자가 적힌
 # 파일과 구분한다(text_damage).
@@ -661,11 +661,11 @@ def _note_key(path: str) -> str:
     return os.path.normcase(os.path.abspath(path))
 
 
-def text_decode_note(path: str) -> str:
-    """그 파일을 마지막으로 읽을 때 남긴 안내(없으면 ""). 예: 추정한 인코딩, 손상된 바이트 수."""
-    if not path:
-        return ""
-    return _text_notes.get(_note_key(path), "")
+def text_decode_note(path: str, name: str = "") -> str:
+    """그 파일을 마지막으로 읽을 때 남긴 안내(없으면 ""). 예: 추정한 인코딩, 손상된 바이트 수.
+    name 을 주면 파일 이름 대신 쓴다 — 3파일은 사본을 읽어 파일 이름이 사용자가 연 것과 다르다."""
+    note = _text_notes.get(_note_key(path)) if path else None
+    return (name or os.path.basename(path)).join(note) if note else ""
 
 
 def text_damage(path: str) -> tuple:
@@ -695,13 +695,11 @@ def _show_damage(text: str, path: str, utf8: bool) -> str:
         return slash + (f"x{n - 0xDC00:02x}" if utf8 else f"u{n:04x}")
 
     text = _LONE_SURROGATE.sub(shown, text)
-    name = os.path.basename(path) if path else "파일"
     what = (f"손상된 바이트 {len(found)}개를 \\xNN" if utf8
             else f"손상된 문자 {len(found)}개를 \\uNNNN")
-    note = f"⚠ {name}: {what} 형식으로 표시함"
-    log.warning("%s (%s)", note, path)
+    log.warning("%s 형식으로 표시함 (%s)", what, path)
     if path:
-        _text_notes[_note_key(path)] = note
+        _text_notes[_note_key(path)] = "⚠ ", f": {what} 형식으로 표시함"
         _text_damage[_note_key(path)] = tuple(found)
     return text
 
@@ -761,7 +759,7 @@ def _decode_guessed(data: bytes, path: str) -> str:
     else:
         text, label = codecs.charmap_decode(data, "strict", _CP1252_LOSSLESS)[0], "CP1252"
     if path:
-        _text_notes[_note_key(path)] = f"{os.path.basename(path)} 인코딩: {label}(추정)"
+        _text_notes[_note_key(path)] = "", f" 인코딩: {label}(추정)"
     return text
 
 
@@ -963,13 +961,12 @@ def align_json_tables(paths, tables) -> list:
     return out
 
 
-def json_section_note(a_data, b_data) -> str:
-    """두 JSON 의 표가 다른 이름의 항목에서 왔을 때의 안내(같거나 표가 아니면 ""). 칸에는 드러나지 않는다."""
-    a, b = getattr(a_data, "section", None), getattr(b_data, "section", None)
-    if a is None or b is None or a == b:
+def json_section_note(*tables, names=("A", "B")) -> str:
+    """JSON 들의 표가 다른 이름의 항목에서 왔을 때의 안내(같거나 표가 아니면 ""). 칸에는 드러나지 않는다."""
+    found = [(name, d.section) for name, d in zip(names, tables) if getattr(d, "section", None) is not None]
+    if len({section for _n, section in found}) < 2:
         return ""
-    return "표 항목 이름이 다름: " + ", ".join(
-        f"{side} {name or '(없음)'}" for side, name in (("A", a), ("B", b)))
+    return "표 항목 이름이 다름: " + ", ".join(f"{name} {section or '(없음)'}" for name, section in found)
 
 
 def load_csv_as_matrix(path: str, progress=None) -> list[list[str]]:

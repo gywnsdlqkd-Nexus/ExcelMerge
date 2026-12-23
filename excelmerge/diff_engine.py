@@ -43,9 +43,14 @@ def row_key(value, split=frozenset()):
 
 
 def body_keys(data: list, kc, n_head: int) -> list:
-    """본문 행 [(원본 행 번호, 행, 적힌 그대로의 키)] — 값이 하나도 없는 행은 뺀다. kc: 그 파일의 키 열."""
+    """본문 행 [(원본 행 번호, 행, 적힌 그대로의 키)] — 값이 하나도 없는 행은 뺀다. kc: 그 파일의 키 열.
+    JSON 의 표 밖 항목(loaders.JsonTable)은 어느 열이 키든 경로로 맞추고, 앞에 표식을 붙여 레코드와 짝짓지 않는다."""
     out = []
+    extra = len(data) - getattr(data, "extra_rows", 0)
     for i, row in enumerate(data[n_head:], start=n_head):
+        if i >= extra:
+            out.append((i, row, "\x01" + row[data.path_col]))
+            continue
         k = row[kc] if (kc is not None and kc < len(row)) else ""
         if isinstance(k, ErrorText):
             k = ""                     # 오류 칸은 키가 아니다(행은 비교에 남는다)
@@ -293,7 +298,7 @@ def _match_columns(a_data, b_data, key_row, unnamed_tail):
         return col_meta, False
     fits, sure = _check_positions(a_data, b_data, kr, w, full)
     if unnamed_tail:
-        return ([(c, c) for c in range(w)] if fits else col_meta), False
+        return ([(c, c) for c in range(w)] if fits or (sure and fits is False) else col_meta), False
     # 3파일 — 확실할 때만 위치로 맞추고, 그렇지 않으면 사람이 보게 한다. 이름 없는 꼬리 열은 세 파일을 함께
     # 보는 쪽(match_columns3)이 붙이므로 이름 있는 열 수가 같아야 위치 짝을 쓸 수 있다.
     if fits and sure and na == nb:
@@ -312,6 +317,8 @@ def _check_positions(a_data, b_data, kr, width, pairs):
     **우연히 같을 몫을 뺀** 비율(_agreement)로 잰다 — 거의 0 인 플래그 열끼리는 상관없는 열이어도 대부분
     같아 보이기 때문이다. 늘 같은 값인 열은 근거가 되지 않는다. 한쪽에만 있는 열로 갈라진 짝은 '맞지 않음'(0)
     으로 센다. 동점이면 이름 짝을 따른다 — 값이 똑같은 두 열을 맞바꾼 것일 수 있다.
+    (False, True) 는 자리가 다른 열이 모두 양쪽에서 늘 같은 값인데 이름 짝이 열을 한쪽 전용으로 가른 경우다 —
+    플래그 열의 이름이나 첫 행의 한 칸만 바뀐 것이라 2파일은 위치로 맞춘다.
     """
     same = [a for a, b in pairs if a == b]
     moved = sorted(set(range(width)) - set(same))
@@ -342,7 +349,7 @@ def _check_positions(a_data, b_data, kr, width, pairs):
         else:
             bad += 1
     if not good:
-        return False, False
+        return False, not bad and any(c not in by_a or c not in by_b for c in moved)
     return (None if bad else True), not (bad or unsure)
 
 
@@ -462,6 +469,18 @@ def _cell_status(a_val: str, b_val: str) -> str:
     return STATUS_SAME
 
 
+def row_order(*datas) -> list:
+    """행 순서 비교의 행 짝 [(파일마다 원본 행 번호 | None)]. JSON 의 표 밖 항목은 레코드 수가 다르면 상대의
+    레코드와 같은 자리에 오므로, 레코드 아래에서 경로끼리 맞춘다."""
+    ends = [len(d) - getattr(d, "extra_rows", 0) for d in datas]
+    out = [tuple(i if i < n else None for n in ends) for i in range(max(ends))]
+    paths: dict = {}
+    for f, (d, n) in enumerate(zip(datas, ends)):
+        for i in range(n, len(d)):
+            paths.setdefault(match_key(d[i][d.path_col]), [None] * len(datas))[f] = i
+    return out + [tuple(p) for p in paths.values()]
+
+
 def _compute_diff_row_order(
     a_data: list[list], b_data: list[list],
 ) -> tuple[list[list], list[tuple[int | None, int | None]]]:
@@ -470,21 +489,17 @@ def _compute_diff_row_order(
         (max(len(r) for r in a_data) if a_data else 0),
         (max(len(r) for r in b_data) if b_data else 0),
     )
-    n = max(len(a_data), len(b_data))
     diff_matrix: list[list] = []
-    row_meta: list[tuple] = []
-    for i in range(n):
-        a_row = a_data[i] if i < len(a_data) else []
-        b_row = b_data[i] if i < len(b_data) else []
+    row_meta = row_order(a_data, b_data)
+    for a_idx, b_idx in row_meta:
+        a_row = a_data[a_idx] if a_idx is not None else []
+        b_row = b_data[b_idx] if b_idx is not None else []
         row = []
         for c in range(cols):
             av = a_row[c] if c < len(a_row) else ""
             bv = b_row[c] if c < len(b_row) else ""
             row.append((_cell_status(av, bv), av, bv))
         diff_matrix.append(row)
-        a_idx = i if i < len(a_data) else None
-        b_idx = i if i < len(b_data) else None
-        row_meta.append((a_idx, b_idx))
     return diff_matrix, row_meta
 
 

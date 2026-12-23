@@ -59,7 +59,7 @@ from .widgets import FreezeController, MinimapScrollBar, SheetTabBar
 from .xlsx_writer import _is_file_locked
 from . import save_guard
 from .diff_engine import name_text
-from .loaders import uncached_formulas
+from .loaders import json_section_note, text_decode_note, uncached_formulas, with_extra_keys
 from .merge_notes import uncached_note
 
 _WRITABLE = (".xlsx", ".xlsm")
@@ -1173,6 +1173,9 @@ class Diff3View(QWidget):
         self.status.begin_busy(owner=self._read_owner)
         self._diff_token += 1
         cm3 = usable_col_meta3(self._col_match, self._key_col)
+        # JSON 의 표 밖 항목은 경로를 키 열에 보인다(2파일과 같다)
+        keys = cm3[self._key_col] if cm3 else (max(self._key_col, 0),) * 3
+        self._raw = tuple(with_extra_keys(d, c) for d, c in zip(self._raw, keys))
         self._pending_risk = self._risk_of(cm3)
         w = Diff3Worker(*self._raw, self._key_col, self._key_row, self._excluded_cols,
                         self._diff_token, mode, cm3,
@@ -1259,9 +1262,17 @@ class Diff3View(QWidget):
                 "(자동 병합 제외, 확인 필요)" if dropped else "")
         if self._auto_risk and not (mode == "load" and self._auto_on_load):
             warn += f"  | ⚠ {self._auto_risk}(자동 병합 제외)"
-        self.status.showMessage(self._summary() + warn + note + self._uncached_label())
+        self.status.showMessage(self._summary() + warn + note + self._decode_notes_label()
+                                + self._uncached_label())
         self._flush_sheet_diff()
         self._focus_grid()
+
+    def _decode_notes_label(self) -> str:
+        """CSV · JSON 을 읽은 방법 안내(2파일과 같다). 가운데는 사본을 읽으므로 파일 이름 대신 자리로 적는다."""
+        names = [f"{_ROLE_NAME[role]} 파일" for role in _ROLES]
+        notes = [text_decode_note(p, n) for p, n in zip(self._read_paths(), names)]
+        notes.append(json_section_note(*self._raw, names=[_ROLE_NAME[role] for role in _ROLES]))
+        return "".join(f"  | {n}" for n in notes if n)
 
     def _uncached_label(self) -> str:
         """계산 결과가 저장되지 않은 수식 안내(2파일과 같다) — 읽을 때 세어 둔 것만 본다."""
