@@ -10,7 +10,11 @@
 
 진행률 바는 `addPermanentWidget` 로 우측에 얹은 숨김 위젯이며, 필요할 때만 표시된다.
 (업데이터의 QProgressDialog `_prog` 패턴과 동일한 확정/불확정 전환 규칙.)
+
+창보다 긴 문구는 오른쪽이 잘리므로 문구 전체를 항목마다 한 줄씩 툴팁에 둔다.
 """
+import html
+
 from PyQt5.QtWidgets import QStatusBar, QProgressBar
 
 
@@ -24,6 +28,11 @@ class StatusBar(QStatusBar):
         self._bar.hide()
         self.addPermanentWidget(self._bar)
         self._message_owner = self._bar_owner = None
+        self.messageChanged.connect(self._sync_tooltip)
+
+    def _sync_tooltip(self, message: str):
+        lines = [html.escape(p.strip()) for p in message.split("  | ") if p.strip()]
+        self.setToolTip(f"<qt>{'<br>'.join(lines)}</qt>" if lines else "")
 
     def showMessage(self, message, msecs=0, *, owner=None):
         # 같은 문구로 갱신하면 messageChanged가 발생하지 않으므로 호출 때 소유자를 바꾼다.

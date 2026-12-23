@@ -154,8 +154,15 @@ def uncached_note(counts) -> str:
     parts = [f"{name} {n:,}개" for name, n in counts if n]
     if not parts:
         return ""
-    return (f"  | ⚠ 계산 결과가 없는 수식: {', '.join(parts)}(빈 셀로 표시됨). "
-            "결과를 비교하려면 Excel에서 파일을 열어 저장하세요.")
+    return (f"  | ⚠ 계산 결과가 없는 수식: {', '.join(parts)}(빈 셀로 표시됨)"
+            "  | 수식 결과를 비교하려면 Excel에서 파일을 열어 저장하세요.")
+
+
+def order_notes(*notes) -> str:
+    """상태바에 이어 붙일 '  | …' 안내들 — ⚠ 가 붙은 것을 앞에 둔다. 창이 좁으면 뒤쪽이 잘린다."""
+    parts = [p for n in notes for p in n.split("  | ") if p]
+    parts.sort(key=lambda p: not p.startswith("⚠"))
+    return "".join(f"  | {p}" for p in parts)
 
 
 def cell_name(sheet, row: int, col: int) -> str:
