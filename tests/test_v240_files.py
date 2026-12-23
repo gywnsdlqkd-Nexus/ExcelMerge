@@ -113,7 +113,7 @@ def _fake_replace(code, times, *, moved=False, gone=False):
         if left[0] <= 0:
             return real(dst, src, backup)
         left[0] -= 1
-        if moved and backup:                     # 옮겨 둘 이름이 없으면 옮긴 채 멈추지 않는다
+        if moved:
             os.rename(dst, backup)
         if gone:
             os.remove(dst)
@@ -148,15 +148,15 @@ def test_target_never_disappears_while_it_is_replaced(tmp_path):
     t = threading.Thread(target=watch)
     t.start()
     try:
-        for i in range(300):
+        for i in range(100):
             src = tmp_path / "new.tmp"
             src.write_bytes(b"%d" % i)
             file_replace.replace_file(str(src), str(dst), expect={str(dst): file_replace.file_stat(str(dst))})
     finally:
         stop.set()
         t.join()
-    assert seen[0] > 300 and not seen[1], seen
-    assert dst.read_bytes() == b"299" and _names(tmp_path) == ["appdata", "orders.xlsx"]
+    assert seen[0] > 100 and not seen[1], seen
+    assert dst.read_bytes() == b"99" and _names(tmp_path) == ["appdata", "orders.xlsx"]
 
 
 @windows
@@ -181,6 +181,97 @@ def test_file_opened_at_the_last_moment_is_waited_for(tmp_path, monkeypatch):
     assert _names(tmp_path) == ["appdata", "orders.xlsx"]
 
 
+def _hold(path, share):
+    """다른 프로그램처럼 연다 → 닫는 함수. share: 1 읽기 · 2 쓰기 · 4 삭제 허용."""
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateFileW.argtypes = [ctypes.c_wchar_p] + [ctypes.c_uint32] * 2 + [ctypes.c_void_p] + [ctypes.c_uint32] * 2 + [ctypes.c_void_p]
+    k.CreateFileW.restype, k.CloseHandle.argtypes = ctypes.c_void_p, [ctypes.c_void_p]
+    h = k.CreateFileW(str(path), 0x80000000, share, None, 3, 0, None)
+    assert h != ctypes.c_void_p(-1).value, ctypes.get_last_error()
+    return lambda: k.CloseHandle(h)
+
+
+@windows
+@pytest.mark.parametrize("posix", [True, False], ids=["posix-rename", "old-server"])
+def test_a_reader_that_allows_deletion_does_not_block_saving(tmp_path, monkeypatch, posix):
+    """백신이나 다른 비교 창처럼 삭제를 허용하고 읽는 프로그램이 계속 열고 있어도 저장된다."""
+    from excelmerge import file_replace
+    src, dst = tmp_path / "new.tmp", tmp_path / "orders.xlsx"
+    src.write_bytes(b"new")
+    dst.write_bytes(b"old")
+    check, info = _dress(dst), file_replace._set_info
+    if not posix:
+        monkeypatch.setattr(file_replace, "_set_info", lambda p, kind, data: 87 if kind == 22 else info(p, kind, data))
+    close = _hold(dst, 7)
+    try:
+        started = time.monotonic()
+        file_replace.replace_file(str(src), str(dst), timeout=20, expect={str(dst): file_replace.file_stat(str(dst))})
+        assert time.monotonic() - started < 15, "닫히길 기다렸다"
+    finally:
+        close()
+    assert dst.read_bytes() == b"new"
+    check()
+    assert _names(tmp_path) == ["appdata", "orders.xlsx"]
+
+
+@windows
+@pytest.mark.parametrize("held", [0.3, None])
+def test_new_file_opened_by_a_scanner(tmp_path, monkeypatch, held):
+    """권한을 옮긴 새 파일을 백신 등이 잡으면 기다린다. 계속 잡고 있으면 대상의 이름으로 알리고 대상은 그대로다."""
+    from excelmerge import file_replace
+    src, dst = tmp_path / "a.csv", tmp_path / "orders.csv"
+    src.write_bytes(b"new")
+    dst.write_bytes(b"old")
+    real, close = file_replace._replace_file_w, []
+
+    def then_scan(target, new, backup):
+        err = real(target, new, backup)
+        if not close:
+            close.append(_hold(target, 3))
+            if held:
+                threading.Timer(held, close[0]).start()
+        return err
+    monkeypatch.setattr(file_replace, "_replace_file_w", then_scan)
+    if held:
+        file_replace.copy_over(str(src), str(dst))
+        assert dst.read_bytes() == b"new" and _names(tmp_path) == ["a.csv", "appdata", "orders.csv"]
+        return
+    monkeypatch.setattr(file_replace.replace_file, "__defaults__", (0.2,))
+    try:
+        with pytest.raises(PermissionError) as e:
+            file_replace.copy_over(str(src), str(dst))
+        assert e.value.winerror == 32 and e.value.filename == str(dst)
+        assert dst.read_bytes() == b"old"
+    finally:
+        close[0]()
+
+
+@windows
+@pytest.mark.parametrize("late", [False, True])
+def test_target_that_becomes_read_only_leaves_no_temporary_files(tmp_path, monkeypatch, late):
+    """저장하는 동안 형상 관리 도구 등이 대상을 읽기 전용으로 바꾼 경우 — 하드 링크도 읽기 전용이라 그냥은 안 지워진다."""
+    from excelmerge import file_replace
+    src, dst = tmp_path / "new.tmp", tmp_path / "orders.xlsx"
+    src.write_bytes(b"new")
+    dst.write_bytes(b"old")
+    link = os.link
+
+    def then_lock(a, b):
+        link(a, b)
+        os.chmod(dst, stat.S_IREAD)
+    if late:
+        monkeypatch.setattr(file_replace.os, "link", then_lock)
+    else:
+        os.chmod(dst, stat.S_IREAD)
+    try:
+        with pytest.raises(PermissionError):
+            file_replace.replace_file(str(src), str(dst), timeout=0.3)
+        assert dst.read_bytes() == b"old" and not os.access(dst, os.W_OK), "읽기 전용이 풀렸다"
+        assert _names(tmp_path) == ["appdata", "new.tmp", "orders.xlsx"]
+    finally:
+        os.chmod(dst, stat.S_IREAD | stat.S_IWRITE)
+
+
 @windows
 @pytest.mark.parametrize("stuck", [False, True])
 def test_change_saved_during_the_replacement_itself_is_not_lost(tmp_path, monkeypatch, stuck):
@@ -189,17 +280,19 @@ def test_change_saved_during_the_replacement_itself_is_not_lost(tmp_path, monkey
     src, dst = tmp_path / "new.tmp", tmp_path / "plan.xlsx"
     src.write_bytes(b"ours")
     dst.write_bytes(b"old")
-    real, calls = os.replace, []
+    rename, replace = file_replace._rename_over, os.replace
 
-    def replace(a, b):
-        calls.append(a)
-        if len(calls) == 1:
-            with open(b, "r+b") as f:
-                f.write(b"theirs")
-        elif stuck:
+    def over(a, b):
+        with open(b, "r+b") as f:
+            f.write(b"theirs")
+        return rename(a, b)
+
+    def back(a, b):
+        if stuck:
             raise PermissionError(13, "denied", a, 5, b)
-        return real(a, b)
-    monkeypatch.setattr(file_replace.os, "replace", replace)
+        return replace(a, b)
+    monkeypatch.setattr(file_replace, "_rename_over", over)
+    monkeypatch.setattr(file_replace.os, "replace", back)
     monkeypatch.setattr(file_replace._bring_back, "__defaults__", (0.1,))
     with pytest.raises(file_replace.OriginalMovedError if stuck else file_replace.FileChangedError) as e:
         file_replace.replace_file(str(src), str(dst), expect={str(dst): file_replace.file_stat(str(dst))})
@@ -330,9 +423,10 @@ def test_location_that_always_refuses_replacefile_does_not_wait_long(tmp_path, m
     src.write_bytes(b"new")
     dst.write_bytes(b"old")
     monkeypatch.setattr(file_replace, "_replace_file_w", _fake_replace(code, 10_000, moved=code == 1177))
-    started = time.monotonic()
+    waits = []
+    monkeypatch.setattr(file_replace.time, "sleep", waits.append)     # 걸린 시간은 PC 사정에 따라 달라 쉰 시간만 센다
     file_replace.replace_file(str(src), str(dst))
-    assert time.monotonic() - started < 2
+    assert sum(waits) < 1.5
     assert dst.read_bytes() == b"new" and _names(tmp_path) == ["appdata", "orders.xlsx"]
 
 

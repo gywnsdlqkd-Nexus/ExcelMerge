@@ -9,6 +9,8 @@ import ctypes
 import hashlib
 import os
 import shutil
+import stat
+import struct
 import sys
 import tempfile
 import time
@@ -76,13 +78,17 @@ def _remove(path: str, timeout: float = 1.0) -> None:
         except FileNotFoundError:
             return
         except OSError:
+            # 저장하는 사이 대상이 읽기 전용이 되면 그 하드 링크도 그렇다. 속성을 풀면 대상까지 풀리므로 그대로 지운다.
+            # FileDispositionInfoEx: DELETE | POSIX_SEMANTICS | IGNORE_READONLY_ATTRIBUTE
+            if sys.platform == "win32" and not _set_info(path, 21, struct.pack("<I", 0x13)):
+                return
             if time.monotonic() >= end:
                 log.warning("임시 파일을 지우지 못했습니다: %s", path, exc_info=True)
                 return
             time.sleep(0.05)
 
 
-def _replace_file_w(dst: str, src: str, backup) -> int:
+def _replace_file_w(dst: str, src: str, backup: str) -> int:
     """ReplaceFileW → 0(성공) 또는 Windows 오류 번호."""
     fn = ctypes.WinDLL("kernel32", use_last_error=True).ReplaceFileW
     fn.argtypes = [ctypes.c_wchar_p] * 3 + [ctypes.c_uint32, ctypes.c_void_p, ctypes.c_void_p]
@@ -120,36 +126,45 @@ def _open_to_delete(path: str, probe: bool = False) -> int:
         k.CloseHandle(h)
 
 
-def _swap_linked(src: str, dst: str, expect=None):
+def _swap_linked(src: str, dst: str, expect, end: float):
     """대상이 한순간도 없어지지 않게, 권한 · 속성을 지키며 바꾼다 → 0 또는 '사용 중' 오류 번호. 이 방법을 쓸 수 없는
     곳(하드 링크를 지원하지 않는 위치 등)이면 None. 실패하면 src 와 dst 는 처음 그대로다.
 
-    대상에 이름을 둘 더 붙인다. link 를 ReplaceFileW 로 바꾸면 대상의 권한 · 속성이 옮겨진 새 파일이 link 에 놓이고,
-    그것으로 대상을 한 번에 바꾼다. old 는 바꾸기 직전에 대상을 연 프로그램이 저장했는지 볼 옛 파일이다."""
-    link, old = _side_path(dst), _side_path(dst)
-    watch = dst in (expect or {})
+    대상에 link 라는 이름을 하나 더 붙이고 그것을 ReplaceFileW 로 바꾼다 — 권한 · 속성이 옮겨진 새 파일이 link 에,
+    옛 파일(대상과 같은 파일)이 old 에 놓인다. 그 link 로 대상을 한 번에 바꾼다. old 로는 바꾸기 직전에 대상을 연
+    프로그램이 저장했는지 본다. 읽기 전용이거나 지울 권한이 없는 대상은 link 도 지울 수 없어 시작하지 않는다."""
     try:
-        try:
-            os.link(dst, link)
-            if watch:
-                os.link(dst, old)
-        except OSError:
+        if os.stat(dst).st_file_attributes & stat.FILE_ATTRIBUTE_READONLY or _delete_denied(dst):
             return None
-        err = _replace_file_w(link, src, None)
+        link, old = _side_path(dst), _side_path(dst)
+        os.link(dst, link)
+    except OSError:
+        return None
+    try:
+        err = _replace_file_w(link, src, old)
         if err:
             return err if err in _IN_USE else None
         try:
-            changed = changed_file(expect)
-            if changed is not None:
-                raise FileChangedError(changed)
-            os.replace(link, dst)
+            while True:
+                changed = changed_file(expect)
+                if changed is not None:
+                    raise FileChangedError(changed)
+                err = _rename_over(link, dst)
+                if err == _ACCESS_DENIED:        # 삭제를 허용하고 열어 둔 파일도 이쪽은 바꿀 수 있다(파일 서버)
+                    err = _swap_keeping(link, dst, expect)
+                if not err:
+                    break
+                if time.monotonic() >= end:
+                    if not _give_back(link, src):
+                        raise PermissionError(13, ctypes.FormatError(32), dst, 32)
+                    return 32 if err == _ACCESS_DENIED else err
+                time.sleep(0.05)                 # 누가 대상이나 방금 만든 link 를 잠깐 열었다
         except BaseException as e:
-            if os.path.lexists(link):
-                os.replace(link, src)            # 다시 해 볼 수 있게 되돌린다
-            if isinstance(e, PermissionError):
-                return 32                        # 지울 권한은 위에서 확인됐다 — 그 사이 누가 열었다
+            _give_back(link, src)
+            if isinstance(e, OSError) and e.filename == link:
+                e.filename = src                 # 부른 쪽이 아는 이름으로 알린다
             raise
-        if watch and file_stat(old) != expect[dst]:
+        if dst in (expect or {}) and os.path.lexists(old) and file_stat(old) != expect[dst]:
             keep, old = old, link                # 되돌리지 못하면 외부에서 저장한 내용은 여기에만 있다
             _bring_back(keep, dst)
             raise FileChangedError(dst)
@@ -158,6 +173,51 @@ def _swap_linked(src: str, dst: str, expect=None):
         for p in (link, old):
             if os.path.lexists(p):
                 _remove(p)
+
+
+def _give_back(link: str, src: str, timeout: float = 1.0) -> bool:
+    """새 내용을 원래 임시 이름으로 돌려 다시 쓸 수 있게 한다."""
+    end = time.monotonic() + timeout
+    while os.path.lexists(link):
+        try:
+            os.replace(link, src)
+        except OSError:
+            if time.monotonic() >= end:
+                return False
+            time.sleep(0.05)
+    return os.path.lexists(src)
+
+
+def _rename_over(src: str, dst: str) -> int:
+    """src 의 이름을 dst 로 바꿔 dst 를 한 번에 대신한다 → 0 또는 '사용 중' · '액세스 거부' 오류 번호.
+
+    os.replace 는 누가 삭제를 허용하고 연 파일(백신 · 다른 비교 창)도 바꾸지 못한다. POSIX 방식은 바꿀 수 있고, 지원하지
+    않는 위치에서만 os.replace 를 쓴다."""
+    err = _set_info(src, 22, struct.pack("<IIQI", 3, 0, 0, len(n := os.path.abspath(dst).encode("utf-16-le"))) + n + b"\0\0")
+    if not err or err in _IN_USE:                # FileRenameInfoEx: REPLACE_IF_EXISTS | POSIX_SEMANTICS
+        return err
+    try:
+        os.replace(src, dst)
+        return 0
+    except PermissionError:
+        return _ACCESS_DENIED
+
+
+def _set_info(path: str, kind: int, data: bytes) -> int:
+    """SetFileInformationByHandle → 0 또는 Windows 오류 번호."""
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+                              ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+    k.CreateFileW.restype = ctypes.c_void_p
+    k.CloseHandle.argtypes = [ctypes.c_void_p]
+    k.SetFileInformationByHandle.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+    h = k.CreateFileW(path, 0x00110000, 7, None, 3, 0x00200000, None)     # DELETE | SYNCHRONIZE · 링크 자체
+    if h == ctypes.c_void_p(-1).value:
+        return ctypes.get_last_error() or 1
+    try:
+        return 0 if k.SetFileInformationByHandle(h, kind, data, len(data)) else ctypes.get_last_error() or 1
+    finally:
+        k.CloseHandle(h)
 
 
 def _swap_keeping(src: str, dst: str, expect=None) -> int:
@@ -236,7 +296,7 @@ def replace_file(src: str, dst: str, timeout: float = 3.0, *, expect=None):
         late = time.monotonic() >= end
         err = 0
         if sys.platform == "win32" and os.path.isfile(dst) and not os.path.islink(dst):
-            err = _swap_linked(src, dst, expect)
+            err = _swap_linked(src, dst, expect, end)
             if err is None:
                 err = _swap_keeping(src, dst, expect)
             if not err:
