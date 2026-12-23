@@ -352,7 +352,7 @@ class LooseTyper:
 
     def type_inserts(self, sheetdata, insert_rows, insert_kinds) -> tuple:
         """새 행들의 (행, 종류). 붙일 자리에 서식만 있는 칸이 있으면 그 서식에서 표시 형식만 바꾼다."""
-        by_num, first = _append_slot(sheetdata)
+        by_num, first = _append_slot(sheetdata, insert_rows)
         plans = []
         for i, cells in enumerate(insert_rows):
             row_el = by_num.get(first + i)

@@ -510,8 +510,8 @@ class StagedMergeWorker(QThread):
         """행을 지우는 시트를 임시 파일에 미리 써 보고 물을 것을 risks 에 모은다(원본은 읽기만)."""
         import tempfile
         for path, sheet, patches, inserts, deletes, del_cols, style_src, _n, scope in plans:
-            if not deletes:
-                continue                 # #REF! 는 행 삭제에서만 생긴다
+            if not deletes and not (inserts and array_ranges(path, sheet)):
+                continue                 # #REF! 는 행 삭제에서, 새 행의 값이 사라지는 것은 배열 수식 자리에서만 생긴다
             with tempfile.TemporaryDirectory(prefix="em_refcheck_") as td:
                 info: dict = {}
                 _write_patches_to_file(
@@ -521,6 +521,7 @@ class StagedMergeWorker(QThread):
                     native_scope=scope, allow_ref_breaks=True, info=info)
                 risks.extend(info.get("ref_breaks") or [])
                 risks.unmoved |= info.get("unmoved") or set()
+                risks.lost += info.get("array_cells") or []
 
     def _write_plans(self, plans, allow_ref_breaks) -> int:
         """계획들을 파일에 쓴다 → 준비한 칸 수 합.

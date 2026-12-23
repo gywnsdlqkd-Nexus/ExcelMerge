@@ -246,13 +246,15 @@ def write_merge3(template: str, out_path: str, sheets: list, sources: dict, *,
             for key, n in (("cells", len(patches)), ("new_rows", len(insert_list)),
                            ("del_rows", len(delete_rows)), ("del_cols", _count_filled(del_cols, matrix, col_meta)),
                            ("formulas", eff.formulas or 0), ("blanks", eff.blanks), ("errors", eff.errors),
-                           ("array_lost", len(arrays.lost)), ("array_rest", arrays.rest),
+                           ("array_rest", arrays.rest),
                            ("tail", misplaced_new_rows(
                                row_meta, {k: d for k, d in decisions.items() if k[0] in inserts},
                                layout3()))):
                 counts[key] += n
         risks.extend(info.get("ref_breaks") or [])
         risks.unmoved |= info.get("unmoved") or set()
+        risks.lost += info.get("array_cells") or []
+        counts["array_lost"] = len(risks.lost)
         risks.rest, risks.formulas = counts["array_rest"], counts["formulas"]
         if risks.must_ask() and not allow_ref_breaks:
             raise RefBreaksError(risks)
