@@ -2038,10 +2038,14 @@ def _set_cell_value(c_el, new_val: str, src=None):
 
     문자열은 인라인 문자열(t="inlineStr")로 쓴다. 예전의 t="str" 은 수식 결과용 형식이라
     Excel 이 앞뒤 공백을 잘라 읽었다. 공백·줄바꿈이 있으면 xml:space="preserve" 를 붙인다.
+
+    동적 배열 · 새 오류(#CALC! 등) · 셀 안의 그림에 붙는 메타데이터(cm · vm)도 뗀다. vm 을 남기면 Excel 이 새 값 대신
+    옛 오류를 보여 주고, 저장할 때 새 값을 버린다.
     """
     for child in list(c_el):
         c_el.remove(child)
-    c_el.attrib.pop("t", None)
+    for name in ("t", "cm", "vm"):
+        c_el.attrib.pop(name, None)
     if not _writes_value(new_val, src):
         return
     kind, raw = src if src else (None, None)
@@ -2874,6 +2878,21 @@ def _renumber_after_delete(sheetdata, deleted):
             f_el = c_el.find(_TAG_F)
             if f_el is not None and f_el.get("ref"):
                 f_el.set("ref", _shift_ref_rows(f_el.get("ref"), sorted_deleted))
+                if f_el.get("t") == "dataTable":
+                    _shift_table_inputs(f_el, deleted, sorted_deleted)
+
+
+def _shift_table_inputs(f_el, deleted, sorted_deleted) -> None:
+    """데이터 표(가상 분석)의 입력 셀 r1 · r2 도 당긴다 — 두면 Excel 이 엉뚱한 칸에 값을 넣어 표 전체가 틀린 값이
+    된다. 입력 셀이 지워지면 Excel 처럼 del1 · del2 로 표시한다(결과는 #REF!)."""
+    for name, gone in (("r1", "del1"), ("r2", "del2")):
+        at = _ref_parts(f_el.get(name) or "")
+        if at is None:
+            continue
+        if at[1] in deleted:
+            f_el.set(gone, "1")
+        else:
+            f_el.set(name, _shift_ref_rows(f_el.get(name), sorted_deleted))
 
 
 def _patch_sheet_xml(
