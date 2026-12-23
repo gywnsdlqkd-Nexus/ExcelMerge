@@ -9,8 +9,8 @@ import zipfile
 
 import openpyxl
 import pytest
-from PyQt5.QtCore import QItemSelection, QItemSelectionModel, Qt
-from PyQt5.QtGui import QKeySequence
+from PyQt5.QtCore import QEvent, QItemSelection, QItemSelectionModel, QPoint, Qt
+from PyQt5.QtGui import QKeySequence, QMouseEvent
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication, QMessageBox, QShortcut
 
@@ -166,6 +166,103 @@ def test_a_change_in_a_folded_title_row_is_shown(win, tmp_path, files):
         assert _band_rows(v) == shown, "보이는 줄을 클릭하면 띠는 움직이지 않는다"
     QTest.keyClick(v._nav_tables()[0], Qt.Key_Down, Qt.ControlModifier)
     assert _band_rows(v) == folded, "한 패널에서 방향키로 나가도 두 패널이 함께 돌아온다"
+
+
+def _titled(win, tmp_path, files, height):
+    """제목 줄 12개가 있는 같은 내용의 파일들을 연다 — 변경 한 칸."""
+    a = [[f"Note {i}"] for i in range(12)] + ORDERS
+    b = copy.deepcopy(a)
+    b[20][3] = 5
+    win.resize(1100, height)
+    pa, pb = _book(tmp_path / "a.xlsx", a), _book(tmp_path / "b.xlsx", b)
+    v = win.open_file_compare(pa, pb) if files == 2 else win.open_merge3(pb, pa, pa, "")
+    assert _wait(lambda: _msg(v).startswith("비교 완료"))
+    return v
+
+
+@pytest.mark.parametrize("files", [2, 3])
+def test_a_chosen_title_row_stays_visible_when_the_window_shrinks(win, tmp_path, files):
+    """높은 창에서 고른 제목 줄이 창을 낮추면 접혀, 고른 칸이 화면에서 사라졌다."""
+    v = _titled(win, tmp_path, files, 900)
+    v.find_edit.setText("Note 3")
+    v._goto_find(+1)
+    assert all(rows == list(range(13)) for rows in _band_rows(v))
+    for h in (460, 900, 440):
+        win.resize(1100, h)
+        QApplication.processEvents()
+        assert all(3 in rows for rows in _band_rows(v)), (h, _band_rows(v))
+
+
+def _drag(table, start, path):
+    """table 의 고정 띠나 본체의 칸들을 누른 채 지나간다 — 칸마다 그때 보이는 자리를 다시 찾는다."""
+    def at(r):
+        view = table if r > table.frozen_rows() - 1 else table._freeze.top
+        return view.viewport().mapToGlobal(QPoint(5, view.rowViewportPosition(r) + 5))
+    src = (table if start >= table.frozen_rows() else table._freeze.top).viewport()
+
+    def send(kind, gp, button, held_):
+        QApplication.sendEvent(src, QMouseEvent(kind, src.mapFromGlobal(gp), gp, button, held_, Qt.NoModifier))
+    gp = at(start)
+    send(QEvent.MouseButtonPress, gp, Qt.LeftButton, Qt.LeftButton)
+    for r in path:
+        gp = at(r) if isinstance(r, int) else r
+        send(QEvent.MouseMove, gp, Qt.NoButton, Qt.LeftButton)
+    send(QEvent.MouseButtonRelease, gp, Qt.LeftButton, Qt.NoButton)
+
+
+@pytest.mark.parametrize("files", [2, 3])
+def test_dragging_out_of_a_revealed_title_row_and_back_keeps_the_panels_aligned(win, tmp_path, files):
+    """끄는 동안의 선택은 한 패널에만 있다 — 본문까지 끌었다 돌아오면 그 패널의 띠만 다른 줄을 보였다."""
+    v = _titled(win, tmp_path, files, 460)
+    v.find_edit.setText("Note 1")
+    v._goto_find(+1)
+    shown = _band_rows(v)
+    assert shown[0][0] == 1 and len(shown[0]) > 1 and shown.count(shown[0]) == len(shown)
+    t = v._nav_tables()[0]
+    body = next(r for r in range(t.frozen_rows(), t.model().data_rows) if not t.isRowHidden(r))
+    _drag(t, 2, [body, 2])
+    rows = _band_rows(v)
+    assert rows.count(rows[0]) == len(rows), rows
+    _drag(t, 2, [body])
+    assert all(12 in rows and 1 not in rows for rows in _band_rows(v)), "본문까지 골랐으면 머리글이 돌아온다"
+
+
+def test_the_key_column_follows_a_row_made_taller_at_the_end(win, tmp_path):
+    """맨 아래에서 행을 높이면 키 열의 스크롤 범위가 아직 옛값이라, 키가 옆 행에 걸쳐 보였다."""
+    a = [["Id", "Name"]] + [[f"k{i}", f"n{i}"] for i in range(80)]
+    b = copy.deepcopy(a)
+    b[5][1] = "x"
+    v = win.open_file_compare(_book(tmp_path / "a.xlsx", a), _book(tmp_path / "b.xlsx", b))
+    assert _wait(lambda: _msg(v).startswith("비교 완료"))
+    v.diff_only_btn.setChecked(False)
+    t = v.panel_a.table
+    t.verticalScrollBar().setValue(t.verticalScrollBar().maximum())
+    QApplication.processEvents()
+    for h in (31, 43, 60):
+        t.verticalHeader().resizeSection(t.rowAt(t.viewport().height() - 60), h)
+        for table in v._nav_tables():
+            assert table._freeze.left.verticalScrollBar().value() == table.verticalHeader().offset(), h
+
+
+# ── 자동 병합과 제목 줄 ──────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("stays", [True, False])
+def test_auto_merge_keeps_the_title_when_a_column_was_added_in_front(win, tmp_path, stays):
+    """왼쪽이 맨 앞에 열을 더해 다시 내보내면 제목은 A열에 그대로 있다 — 표의 열 짝으로 견주면 '제목을 지움' 이 되어
+    자동 병합이 제목과 작성일을 지웠다. Excel 에서 열을 끼워 제목도 함께 밀렸으면 고친 제목은 그대로 가져온다."""
+    base = [["Orders of May"], ["Date", "2024-05-01"], []] + ORDERS
+    if stays:
+        left = copy.deepcopy(base[:3]) + [["Memo"] + r if i == 0 else ["m"] + r for i, r in enumerate(ORDERS)]
+    else:
+        left = [["Orders of June"]] + base[1:3] + ORDERS
+        left = [([""] if i < 3 else ["Memo"] if i == 3 else ["m"]) + r for i, r in enumerate(left)]
+    left[6][4] = 999
+    m = _book(tmp_path / "m.xlsx", base)
+    v = win.open_merge3(_book(tmp_path / "l.xlsx", left), m, m, str(tmp_path / "res.xlsx"))
+    assert _wait(lambda: v._staged)
+    assert v._key_row == 3 and v._auto_risk == ""
+    got = {(r, v._col_meta3[c][1]) for r, c in v._staged}
+    assert got == ({(6, 3)} if stays else {(0, 0), (6, 3)})
 
 
 # ── 수식 위치를 기다리는 3파일 저장 ──────────────────────────────────────────

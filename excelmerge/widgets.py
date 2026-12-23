@@ -624,7 +624,7 @@ class FreezeController(QObject):
         self._fw = 0              # 고정 열 폭합(refresh에서 캡처 — 본체 숨김과 무관하게 안정)
         self._fh = 0              # 고정 행 높이합
         self._first_row = 0       # 띠에 보이는 첫 고정 행(낮은 창에서는 위쪽 행을 접는다 — frozen_px)
-        self._shown_row = None    # 접힌 행 중 지금 고른 행 — 고른 동안 띠를 그 행까지 올린다(_on_selection)
+        self._shown_row = None    # 고정 행 가운데 지금 고른 행 — 접히면 띠를 그 행까지 올린다(_on_selection)
         self._active = False
         # left 오버레이의 행 숨김이 본체와 일치하는지. False 면 다음 미러를 전 행으로
         # 돌린다(델타 미러의 전제 조건). 모델 리셋/freeze 해제로 무너진다.
@@ -652,6 +652,7 @@ class FreezeController(QObject):
         # 금지하고 다음 1회를 전 행 스캔으로 돌린다. (모델 객체는 교체되지 않는다.)
         host.model().modelReset.connect(self._on_model_reset)
         host.selectionModel().selectionChanged.connect(self._on_selection)
+        host.drag_selection_finished.connect(self._on_selection)
         # corner(고정 눈금) 헤더 우클릭 → 키 열/행 설정·해제 메뉴.
         # ★ 반드시 popup()(비모달)로 띄운다. 자식 오버레이 헤더 이벤트 처리 중 모달 메뉴(exec_ 중첩
         #   이벤트루프)를 쓰면 Qt 상태가 깨져 access violation(Windows fatal exception)이 난다.
@@ -863,7 +864,7 @@ class FreezeController(QObject):
     def frozen_px(self) -> tuple:
         # 본체가 고정 행/열을 숨기면 폭·높이가 0이 되므로, refresh에서 캡처한 값을 쓴다.
         # 고정 행이 많아 본문이 다섯 행도 남지 않으면 위쪽 행(제목 줄)부터 접어 키 행과 본문을 보인다.
-        host, fh, self._first_row = self.host, self._fh, 0
+        host, fh, shown, self._first_row = self.host, self._fh, self._first_row, 0
         head = host.horizontalHeader()
         room = (host.height() - 2 * host.frameWidth() - self._MIN_BODY_H
                 - (head.natural_size() if isinstance(head, _BandHeaderView) else head.sizeHint()).height())
@@ -875,7 +876,12 @@ class FreezeController(QObject):
                 fh -= sizes.get(first, default)
                 first += 1
             if 0 < fh <= room:
-                self._first_row = first if self._shown_row is None else min(first, self._shown_row)
+                row = self._shown_row
+                if row is not None and row < first:
+                    # 지금 띠(shown 부터)에 이미 다 보이면 움직이지 않는다 — 클릭한 줄이 마우스 밑에서 달아난다
+                    seen = shown <= row and sum(sizes.get(r, default) for r in range(shown, row + 1)) <= fh
+                    first = shown if seen else row
+                self._first_row = first
                 return self._fw, fh
         return self._fw, self._fh
 
@@ -1057,7 +1063,12 @@ class FreezeController(QObject):
         차이(표시/AlwaysOff)와 무관하므로 스크롤 맨 아래에서도 고정 열이 밀리지 않는다."""
         if not self._alive():
             return
-        self.left.verticalScrollBar().setValue(self.host.verticalHeader().offset())
+        bar, want = self.left.verticalScrollBar(), self.host.verticalHeader().offset()
+        bar.setValue(want)
+        if bar.value() != want:
+            # 맨 아래에서 행을 높이면 이 뷰의 스크롤 범위가 아직 옛값이라 잘린다
+            self.left.updateGeometries()
+            bar.setValue(want)
         self._fix_left_drift()
 
     def _fix_left_drift(self):
@@ -1143,22 +1154,19 @@ class FreezeController(QObject):
     # ── 시그널 핸들러 (teardown 가드 필수) ───────────────────────────────────
     def _on_selection(self, *_):
         """접어 둔 고정 행을 고르면(변경 이동 · 찾기 · 방향키) 띠를 그 행까지 올려 보이고, 다른 곳을 고르면 되돌린다.
-        선택은 패널끼리 맞추므로 두 띠가 함께 움직인다. 선택을 지우기만 했으면(병합 준비) 그 행의 색이 보이게 둔다."""
-        if not self._alive() or not self._active or (not self._first_row and self._shown_row is None):
+        창이 낮아져 고른 행이 접힐 때도 같다. 선택은 패널끼리 맞추므로 두 띠가 함께 움직인다 — 끄는 동안의 선택은
+        한 패널에만 있으므로 놓을 때 정한다. 선택을 지우기만 했으면(병합 준비) 그 행의 색이 보이게 둔다."""
+        if not self._alive() or not self._active or self.host._drag_selecting:
             return
         sel = self.host.selectionModel().selection()
         if not len(sel):
             return
-        if all(rng.bottom() < self._n_rows for rng in sel):
-            row = min(rng.top() for rng in sel)
-            y = self.top.rowViewportPosition(row)
-            if 0 <= y and y + self.top.rowHeight(row) <= self.top.viewport().height():
-                return                   # 이미 보인다 — 클릭한 줄이 마우스 밑에서 움직이면 옆 줄까지 선택된다
-            self._shown_row = row
-        else:
-            self._shown_row = None
+        inside = all(rng.bottom() < self._n_rows for rng in sel)
+        self._shown_row = min(rng.top() for rng in sel) if inside else None
+        first = self._first_row
         self.frozen_px()
-        self._sync_scroll()
+        if self._first_row != first:
+            self._sync_scroll()
 
     def _on_h_scroll(self, value):
         if self._alive() and self._active:

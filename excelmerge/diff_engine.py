@@ -561,9 +561,13 @@ def _last_value_col(data: list, start: int) -> int:
     """start 열부터 오른쪽에서 값이 있는 마지막 열 번호. 없으면 start - 1.
 
     행 길이가 아니라 **값**으로 본다 — 읽기가 빈 칸으로 행을 채워 두어도 값 없는 꼬리는
-    열이 아니다. 행마다 오른쪽 끝에서 지금까지 찾은 자리까지만 훑는다."""
+    열이 아니다. 행마다 오른쪽 끝에서 지금까지 찾은 자리까지만 훑고, 가장 넓은 행의 끝까지 찾았으면 멈춘다
+    (열기 한 번에 스무 번 가까이 불려, 20만 행 세 파일에서 0.4초가 걸렸다)."""
     best = start - 1
+    end = max(map(len, data), default=0) - 1
     for row in data:
+        if best >= end:
+            break
         for c in range(len(row) - 1, best, -1):
             v = row[c]
             if v is not None and v != "":
