@@ -74,7 +74,7 @@ def ref_breaks_text(breaks) -> str:
     if lost:
         parts.append(f"배열 수식의 결과 셀 {len(lost):,}개는 Excel에서 다시 계산되어 병합한 값이 유지되지 않습니다.\n"
                      f"예: {_examples(lost)}\n"
-                     "값을 유지하려면 배열 수식의 모든 셀을 함께 병합하세요.")
+                     "저장한 후 Excel에서 계산 결과를 확인하세요.")
     if getattr(breaks, "rest", 0):
         parts.append(f"배열 수식 {breaks.heads:,}개는 첫 셀이 값으로 대체되어 "
                      f"나머지 셀 {breaks.rest:,}개도 더 이상 계산되지 않습니다.")

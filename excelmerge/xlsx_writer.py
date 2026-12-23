@@ -2525,7 +2525,7 @@ def _shift_ref_rows(ref: str, sorted_deleted) -> str:
         rn -= bisect.bisect_right(sorted_deleted, rn) if i else bisect.bisect_left(sorted_deleted, rn)
         first = max(first, rn)             # 끝이 시작보다 위로 가지 않게
         out.append(f"{col}{first}")
-    return ":".join(out)
+    return out[0] if len(set(out)) == 1 else ":".join(out)      # 한 칸만 남으면 Excel 처럼 B2 로 적는다
 
 
 def _cell_sort_key(c_el):

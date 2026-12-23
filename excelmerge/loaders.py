@@ -1188,6 +1188,10 @@ def load_formula_flags_any(path: str, sheet_name=None) -> set:
 # 결과가 저장되지 않은 수식과 배열 수식의 범위 — 비교를 읽을 때(백그라운드) 채우고 화면 · 저장 확인이 다시 쓴다.
 _UNCACHED_MAX = 32
 _uncached_cache: "OrderedDict[tuple, tuple]" = OrderedDict()
+# 배열 수식의 범위는 저장한 뒤(clear_values_cache)나 여러 시트를 연 뒤에도 준비 안내가 쓴다 — 거의 빈 목록이라 따로
+# 오래 둔다. 열쇠에 수정 시각이 있어 바뀐 파일은 다시 읽는다.
+_ARRAY_MAX = 1024
+_array_cache: "OrderedDict[tuple, list]" = OrderedDict()
 
 
 def uncached_formulas(path: str, sheet_name=None, *, scan: bool = True) -> dict:
@@ -1198,7 +1202,10 @@ def uncached_formulas(path: str, sheet_name=None, *, scan: bool = True) -> dict:
 
 def array_ranges(path: str, sheet_name=None, *, scan: bool = True) -> list:
     """여러 칸을 채우는 배열 수식의 범위(cell_scan.array_ranges). 없거나 못 읽으면 []. scan 은 위와 같다."""
-    return _scanned_formulas(path, sheet_name, scan)[1]
+    key = _values_cache_key(path, sheet_name) if path else None
+    with _values_cache_lock:
+        found = _array_cache.get(key)
+    return _scanned_formulas(path, sheet_name, scan)[1] if found is None else found
 
 
 def _scanned_formulas(path: str, sheet_name, scan: bool) -> tuple:
@@ -1212,15 +1219,19 @@ def _scanned_formulas(path: str, sheet_name, scan: bool) -> tuple:
             return _uncached_cache[key]
     if not scan:
         return {}, []
-    uncached, arrays = {}, []
+    uncached, arrays, read = {}, [], False
     try:
         data = _sheet_xml(path, sheet_name) or b""
-        arrays = cell_scan.array_ranges(data)
+        arrays, read = cell_scan.array_ranges(data), bool(data)
         uncached = cell_scan.uncached_formulas(data)
     except Exception:
         log.warning("결과가 없는 수식을 찾지 못했습니다: %s", path, exc_info=True)
     found = (uncached, arrays)
     with _values_cache_lock:
+        if read:
+            _array_cache[key] = arrays
+        while len(_array_cache) > _ARRAY_MAX:
+            _array_cache.popitem(last=False)
         _uncached_cache[key] = found
         while len(_uncached_cache) > _UNCACHED_MAX:
             _uncached_cache.popitem(last=False)

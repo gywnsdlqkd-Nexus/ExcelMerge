@@ -331,6 +331,13 @@ def test_sparklines_are_reported_one_by_one(tmp_path):
     assert _unmoved(q, {5}) == ["sparkline"]                 # 놓인 칸과 데이터가 지우는 행 아래인 것만
 
 
+def test_a_sparkline_range_without_a_sheet_name_is_its_own_sheet(tmp_path):
+    for sheet, hit in (("sheet1", ["sparkline"]), ("sheet2", [])):
+        p = _xlsx(tmp_path / f"{sheet}.xlsx", {"Data": SALES, "Board": SALES})
+        _spark(p, f"xl/worksheets/{sheet}.xml", [("B2:B9", "D1")])
+        assert _unmoved(p, {5}) == hit
+
+
 def test_saving_without_removed_rows_never_looks(tmp_path, monkeypatch):
     p = _xlsx(tmp_path / "c.xlsx", SALES, lambda wb: wb["Data"].add_chart(_chart(wb["Data"], (2, 9)), "H2"))
     monkeypatch.setattr(row_shift, "unmoved_ranges", lambda *a: pytest.fail("읽지 않아야 한다"))
@@ -441,6 +448,17 @@ def test_array_ranges_come_with_the_comparison(tmp_path, monkeypatch):
     assert loaders.array_ranges(str(tmp_path / "none.csv")) == []
 
 
+def test_array_ranges_outlive_a_save_and_follow_the_file(tmp_path):
+    """저장이 값 캐시를 비워도 준비 안내의 배열 수식 셀 수가 빠지지 않는다."""
+    p = _array(tmp_path / "g.xlsx", GRID)
+    loaders.uncached_formulas(p, "Data")
+    clear_values_cache()
+    assert loaders.array_ranges(p, "Data", scan=False) == [(1, 1, 4, 1)]
+    _xlsx(p, GRID)
+    os.utime(p, (1, 1))
+    assert loaders.array_ranges(p, "Data", scan=False) == [] == loaders.array_ranges(p, "Data")
+
+
 def test_a_merged_result_cell_is_asked_about(tmp_path):
     a = _xlsx(tmp_path / "a.xlsx", _grid(B3=99, C2="z"))
     b = _array(tmp_path / "b.xlsx", GRID)
@@ -450,6 +468,8 @@ def test_a_merged_result_cell_is_asked_about(tmp_path):
     text = save_guard.ref_breaks_text(risks)
     assert "배열 수식의 결과 셀 1개는 Excel에서 다시 계산되어 병합한 값이 유지되지 않습니다." in text
     assert "Data!B3" in text and open(b, "rb").read() == before
+    # 첫 칸의 값이 같으면 준비할 수 없다 — 할 수 없는 일(모든 셀을 함께 병합)을 권하지 않는다
+    assert "함께 병합" not in text and "Excel에서 계산 결과를 확인하세요." in text
     assert _merge2(a, b, allow_ref_breaks=True)[0] == ("done", 2)
 
 
@@ -512,6 +532,9 @@ def test_array_range_shrinks_when_its_last_row_is_removed(tmp_path):
     p = _array(tmp_path / "g.xlsx", GRID)
     _write_patches_to_file(p, {}, delete_row_nums={5}, sheet_name="Data")
     assert 'ref="B2:B4"' in _part(p, "xl/worksheets/sheet1.xml").decode()
+    p = _array(tmp_path / "one.xlsx", GRID)
+    _write_patches_to_file(p, {}, delete_row_nums={3, 4, 5}, sheet_name="Data")
+    assert 'ref="B2"' in _part(p, "xl/worksheets/sheet1.xml").decode()       # 한 칸만 남은 범위
     p = _array(tmp_path / "h.xlsx", GRID)
     _write_patches_to_file(p, {}, delete_row_nums={3}, sheet_name="Data")
     assert 'ref="B2:B4"' in _part(p, "xl/worksheets/sheet1.xml").decode()
@@ -619,6 +642,21 @@ def test_two_way_status_names_the_array_cells(win, ask, tmp_path):
     v._stage_selected(DIR_A2B)
     msg = v.status.currentMessage()
     assert "다시 계산됨" not in msg and "값으로 대체: 배열 수식의 나머지 셀 2개" in msg
+
+
+def test_three_way_note_still_counts_array_cells_after_a_save(win, ask, tmp_path):
+    ask.yes = True
+    base = _array(tmp_path / "base.xlsx", GRID)
+    left = _xlsx(tmp_path / "left.xlsx", _grid(B3=99, B4=98))
+    v = win.open_merge3(left, base, _array(tmp_path / "right.xlsx", GRID), str(tmp_path / "res.xlsx"))
+    assert _wait(lambda: v._compared and not v._computing)
+    v._clear_decisions()
+    for row in (2, 3):
+        _select(v.panel_b.table, [(row, 1)])
+        v._stage_selected("l>b")
+        assert "배열 수식의 결과 셀" in v.status.currentMessage(), row
+        v._save()
+        assert _wait(lambda: not v._saving_now() and len(ask.texts("저장 완료")) == row - 1)
 
 
 FEES = [["Room", "Rate", "Fee"], [101, 5, 50], [102, 6, 60], [103, 7, 70]]

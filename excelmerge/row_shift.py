@@ -1340,12 +1340,13 @@ _SPARK_GROUP = re.compile(rb"<((?:[\w.-]+:)?)sparklineGroup[\s>].*?</\1sparkline
 _SPARK = re.compile(rb"<((?:[\w.-]+:)?)sparkline[\s>].*?</\1sparkline\s*>", re.S)
 
 
-def _moves(data: bytes, deleted, self_sheet, sheets) -> bool:
-    """조각 안의 범위(c:f · xm:f …) 가운데 self_sheet 의 행 삭제로 달라져야 하는 것이 있나."""
+def _moves(data: bytes, deleted, self_sheet, sheets, own: bool = False) -> bool:
+    """조각 안의 범위(c:f · xm:f …) 가운데 self_sheet 의 행 삭제로 달라져야 하는 것이 있나.
+    own=True 면 그 시트 안의 조각이라 시트 이름 없는 범위도 그 시트의 것이다."""
     from . import xlsx_writer as xw
     for tag, raw in _RANGE_TEXT.findall(data):
         text = html.unescape(raw.decode("utf-8", "replace"))
-        if tag == b"f" and xw._rewrite_formula_rows(text, deleted, self_sheet, False, sheets) != text:
+        if tag == b"f" and xw._rewrite_formula_rows(text, deleted, self_sheet, own, sheets) != text:
             return True
     return False
 
@@ -1357,11 +1358,11 @@ def unmoved_sparklines(data: bytes, part, deleted, self_sheet, sheets, own: bool
     for group in _SPARK_GROUP.finditer(data, max(data.find(b"sparklineGroups"), 0)):
         items = list(_SPARK.finditer(group.group(0)))
         head = group.group(0)[:items[0].start()] if items else b""
-        axis = _moves(head, deleted, self_sheet, sheets)          # 날짜 축의 범위
+        axis = _moves(head, deleted, self_sheet, sheets, own)          # 날짜 축의 범위
         for m in items:
             at = next((raw.decode("utf-8", "replace") for tag, raw in _RANGE_TEXT.findall(m.group(0))
                        if tag == b"sqref"), "")
-            if axis or _moves(m.group(0), deleted, self_sheet, sheets) \
+            if axis or _moves(m.group(0), deleted, self_sheet, sheets, own) \
                     or (own and shift_sqref(at, dele) != " ".join(at.split())):
                 out.add(("sparkline", part, at))
     return out
