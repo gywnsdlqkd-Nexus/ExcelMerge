@@ -265,6 +265,29 @@ def test_auto_merge_keeps_the_title_when_a_column_was_added_in_front(win, tmp_pa
     assert got == ({(6, 3)} if stays else {(0, 0), (6, 3)})
 
 
+def test_auto_merge_takes_a_group_name_when_the_other_side_added_a_group():
+    """두 줄 머리글에서 왼쪽이 끝에 새 묶음을 더하거나 열 이름만 바꿔도 묶음 줄이 '제자리에 남은 제목' 이 되어,
+    오른쪽만 고친 묶음 이름이 안내 없이 자동 병합에서 빠졌다. 제자리에 남은 제목은 그대로 뺀다."""
+    from excelmerge.diff3_engine import SRC_RIGHT, auto_merge_plan, compute_diff3, match_columns3
+    base = [["", "2023", "", "2024", ""], ["Region", "Plan A", "Real A", "Plan B", "Real B"]]
+    base += [[f"R{i}", f"{i}1", f"{i}2", f"{i}3", f"{i}4"] for i in range(1, 7)]
+    right = copy.deepcopy(base)
+    right[0][3] = "2024 est."
+
+    def plan(left):
+        cols, skip = match_columns3(left, base, right, 1), set()
+        key = next(c for c, t in enumerate(cols) if t[1] == 0)
+        matrix, meta = compute_diff3(left, base, right, key, 1, cols, skip)
+        return {(r, cols[c][1]): s for (r, c), s in auto_merge_plan(matrix, meta, skip).items() if None not in cols[c]}
+    more = [r + x for r, x in zip(base, [["2025", ""], ["Plan C", "Real C"]] + [["7", "8"]] * 6)]
+    renamed = copy.deepcopy(base)
+    renamed[1][1] = "Budget"
+    for left in (more, renamed):
+        assert plan(left).get((0, 3)) == SRC_RIGHT
+    stayed = [base[0] + [""]] + [["m"] + r for r in base[1:]]
+    assert not any(r == 0 for r, _c in plan(stayed))
+
+
 # ── 수식 위치를 기다리는 3파일 저장 ──────────────────────────────────────────
 
 def _waiting(win, tmp_path):

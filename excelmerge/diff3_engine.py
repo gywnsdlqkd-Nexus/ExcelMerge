@@ -266,14 +266,18 @@ def compute_diff3(left: list, base: list, right: list, key_col: int = 0, key_row
 def _title_stayed(cols, l_row, b_row, r_row) -> bool:
     """표의 열은 옮겨 갔는데 머리글 위의 이 줄은 제자리에 남았나 — 다시 내보낸 파일은 제목을 늘 A열에 쓴다.
     그 줄까지 표의 열 짝으로 견주면 '왼쪽이 제목을 지움' 이 되어 자동 병합이 제목을 지웠다. 옮겨 간 열만 보고,
-    열 짝으로 견준 다른 칸이 자리끼리 견준 것보다 적지 않거나 줄의 글자가 모두 그대로면 그렇다고 본다."""
+    열 짝으로 견준 다른 칸이 자리끼리 견준 것보다 적지 않거나 줄의 글자가 모두 그대로면 그렇다고 본다.
+    새 열이나 이름이 바뀐 열의 칸만 다르면 잘못 병합할 칸이 없으므로 넣지 않는다 — 두 줄 머리글에서 한쪽이 묶음을
+    더하면 다른 쪽이 고친 묶음 이름까지 빠졌다."""
     def cell(row, c):
         return row[c] if row and c is not None and c < len(row) else ""
     for i, row in ((0, l_row), (2, r_row)):
         moved = [(t[1], t[i]) for t in cols if t[1] != t[i]]
-        by_name = sum(1 for b, x in moved if cell(b_row, b) != cell(row, x))
+        differ = [t for t in ((t[1], t[i]) for t in cols) if cell(b_row, t[0]) != cell(row, t[1])]
+        by_name = [t for t in differ if t[0] != t[1]]
         by_place = sum(1 for c in {c for t in moved for c in t if c is not None} if cell(b_row, c) != cell(row, c))
-        if by_name and (by_name >= by_place or sorted(filter(None, b_row or ())) == sorted(filter(None, row or ()))):
+        same = sorted(filter(None, b_row or ())) == sorted(filter(None, row or ()))
+        if by_name and (same or len(by_name) >= by_place) and any(None not in t for t in (differ if same else by_name)):
             return True
     return False
 
