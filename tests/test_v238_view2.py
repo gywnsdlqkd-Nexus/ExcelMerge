@@ -193,24 +193,24 @@ def test_staging_and_saving_say_what_gets_overwritten(win, dialogs, tmp_path):
     v._stage_selected(DIR_B2A)                       # 플래그가 오기 전
     msg = v.status.currentMessage()
     assert msg.startswith("병합 준비: 셀 5개") and "수식" not in msg
-    assert "빈 셀 또는 오류 값으로 대체되는 셀 1개" in msg and "시트 끝에 추가되는 행 1개" in msg
+    assert "빈 셀 또는 오류 값으로 대체: 셀 1개" in msg and "시트 끝에 추가: 행 1개" in msg
     assert _wait(lambda: v._formula_flags["a"] is not None)
     assert v._formula_flags == {"a": {(1, 1), (3, 1)}, "b": set()}
     msg = v.status.currentMessage()                  # 플래그가 오면 같은 안내를 고쳐 쓴다
-    assert "값으로 대체되는 수식 1개 · 빈 셀 또는 오류 값으로 대체되는 셀 1개 · 시트 끝에 추가되는 행 1개" in msg
+    assert "값으로 대체: 수식 1개 · 빈 셀 또는 오류 값으로 대체: 셀 1개 · 시트 끝에 추가: 행 1개" in msg
     assert msg.startswith("병합 준비: 셀 5개") and "[저장]을 클릭" in msg
 
     _stage(v, [(_row(v, "4"), 1)], DIR_B2A)          # 숫자는 준비 전체 기준
-    assert "값으로 대체되는 수식 2개" in v.status.currentMessage()
+    assert "값으로 대체: 수식 2개" in v.status.currentMessage()
     v._undo()
-    assert "값으로 대체되는 수식 1개" in v.status.currentMessage()
+    assert "값으로 대체: 수식 1개" in v.status.currentMessage()
     v._save_staged("a")
     _idle(v)
     assert _rows(a) == [["ID", "V", "W"], ["1", "20", None], ["3", "c", "c"], ["4", "=2+2", "d"],
                         ["2", "n", "n"]], "안내한 대로 저장되지 않았다"
     done = dialogs.of("저장 완료")[0]
     assert done.startswith("셀 5개를 저장했습니다.\n")
-    assert "값으로 대체되는 수식 1개 · 빈 셀 또는 오류 값으로 대체되는 셀 1개 · 시트 끝에 추가되는 행 1개" in done
+    assert "값으로 대체: 수식 1개 · 빈 셀 또는 오류 값으로 대체: 셀 1개 · 시트 끝에 추가: 행 1개" in done
 
 
 def test_both_directions_are_added_up(win, tmp_path):
@@ -220,7 +220,7 @@ def test_both_directions_are_added_up(win, tmp_path):
     _stage(v, [(1, 1)], DIR_B2A)
     assert _wait(lambda: v._formula_flags["a"] is not None)
     _stage(v, [(2, 1)], DIR_A2B)
-    assert "값으로 대체되는 수식 2개" in v.status.currentMessage()
+    assert "값으로 대체: 수식 2개" in v.status.currentMessage()
 
 
 def test_late_flags_do_not_cover_another_message(win, tmp_path):
@@ -245,7 +245,7 @@ def test_the_saved_message_includes_other_sheets_and_their_flags(win, dialogs, t
     v._save_staged("a")
     _idle(v)
     done = dialogs.of("저장 완료")[0]
-    assert "값으로 대체되는 수식 1개 · 빈 셀 또는 오류 값으로 대체되는 셀 1개 · 시트 끝에 추가되는 행 1개" in done
+    assert "값으로 대체: 수식 1개 · 빈 셀 또는 오류 값으로 대체: 셀 1개 · 시트 끝에 추가: 행 1개" in done
 
 
 def test_a_sheet_left_and_reopened_keeps_its_flags(win, tmp_path):

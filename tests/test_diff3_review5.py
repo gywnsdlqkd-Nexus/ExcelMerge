@@ -146,7 +146,7 @@ def test_p4v_question_mentions_misplaced_new_rows_and_lost_order(win, tmp_path):
     view._save()
     asked = [q for q in win.shown if q[0] == "question"]
     assert asked, "결과에 빠지는 것을 묻지 않았다"
-    assert "시트 끝에 추가되는 행" in asked[0][2] and "행 순서" in asked[0][2], asked[0][2]
+    assert "시트 끝에 추가" in asked[0][2] and "행 순서" in asked[0][2], asked[0][2]
 
 
 def test_three_way_refresh_during_save_is_deferred(win, tmp_path):

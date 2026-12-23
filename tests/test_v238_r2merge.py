@@ -271,7 +271,7 @@ def test_notice_does_not_claim_blank_when_an_error_value_may_come(tmp_path):
     m, rm, cm = _diff2(a, b)
     staged = {(1, 1): DIR_A2B, (2, 1): DIR_A2B}
     text = mn.effects_text(mn.merge_effects(m, rm, cm, staged, mn.layout2(DIR_A2B)))
-    assert text == "빈 셀 또는 오류 값으로 대체되는 셀 2개"
+    assert text == "빈 셀 또는 오류 값으로 대체: 셀 2개"
     _merge2(a, b)
     assert _cells(b) == [H, [1, NA, "x"], [2, None, "x"]]
 

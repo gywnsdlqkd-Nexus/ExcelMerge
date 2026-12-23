@@ -2116,7 +2116,7 @@ class Diff3View(QWidget):
                 lines.append(f"[{name}] 가운데 파일에 없는 열: "
                              + ", ".join(f"{c}({who}, 셀 {k}개)" for c, who, k in cols[:5]) + more)
             if misplaced:
-                lines.append(f"[{name}] 시트 끝에 추가되는 행: {misplaced}개(화면 위치와 다름)")
+                lines.append(f"[{name}] 시트 끝에 추가: 행 {misplaced}개(화면 위치와 다름)")
             if moved:
                 lines.append(f"[{name}] 반영되지 않는 행 순서 변경: {moved}개")
         return lines

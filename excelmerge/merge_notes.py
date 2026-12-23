@@ -100,14 +100,14 @@ def effects_text(eff: Effects) -> str:
     """'수식 3칸이 값으로 바뀜 · 값이 있던 2칸이 빈칸이나 오류 값(#N/A 등)이 됨'. 알릴 것이 없으면 ''."""
     parts = []
     if eff.formulas:
-        parts.append(f"값으로 대체되는 수식 {eff.formulas}개")
+        parts.append(f"값으로 대체: 수식 {eff.formulas}개")
     if eff.blanks:
-        parts.append(f"빈 셀 또는 오류 값으로 대체되는 셀 {eff.blanks}개")
+        parts.append(f"빈 셀 또는 오류 값으로 대체: 셀 {eff.blanks}개")
     return " · ".join(parts)
 
 
 def tail_rows_text(n: int) -> str:
-    return f"시트 끝에 추가되는 행 {n}개" if n else ""
+    return f"시트 끝에 추가: 행 {n}개" if n else ""
 
 
 # ── 읽기 전용 ────────────────────────────────────────────────────────────────

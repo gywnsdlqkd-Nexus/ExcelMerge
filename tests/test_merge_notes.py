@@ -26,7 +26,7 @@ def test_effects_and_tail_rows():
     assert mn.merge_effects(m, rm, None, st, lay).formulas is None
     assert mn.misplaced_new_rows(rm, st, lay) == 1
     assert mn.misplaced_new_rows(rm[:-1], st, lay) == 0
-    assert mn.effects_text(mn.Effects(1, 1)) == "값으로 대체되는 수식 1개 · 빈 셀 또는 오류 값으로 대체되는 셀 1개"
+    assert mn.effects_text(mn.Effects(1, 1)) == "값으로 대체: 수식 1개 · 빈 셀 또는 오류 값으로 대체: 셀 1개"
     assert mn.effects_text(mn.Effects(None, 0)) == ""
 
 
