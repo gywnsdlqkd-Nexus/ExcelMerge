@@ -1008,8 +1008,8 @@ def total_refs(tables) -> set:
 def _sync_totals(root, written, del_cols, dele) -> bool:
     """덮어쓴 요약 행 칸에 맞춰 표의 요약 속성을 고친다 → 바뀌었나.
 
-    totalsRowLabel 이 칸 글자와 다르면 Excel 이 파일 복구를 요구한다. 글자를 쓴 칸은 같은 글자로 두고, 비우거나
-    숫자 · 날짜 등을 쓴 칸은 속성을 지운다. 값으로 바뀐 칸에는 요약 함수와 수식도 남기지 않는다.
+    totalsRowLabel 이 칸 글자와 다르면 Excel 이 파일 복구를 요구한다. 쓴 칸은 같은 글자로 두고(요약 행의 값은 숫자도
+    글자로 쓴다), 비운 칸은 속성을 지운다. 값으로 바뀐 칸에는 요약 함수와 수식도 남기지 않는다.
     written = {쓴 좌표: 글자, 비웠으면 "", 글자가 아니면 None}.
     """
     cells = _total_cells(root)

@@ -6,6 +6,7 @@
 · 배열 수식의 결과 칸(첫 칸이 아닌 칸)에 병합한 값은 Excel 이 열 때 다시 계산해 사라지는데 안내가 없었다.
 · 3파일에서 자동 병합이나 첫 준비 때 '값으로 대체: 수식 N개' 가 빠졌다.
 """
+import datetime
 import os
 import re
 import time
@@ -135,8 +136,8 @@ def _check_totals(path, sheet="Data", part="xl/tables/table1.xml"):
         if label is not None:
             text = re.sub("_x([0-9A-Fa-f]{4})_", lambda m: chr(int(m.group(1), 16)), label)
             assert cell.value == text, (cell.coordinate, cell.value, label)
-        elif isinstance(cell.value, str) and not cell.value.startswith("="):
-            raise AssertionError(f"{cell.coordinate} 의 글자가 표에 없습니다: {cell.value!r}")
+        elif cell.value is not None and not str(cell.value).startswith("="):
+            raise AssertionError(f"{cell.coordinate} 의 값이 표에 없습니다: {cell.value!r}")   # 숫자여도 열리지 않는다
         if col.get("totalsRowFunction"):
             assert str(cell.value).startswith("="), (cell.coordinate, cell.value)
 
@@ -153,15 +154,18 @@ def test_totals_label_follows_the_written_text(tmp_path, text, label):
     _check_totals(p)
 
 
-@pytest.mark.parametrize("value", ["", "250", "1.5"])
-def test_a_label_cell_without_text_has_no_label(tmp_path, value):
+@pytest.mark.parametrize("value, label", [("", None), ("250", "250"), ("1.5", "1.5"), ("TRUE", "TRUE"),
+                                          ("2026-01-02", "2026-01-02")])
+def test_a_label_cell_is_text_even_for_a_number(tmp_path, value, label):
+    """요약 행의 고정값은 Excel 도 글자로 저장한다. 숫자 칸으로 쓰면 Excel 이 파일을 열지 못했다."""
     p = _shop(tmp_path / "t.xlsx")
     _write_patches_to_file(p, {"A5": value}, sheet_name="Data")
-    assert _totals(p)[0] == (None, None, False)
+    assert _totals(p)[0] == (label, None, False)
+    assert openpyxl.load_workbook(p)["Data"]["A5"].value == label
     _check_totals(p)
 
 
-@pytest.mark.parametrize("value, label", [("61", None), ("없음", "없음"), ("", None)])
+@pytest.mark.parametrize("value, label", [("61", "61"), ("없음", "없음"), ("", None)])
 def test_a_function_cell_that_becomes_a_value(tmp_path, value, label):
     p = _shop(tmp_path / "t.xlsx")
     _write_patches_to_file(p, {"C5": value}, sheet_name="Data")
@@ -177,7 +181,7 @@ def test_a_custom_totals_formula_is_removed_with_its_cell(tmp_path):
         "/>", "><totalsRowFormula>SUM(Shop[Qty])*2</totalsRowFormula></tableColumn>"))})
     assert _totals(p)[2] == (None, "custom", True)
     _write_patches_to_file(p, {"C5": "120"}, sheet_name="Data")
-    assert _totals(p)[2] == (None, None, False)
+    assert _totals(p)[2] == ("120", None, False)
 
 
 def test_untouched_totals_keep_the_part_byte_for_byte(tmp_path):
@@ -223,6 +227,20 @@ def test_removing_the_totals_row_itself_clears_the_settings(tmp_path):
     root = etree.fromstring(_part(p, "xl/tables/table1.xml"))
     assert (root.get("ref"), root.get("totalsRowCount")) == ("A1:C4", None)
     assert _totals(p) == [(None, None, False)] * 3
+
+
+@pytest.mark.parametrize("value", [250, 1.5, True, datetime.date(2026, 1, 2)])
+def test_a_typed_source_cell_becomes_totals_text(tmp_path, value):
+    """받아 오는 파일의 칸이 숫자 · 날짜 · 참거짓이어도 요약 행에는 글자로 쓴다."""
+    a, b = _shop(tmp_path / "a.xlsx"), _shop(tmp_path / "b.xlsx")
+    wb = openpyxl.load_workbook(a)
+    wb["Data"]["A5"] = value
+    wb.save(a)
+    got, _w = _merge2(a, b, key_col=-1)
+    assert got == ("done", 1)
+    assert _totals(b)[0][0] == openpyxl.load_workbook(b)["Data"]["A5"].value
+    assert _totals(b)[0][0]
+    _check_totals(b)
 
 
 def test_two_way_merge_of_a_totals_label(tmp_path):

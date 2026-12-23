@@ -949,8 +949,11 @@ def _write_patches_to_file(
                 src_path, src_sheet_name, patch_style_src, insert_rows,
                 target_1904=_workbook_is_1904(zin), source_cells=source_cells)
             tables = row_shift.read_tables(zin, sheet_path)
-            for ref in row_shift.header_refs(tables) & patches.keys():
-                patch_kinds[ref] = ("s", None)      # 표 머리글은 글자여야 한다 — 숫자 칸이면 열리지 않는다
+            totals = row_shift.total_refs(tables)
+            for ref in (row_shift.header_refs(tables) | totals) & patches.keys():
+                # 표의 머리글과 요약 행은 글자여야 한다 — 숫자 칸이면 Excel 이 열지 못한다(Excel 도 요약 행에
+                # 입력한 숫자 · 날짜 · 참거짓을 글자로 저장한다. 실제 Excel 로 확인).
+                patch_kinds[ref] = ("s", None)
             loose = value_types.loose_values(src_path, src_sheet_name, patch_style_src, insert_rows)
             # 서식 병합 pre-pass — 실패해도 값 병합은 그대로 진행 (내부 try/except).
             patch_styles, new_styles_bytes, insert_rows = _prepare_style_merge(
@@ -983,7 +986,7 @@ def _write_patches_to_file(
                 out=tinfo,
                 sheets=sheets,
                 typer=typer,
-                watch=row_shift.total_refs(tables),
+                watch=totals,
             )}
             if typer is not None and typer.modified:
                 new_styles_bytes = typer.styles_bytes()
