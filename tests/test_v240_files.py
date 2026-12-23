@@ -64,6 +64,19 @@ def _icacls(*args):
                           creationflags=0x08000000).stdout
 
 
+def _skip_if_deletable(box):
+    """권한으로 막은 폴더에서도 파일을 지울 수 있는 계정(CI 의 관리자)이면 시험의 전제가 서지 않는다."""
+    p = box / "probe.txt"
+    p.write_bytes(b"")
+    try:
+        os.remove(p)
+    except PermissionError:
+        _icacls(p, "/grant", "*S-1-1-0:F")
+        os.remove(p)
+        return
+    pytest.skip("이 계정은 권한으로 막은 폴더의 파일도 지울 수 있다")
+
+
 def _explicit_acl(path):
     """물려받지 않고 직접 준 권한 항목."""
     return sorted(x for x in re.findall(rb"[^\s:]+:\(\S+", _icacls(path)) if b"(I)" not in x)
@@ -569,6 +582,7 @@ def test_new_file_in_a_folder_where_nothing_can_be_renamed_or_deleted(tmp_path, 
     src.write_bytes(b"new" * 1000)
     _icacls(box, "/inheritance:r", "/grant", "*S-1-1-0:(RX,WD,AD,WEA,WA,RC,S,WDAC)",
             "/grant", "*S-1-1-0:(OI)(IO)(RX,W)")
+    _skip_if_deletable(box)
     if fail:
         monkeypatch.setattr(file_replace, "_digest", lambda _p: b"")
         monkeypatch.setattr(file_replace, "_remove", lambda _p: None)      # 지울 수 없다 — 기다리지 않는다
