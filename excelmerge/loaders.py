@@ -350,6 +350,31 @@ def _fill_errors(rows: list, path: str, sheet_name=None) -> list:
     return rows
 
 
+def _escaped_results(path: str, sheet_name=None) -> list:
+    """글자 결과가 _x000D_ 꼴로 적힌 수식 칸 [(행, 열, 실제 글자)](cell_scan.escaped_results)."""
+    data = _sheet_xml(path, sheet_name)
+    try:
+        return cell_scan.escaped_results(data) if data else []
+    except Exception:
+        log.warning("수식 결과의 글자를 풀지 못했습니다: %s", path, exc_info=True)
+        return []
+
+
+def _decode_results(rows: list, path: str, sheet_name=None) -> list:
+    """Excel 은 수식 결과의 CR 등을 _x000D_ 로 적는데 읽는 도구(네이티브 · calamine · openpyxl)는 그대로 준다. 두면
+    같은 글자가 변경으로 보이고, 병합하면 '_x000D_' 라는 글자가 저장된다. 그런 글자가 보일 때만 시트를 다시 본다."""
+    if any(cell_scan.has_escape("\x00".join(r)) for r in rows):
+        for r, c, text in _escaped_results(path, sheet_name):
+            if r < len(rows) and c < len(rows[r]):
+                rows[r][c] = text
+    return rows
+
+
+def has_escaped_results(path: str, sheet_name=None) -> bool:
+    """네이티브 비교는 적힌 글자로 견준다 — 이런 칸이 있는 시트의 '다름' 은 값으로 다시 판정해야 한다."""
+    return bool(path) and bool(_escaped_results(path, sheet_name))
+
+
 # 통합문서의 시트 위치 — 시트마다 통합문서 목록을 다시 읽으면 시트가 수백 개인 파일의 폴더 비교가 몇 배 느려진다.
 _SHEET_INFO_MAX = 64          # 폴더 비교는 여러 파일쌍을 동시에 읽는다
 _sheet_info_cache: "OrderedDict[tuple, list]" = OrderedDict()
@@ -449,7 +474,7 @@ def load_pairs_same_way(before_path: str, after_path: str, sheet_name=None):
     except Exception:
         pass
     try:
-        pair = tuple(_load_values_pass_openpyxl(p, None, sheet_name) for p in paths)
+        pair = tuple(_decode_results(_load_values_pass_openpyxl(p, None, sheet_name), p, sheet_name) for p in paths)
     except Exception:
         log.debug("저장 전 · 뒤를 같은 도구로 읽지 못했습니다", exc_info=True)
         return
@@ -1004,7 +1029,7 @@ def _load_values_uncached(path: str, progress=None, sheet_name=None) -> list[lis
         return load_uasset_as_matrix(path)
     if ext in _CSV_EXTS:
         return load_csv_as_matrix(path, progress)
-    return _load_values_pass(path, progress, sheet_name)
+    return _decode_results(_load_values_pass(path, progress, sheet_name), path, sheet_name)
 
 
 def _store_values(key, data, provenance, only_if_absent=False) -> None:
@@ -1072,17 +1097,18 @@ def _load_values_front(path: str, progress=None, sheet_name=None, native_scope=N
         reason = "ext"
     if reason is not None:
         scope.bypass("load_values", reason)
-        return _load_values_pass(path, progress, sheet_name), PROV_PY
+        return _load_values_uncached(path, progress, sheet_name), PROV_PY
     vals = scope.dispatch("load_values", _native_load, path, sheet_name, requires="load_values")
     if vals is native.FALLBACK:
-        return _load_values_pass(path, progress, sheet_name), PROV_PY
+        return _load_values_uncached(path, progress, sheet_name), PROV_PY
+    vals = _decode_results(vals, path, sheet_name)
     try:
         if progress is not None:
             progress(len(vals), len(vals))
         return vals, PROV_NATIVE
     except Exception:
         log.debug("calamine 로드 실패, openpyxl 폴백: %s", path, exc_info=True)
-        return _load_values_pass_openpyxl(path, progress, sheet_name), PROV_PY
+        return _decode_results(_load_values_pass_openpyxl(path, progress, sheet_name), path, sheet_name), PROV_PY
 
 
 def load_values_any(path: str, progress=None, sheet_name=None, *, native_scope=None) -> list[list]:
