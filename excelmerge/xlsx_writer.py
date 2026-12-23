@@ -2806,7 +2806,8 @@ def _append_slot(sheetdata, insert_rows) -> tuple:
     """({행 번호: <row>}, 새 행이 붙을 첫 행 번호) — 값이 있는 마지막 행 다음.
 
     마지막 행에서 아래로 병합한 칸(여러 줄로 합친 비고 등)에 새 값이 들어가면 병합에 가려 Excel 에 보이지 않는다.
-    그런 병합은 끝난 다음 행부터 붙인다. 병합 칸은 이미 행 삭제에 맞춰 당겨져 있어야 한다."""
+    그런 병합은 끝난 다음 행부터 붙인다. 열 전체를 병합했으면 아래에 자리가 없으므로 그대로 이어 붙인다(저장을
+    막지 않는다). 병합 칸은 이미 행 삭제에 맞춰 당겨져 있어야 한다."""
     by_num = {}
     for row_el in sheetdata:
         try:
@@ -2816,7 +2817,8 @@ def _append_slot(sheetdata, insert_rows) -> tuple:
     slot = max((n for n, el in by_num.items() if _row_has_value(el)), default=0) + 1
     cols = {c[0] + 1 for cells in insert_rows for c in cells if c[1]}
     for c1, r1, c2, r2 in sorted(row_shift.merges_from(sheetdata.getparent(), slot), key=lambda a: a[1]):
-        if r1 < slot <= r2 and any(column_index_from_string(c1) <= c <= column_index_from_string(c2) for c in cols):
+        if (r1 < slot <= r2 and r2 + len(insert_rows) <= row_shift.MAX_ROW
+                and any(column_index_from_string(c1) <= c <= column_index_from_string(c2) for c in cols)):
             slot = r2 + 1
     return by_num, slot
 
