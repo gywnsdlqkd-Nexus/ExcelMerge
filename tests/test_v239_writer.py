@@ -19,6 +19,7 @@ from excelmerge.diff3_workers import write_merge3
 from excelmerge.diff_engine import compute_diff
 from excelmerge.loaders import _cell_to_str, clear_values_cache, load_values_any
 from excelmerge.value_types import LooseTyper, _date_serial, _parse_shown
+from native_s1_support import need_native
 
 RED = PatternFill("solid", fgColor="FFFF0000")
 THIN = Side(style="thin")
@@ -221,6 +222,8 @@ def _assert_plan_formats(path):
 
 @pytest.mark.parametrize("mode", ["", "0", "1"])
 def test_merging_one_cell_keeps_format_only_columns(tmp_path, monkeypatch, mode):
+    if mode == "1":
+        need_native()
     monkeypatch.setenv("EXCELMERGE_NATIVE", mode)
     a, b = _plan(tmp_path / "a.xlsx", "Bob"), _plan(tmp_path / "b.xlsx", "Carl")
     before = _part(b)
@@ -251,6 +254,8 @@ def test_adding_and_deleting_rows_keeps_format_only_columns(tmp_path):
 @pytest.mark.parametrize("mode", ["", "0", "1"])
 def test_only_columns_emptied_by_the_merge_are_reported(tmp_path, monkeypatch, mode):
     """이번 병합이 비운 열만 고른다 — 네이티브와 파이썬이 같다."""
+    if mode == "1":
+        need_native()
     monkeypatch.setenv("EXCELMERGE_NATIVE", mode)
 
     def edit(wb, ws):
@@ -500,6 +505,8 @@ def test_dates_stored_as_text_and_text_format_cells_stay_text(tmp_path):
 def test_deleting_the_first_row_of_a_filled_down_formula_keeps_the_column(tmp_path, monkeypatch, mode):
     """채워 내린(공유) 수식은 첫 칸에만 원문이 있다. 결과가 모두 빈 글자일 때 첫 행을 지우면 남은 칸을 빈 칸으로
     보고 열의 수식을 모두 지웠다."""
+    if mode == "1":
+        need_native()
     monkeypatch.setenv("EXCELMERGE_NATIVE", mode)
     a = _xlsx(tmp_path / "a.xlsx", [["Order", "State"], ["O2", "ok"], ["O3", "ok"]])
     b = _xlsx(tmp_path / "b.xlsx", [["Order", "State"], ["O1", "ok"], ["O2", "ok"], ["O3", "ok"]])

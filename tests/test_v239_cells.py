@@ -20,7 +20,8 @@ from excelmerge import cell_scan, folder_compare, loaders, native, native_read
 from excelmerge import merge_notes as mn
 from excelmerge.constants import DIR_A2B, ErrorText
 from excelmerge.diff3_engine import SRC_LEFT, SRC_RIGHT, compute_diff3, match_columns3
-from excelmerge.diff_engine import compute_diff, match_columns, usable_col_meta
+from excelmerge.diff_engine import (compute_diff, count_dropped_key_rows, match_columns,
+                                    usable_col_meta)
 from excelmerge.loaders import clear_values_cache, load_values_any, uncached_formulas
 from excelmerge.workers import StagedMergeWorker
 from native_read_support import err, fnum, fstr, istr, num, raw, write_book
@@ -178,7 +179,11 @@ def test_an_error_is_not_a_key_but_its_text_is(tmp_path, mode):
     da = _load(_book(tmp_path / "a.xlsx", [head, [E("#N/A"), "x"], ["#REF!", "y"], ["K", "z"]]))
     db = _load(_book(tmp_path / "b.xlsx", [head, ["K", "z"], [E("#N/A"), "w"], ["#REF!", "Y"]]))
     m, _rm = compute_diff(da, db, 0, 0, None)
-    assert [row[0][1:] for row in m] == [("Code", "Code"), ("#REF!", "#REF!"), ("K", "K")]
+    keys = [row[0][1:] for row in m]
+    assert ("#REF!", "#REF!") in keys and ("K", "K") in keys
+    # 오류 칸은 키가 아니므로 키로 짝짓지 않는다. 키가 빈 행처럼 비교에는 남는다.
+    assert sorted(k for k in keys if "#N/A" in k) == [("", "#N/A"), ("#N/A", "")]
+    assert count_dropped_key_rows(da, db, 0) == 2
 
 
 def test_an_error_header_does_not_change_column_matching():
@@ -233,6 +238,7 @@ def test_text_that_looks_like_an_error_stays_text(tmp_path, mode):
 
 
 def test_csv_text_that_looks_like_an_error_stays_text(tmp_path, monkeypatch):
+    need_native()
     monkeypatch.setenv("EXCELMERGE_NATIVE", "1")
     (tmp_path / "a.csv").write_text("ID,V\n1,#N/A\n", encoding="utf-8")
     a = str(tmp_path / "a.csv")
