@@ -1856,9 +1856,9 @@ class DiffView(QWidget):
             return set()
         first, meta, cm = len(src) - extra, self._diff_row_meta or [], self._diff_col_meta
         last = len(src[0]) - 1
-        return {(r, c) for (r, c) in cells
-                if (cm[c][i] if cm and c < len(cm) else c) == last
-                or (r < len(meta) and meta[r][i] is not None and meta[r][i] >= first)}
+        return {(r, c) for (r, c) in cells       # JSON 에 없는 행은 두 경우가 아니다(행 삭제)
+                if r < len(meta) and meta[r][i] is not None
+                and (meta[r][i] >= first or (cm[c][i] if cm and c < len(cm) else c) == last)}
 
     def _target_lacks_sheet(self, direction: str) -> str:
         """direction 으로 받는 파일에 지금 시트가 없으면 그 파일 이름('A'/'B'), 있으면 ''.

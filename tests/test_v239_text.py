@@ -342,8 +342,10 @@ def test_the_extra_column_header_is_never_written_to_a_workbook(qapp, tmp_path, 
     monkeypatch.setattr(dv.QMessageBox, "information", lambda *a, **k: None)
     a = _json(tmp_path / "a.json", {"rev": 3, "rows": [{"sku": "S1", "": 2, "price": 3},
                                                        {"sku": "S2", "": 4, "price": 5}]})
-    b = _xlsx(tmp_path / "b.xlsx", [["sku", None, "price", "note"], ["S1", 2, 9, "keep"]])
+    b = _xlsx(tmp_path / "b.xlsx", [["sku", None, "price", "note"], ["S1", 2, 9, "keep"], ["OLD", 1, 1, "x"]])
     win, v = _open(a, b)
+    old = next(r for r, x in enumerate(v._diff_matrix) if x[0][2] == "OLD")
+    assert not v._json_extra_cells({(old, 3)}, "a_to_b")          # 행 삭제는 막지 않는다
     cells = {(r, c) for r, x in enumerate(v._diff_matrix) for c in range(len(x))}
     monkeypatch.setattr(v.panel_a.table, "get_selected_cells", lambda: cells)
     monkeypatch.setattr(v.panel_b.table, "get_selected_cells", set)
