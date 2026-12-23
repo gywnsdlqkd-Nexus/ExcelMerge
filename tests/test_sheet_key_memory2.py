@@ -258,13 +258,14 @@ def test_single_sheet_file_still_reads_the_old_file_memory(win, tmp_path):
 def test_key_row_change_rematches_columns(win, tmp_path):
     a = _xlsx(tmp_path / "a.xlsx", {"S": [["설명", "이름설명", "값설명"], ["ID", "Name", "V"],
                                           ["1", "a", "10"], ["2", "b", "20"]]})
-    b = _xlsx(tmp_path / "b.xlsx", {"S": [["설명", "이름설명(수정)", "값설명"], ["ID", "Name", "V"],
+    # B 의 1행에만 '비고' 가 더 있다 — 열 수가 같으면 바뀐 이름도 데이터로 짝지어 갈라지지 않는다(v239)
+    b = _xlsx(tmp_path / "b.xlsx", {"S": [["설명", "이름설명(수정)", "값설명", "비고"], ["ID", "Name", "V"],
                                           ["1", "a", "10"], ["2", "b", "21"]]})
     view = _open(win, a, b)
     assert any(None in t for t in (view._diff_col_meta or [])), "전제: 1행 기준이면 열이 갈라진다"
     view._on_key_row_changed(1)
     assert _wait(lambda: view._key_row == 1 and _compared(view))
-    assert view._diff_col_meta in (None, [(0, 0), (1, 1), (2, 2)]), view._diff_col_meta
+    assert (view._diff_col_meta or [])[:3] in ([], [(0, 0), (1, 1), (2, 2)]), view._diff_col_meta
     cells = {(r, c) for r, row in enumerate(view._diff_matrix) for c, cell in enumerate(row)
              if cell[0] != "same" and r > view._key_row}
     assert cells == {(3, 2)}, cells

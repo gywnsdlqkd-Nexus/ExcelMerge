@@ -1,4 +1,6 @@
 """diff 엔진 — 키 열 기반/행 순서 기반 비교 (excel_diff_merge.py에서 분리)."""
+from collections import Counter
+
 from .constants import STATUS_SAME, STATUS_ADDED, STATUS_MODIFIED
 
 
@@ -8,9 +10,44 @@ def match_key(value) -> str:
     게임 데이터 TextID 는 같은 키인데 대소문자만 다르게 적힌 경우가 많다(심즈 MTF 와 빌드
     추출본 비교에서 26건). 그대로 비교하면 같은 행이 '삭제 + 신규'로 갈라져 신규 수가 부풀고,
     병합하면 같은 키 행이 하나 더 생긴다. 맞춘 뒤 키 칸의 대소문자 차이는 칸 변경으로 보인다.
-    2파일(compute_diff)과 3파일(diff3_engine)이 이 함수 하나로 같은 규칙을 쓴다.
+    한 파일에 대소문자만 다른 키가 둘 이상 있으면 그 키는 접지 않는다(split_case_keys · row_key).
     """
     return value.casefold() if isinstance(value, str) else value
+
+
+def split_case_keys(*key_lists) -> frozenset:
+    """대소문자가 **서로 다른 키를 가르는** 키들(접은 모양) — 어느 파일이든 대소문자만 다른 키가 둘 이상 있는 것.
+
+    CRM 레코드 ID · base64 코드 · 부품 번호 · 리눅스 경로는 'AbC' 와 'aBc' 가 다른 항목이다. 이런 키까지 접으면
+    둘째 항목이 중복 키가 돼 그 수정이 엉뚱한 행과 비교됐다. 그래서 **정확히 같은 키를 먼저** 맞추고, 접은
+    모양이 파일마다 하나뿐이라 헷갈릴 수 없는 키만 대소문자를 무시하고 맞춘다. 되풀이되는 키는 표기가
+    하나뿐이면 헷갈리지 않으므로 행 수가 아니라 표기 수를 센다.
+    """
+    out: set = set()
+    for keys in key_lists:
+        raw = set(keys)
+        folds = [match_key(k) for k in raw]
+        if len(set(folds)) != len(folds):
+            out.update(k for k, n in Counter(folds).items() if n > 1)
+    return frozenset(out)
+
+
+def row_key(value, split=frozenset()):
+    """행을 맞추는 키 — split_case_keys 가 가린 키는 적힌 그대로, 나머지는 대소문자를 무시한다.
+    2파일(compute_diff)과 3파일(diff3_engine)이 같은 규칙을 쓴다."""
+    k = match_key(value)
+    return value if k in split else k
+
+
+def body_keys(data: list, kc, n_head: int) -> list:
+    """본문 행 [(원본 행 번호, 행, 적힌 그대로의 키)] — 값이 하나도 없는 행은 뺀다. kc: 그 파일의 키 열."""
+    out = []
+    for i, row in enumerate(data[n_head:], start=n_head):
+        k = row[kc] if (kc is not None and kc < len(row)) else ""
+        if k == "" and not any(v != "" for v in row):
+            continue
+        out.append((i, row, k))
+    return out
 
 
 def count_changed(diff_matrix: list, excluded_cols=None) -> int:
@@ -69,39 +106,32 @@ def count_changed_masked(masks: list, keep: int) -> int:
     return sum((m & keep).bit_count() for m in masks)
 
 
-def count_dropped_key_rows(a_data: list, b_data: list, key_col: int,
-                           key_row: int = 0, col_meta: list | None = None) -> int:
-    """키 열 기반 비교에서 매칭 대상에서 제외되는 본문 행 수(공백 키 + 중복 키).
-    compute_diff는 공백 키 행을 건너뛰고 중복 키는 첫 행만 쓰므로, 사용자가 '행이 줄었다'를
-    인지할 수 있도록 그 수를 센다. ROW 순서(key_col == -1)면 드롭 없음(0).
+def count_dropped_key_rows(a_data: list, b_data: list, key_col: int, key_row: int = 0,
+                           col_meta: list | None = None) -> int:
+    """키가 비었거나 중복인 본문 행 수(A+B 합산). 이 행들은 빠지지 않고 **내용으로** 짝지어진다.
+
+    짝이 틀릴 수 있으므로 사용자에게 그 수를 알린다. 같은 키의 첫 행은 세지 않고, 값이 하나도 없는 행은
+    비교 대상이 아니라 세지 않는다. ROW 순서(key_col == -1)면 0.
     key_row: 헤더 행 인덱스 — 행 0..key_row(프리앰블+헤더)는 본문에서 제외한다.
 
     ★ key_col 은 **화면 열**이다. 열을 이름으로 맞춘 비교에서는 두 파일의 키 열 번호가
     다를 수 있으므로 col_meta 로 side 별 파일 열을 풀어 쓴다. 이 변환을 빼먹으면 엉뚱한
-    열의 중복을 세서, 실제로는 멀쩡한 비교에 '수천 행 제외됨' 이 뜬다(그 반대도 된다).
+    열의 중복을 세서, 실제로는 멀쩡한 비교에 경고가 뜬다(그 반대도 된다).
     col_meta 가 없으면 화면 열 = 양쪽 파일의 같은 열(예전 그대로)."""
     if key_col is None or key_col < 0:
         return 0
 
     cm = usable_col_meta(col_meta, key_col)
     a_key, b_key = cm[key_col] if cm else (key_col, key_col)
-
-    start = (key_row if key_row and key_row > 0 else 0) + 1  # 본문 시작 = 헤더 다음 행
-
-    def _dropped(rows: list, kc) -> int:
-        if kc is None:
-            return 0
-        seen: set = set()
-        dropped = 0
-        for row in rows[start:]:   # 프리앰블+헤더 제외
-            key = match_key(row[kc]) if row and kc < len(row) else ""
-            if key == "" or key in seen:
-                dropped += 1
-            else:
-                seen.add(key)
-        return dropped
-
-    return _dropped(a_data or [], a_key) + _dropped(b_data or [], b_key)
+    n_head = (key_row if key_row and key_row > 0 else 0) + 1  # 본문 시작 = 헤더 다음 행
+    sides = [[k for _i, _r, k in body_keys(d or [], kc, n_head)]
+             for d, kc in ((a_data, a_key), (b_data, b_key))]
+    split = split_case_keys(*sides)
+    total = 0
+    for keys in sides:
+        named = [row_key(k, split) for k in keys if k != ""]
+        total += len(keys) - len(set(named))
+    return total
 
 
 def column_tags(names) -> list:
@@ -139,8 +169,18 @@ def match_columns(a_data: list, b_data: list, key_row: int = 0,
 
     이름으로 맞추지 않는 경우(그대로 위치 기준):
       · 한쪽 파일이 비었거나 key_row 가 그 파일의 행 범위를 벗어난다.
-      · 헤더에 빈 칸이 있다 — 이름이 없으면 맞출 수가 없다(꼬리의 빈 칸은 떼고 본다).
+      · 헤더에 빈 칸이 있다 — 이름이 없으면 맞출 수가 없다(꼬리의 빈 칸은 떼고 본다). 단 두 파일의
+        열 수가 다르면 아래 '병합된 머리글' 규칙으로 맞춘다.
     이 판정은 **보수적**이다. 애매하면 지금 동작(위치 기준)을 유지한다.
+
+    **병합된 머리글.** 두 단 머리글에서 '2024' 를 두 칸 병합하면 둘째 칸은 빈 칸으로 읽힌다. 위치로 맞추면
+    한쪽이 열 하나만 끼워도 그 오른쪽이 모두 밀려, 고른 값이 옆 연도에 저장됐다. 그래서 두 파일의 **열 수가
+    다를 때만** 빈 칸을 '왼쪽 이름 다음의 몇 번째 빈 칸' 으로 부른다. 열 수가 같으면 빈 머리글을 채운 것
+    ('' → 'Note')일 수 있어 위치 기준을 유지하고, 그렇게 맞춰도 밀린 열이 없으면 역시 위치 기준이다.
+
+    **머리글 행이 없는 파일.** 첫 데이터 행이 열 이름 노릇을 해서, 그 행의 한 칸만 고쳐도 열이 통째로 갈라지거나
+    다른 열과 짝지어졌다. 두 파일의 열 수가 같은데 이름 짝이 자리와 다르면 데이터로 확인해, 같은 자리끼리가
+    뚜렷이 더 잘 맞을 때만 위치로 맞춘다(_check_positions). 비등하면 이름 짝을 유지한다.
 
     **같은 이름이 여럿일 때.** 예전엔 이것도 포기 조건이었다. 그런데 실제 데이터에서
     열 매칭이 꺼지는 79개 파일 중 **78개가 이 이유** 단 하나였다 — '#X' 는 바로 왼쪽 열의
@@ -156,25 +196,53 @@ def match_columns(a_data: list, b_data: list, key_row: int = 0,
     시트는 A열만 남아 '변경 0개'로 보였다(검수 실측). unnamed_tail(기본)이면 이름 있는 마지막
     열 다음부터 k 번째 열끼리 위치로 짝지어 맨 뒤에 붙인다(양쪽 다 그 자리를 가진다 — 값이
     없는 쪽도 빈 칸으로 쓸 수 있다). 값이 하나도 없는 꼬리는 열이 아니다.
-    3파일(match_columns3)은 세 파일을 함께 보고 꼬리를 따로 붙이므로 끈다.
+    3파일(match_columns3)은 세 파일을 함께 보고 꼬리를 따로 붙이므로 끈다. 병합된 머리글 규칙도 2파일에만
+    쓴다 — 3파일은 자동 병합이 걸려 있어 짐작한 짝을 쓰지 않는다.
     """
+    found = _match_columns(a_data, b_data, key_row, unnamed_tail)
+    return found[0] if found else None
+
+
+def column_doubt(a_data: list, b_data: list, key_row: int = 0) -> bool:
+    """3파일용 — 이름으로 맞춘 열이 데이터와 어긋나는데 위치로 맞추기에도 확실하지 않은가(자동 병합 제외)."""
+    found = _match_columns(a_data, b_data, key_row, False)
+    return bool(found and found[1])
+
+
+def _match_columns(a_data, b_data, key_row, unnamed_tail):
+    """match_columns 의 본체 → (열 짝, 의심스러운가) 또는 None."""
     kr = key_row if (key_row and key_row > 0) else 0
     if not a_data or not b_data or kr >= len(a_data) or kr >= len(b_data):
         return None
 
-    def keys(row):
-        """그 헤더 행의 열 식별자 [(이름, 몇 번째), ...]. 맞출 수 없으면 None."""
+    def keys(row, blanks=False):
+        """그 헤더 행의 열 식별자 [(이름, 몇 번째), ...]. 맞출 수 없으면 None.
+        blanks 면 빈 칸을 ("", 왼쪽 이름 열의 식별자, 몇 번째 빈 칸) 으로 부른다."""
         out = [str(v).strip() for v in (row or [])]
         while out and out[-1] == "":     # 꼬리의 빈 칸은 열이 아니다
             out.pop()
-        if not out or "" in out:         # 가운데 빈 헤더 → 맞출 수 없다
+        if not out or ("" in out and not blanks):   # 가운데 빈 헤더 → 맞출 수 없다
             return None
-        return column_tags(out)          # 같은 이름은 나온 순서로 구분한다
+        tags = column_tags(out)          # 같은 이름은 나온 순서로 구분한다
+        if blanks:
+            prev, n = None, 0
+            for i, t in enumerate(tags):
+                prev, n = (prev, n + 1) if t[0] == "" else (t, 0)
+                if n:
+                    tags[i] = ("", prev, n)
+        return tags
+
+    def width(data, named):
+        return max(named, _last_value_col(data, named) + 1)
 
     a_keys = keys(a_data[kr])
     b_keys = keys(b_data[kr])
-    if a_keys is None or b_keys is None:
-        return None
+    blanks = a_keys is None or b_keys is None
+    if blanks:
+        a_keys, b_keys = keys(a_data[kr], True), keys(b_data[kr], True)
+        if (not unnamed_tail or a_keys is None or b_keys is None
+                or width(a_data, len(a_keys)) == width(b_data, len(b_keys))):
+            return None
 
     a_index = {n: i for i, n in enumerate(a_keys)}
     b_index = {n: i for i, n in enumerate(b_keys)}
@@ -198,12 +266,97 @@ def match_columns(a_data: list, b_data: list, key_row: int = 0,
         col_meta.append((i, b_index.get(n)))
     for bn in tail:
         col_meta.append((None, b_index[bn]))
+    if blanks and all(a == b for a, b in col_meta if a is not None and b is not None):
+        return None                      # 밀린 열이 없다 — 위치 기준 그대로
+    na, nb = len(a_keys), len(b_keys)
+    extra = max(_last_value_col(a_data, na) - na + 1, _last_value_col(b_data, nb) - nb + 1, 0)
+    named, full = col_meta, col_meta + [(na + k, nb + k) for k in range(extra)]
     if unnamed_tail:
-        na, nb = len(a_keys), len(b_keys)
-        extra = max(_last_value_col(a_data, na) - na + 1,
-                    _last_value_col(b_data, nb) - nb + 1, 0)
-        col_meta.extend((na + k, nb + k) for k in range(extra))
-    return col_meta
+        col_meta = full
+    if blanks or all(a == b for a, b in named):
+        return col_meta, False
+    w = width(a_data, na)
+    if w != width(b_data, nb):
+        return col_meta, False
+    fits, sure = _check_positions(a_data, b_data, kr, w, full)
+    if unnamed_tail:
+        return ([(c, c) for c in range(w)] if fits else col_meta), False
+    # 3파일 — 확실할 때만 위치로 맞추고, 그렇지 않으면 사람이 보게 한다. 이름 없는 꼬리 열은 세 파일을 함께
+    # 보는 쪽(match_columns3)이 붙이므로 이름 있는 열 수가 같아야 위치 짝을 쓸 수 있다.
+    if fits and sure and na == nb:
+        return [(c, c) for c in range(na)], False
+    return col_meta, fits is not False
+
+
+_FIT_ROWS = 2000            # 열 짝을 데이터로 확인할 때 견주는 행 수 상한
+
+
+def _check_positions(a_data, b_data, kr, width, pairs):
+    """열 수가 같은 두 파일에서 **같은 자리끼리가 이름 짝보다 뚜렷이 잘 맞는가** → (판정, 확실한가).
+
+    판정: True = 자리가 다른 열 모두에서 위치가 낫다 / None = 일부 열만 낫다 / False = 아니다.
+    이름 짝과 위치 짝이 같은 열(예: 키 열) 가운데 값이 가장 고유한 열로 행을 맞추고, 짝마다 값이 같은 정도를
+    **우연히 같을 몫을 뺀** 비율(Cohen's kappa)로 잰다 — 거의 0 인 플래그 열끼리는 상관없는 열이어도 대부분
+    같아 보이기 때문이다. 늘 같은 값인 열은 근거가 되지 않는다. 한쪽에만 있는 열로 갈라진 짝은 '맞지 않음'(0)
+    으로 센다. 동점이면 이름 짝을 따른다 — 값이 똑같은 두 열을 맞바꾼 것일 수 있다.
+    """
+    same = [a for a, b in pairs if a == b]
+    moved = sorted(set(range(width)) - set(same))
+    if not moved or not same:
+        return False, False
+
+    def col(rows, c):
+        return [r[c] if c < len(r) else "" for r in rows]
+    a_rows, b_rows = a_data[kr + 1:], b_data[kr + 1:]
+    want = 0.9 * min(len(a_rows), len(b_rows))
+    best: list = []
+
+    def join(av, bv):
+        """양쪽에 한 번씩만 있는 값으로 맞춘 행 짝."""
+        ca, cb = Counter(av), Counter(bv)
+        at = {v: i for i, v in enumerate(av) if ca[v] == 1}
+        return [(at[v], j) for j, v in enumerate(bv) if cb[v] == 1 and v in at and any(v)]
+    for c in same[:12]:
+        got = join(col(a_rows, c), col(b_rows, c))
+        if len(got) > len(best):
+            best = got
+        if len(best) >= want:
+            break
+    if len(best) < want and len(same) > 1:   # 고유한 열이 없다 — 이름·자리가 같은 열을 묶어 맞춘다
+        got = join(*(list(zip(*(col(rows, c) for c in same))) for rows in (a_rows, b_rows)))
+        if len(got) > len(best):
+            best = got
+    if len(best) < 2:
+        return False, False
+    best = best[::len(best) // _FIT_ROWS + 1]
+    n = len(best)
+    ra, rb = [a_rows[i] for i, _j in best], [b_rows[j] for _i, j in best]
+
+    def kappa(a, b):
+        xs, ys = col(ra, a), col(rb, b)
+        cx, cy = Counter(xs), Counter(ys)
+        chance = sum(k * cy.get(v, 0) for v, k in cx.items()) / (n * n)
+        if chance > 1 - 1e-9:
+            return None
+        return (sum(1 for x, y in zip(xs, ys) if x == y) / n - chance) / (1 - chance)
+    by_a = {a: b for a, b in pairs if a is not None and b is not None}
+    by_b = {b: a for a, b in by_a.items()}
+    good = bad = unsure = 0
+    for c in moved:
+        k = kappa(c, c)
+        if k is None:
+            unsure += 1
+            continue
+        names = [kappa(c, by_a[c])] if c in by_a else []
+        names += [kappa(by_b[c], c)] if c in by_b else []
+        if k >= (0.5 if n >= 10 else 0.3) and k > max([v or 0 for v in names], default=0) + 0.25:
+            good += 1
+            unsure += k < 0.8
+        else:
+            bad += 1
+    if not good:
+        return False, False
+    return (None if bad else True), not (bad or unsure)
 
 
 def _last_value_col(data: list, start: int) -> int:
@@ -278,7 +431,7 @@ def _compute_diff_row_order(
 
 def compute_diff(
     a_data: list[list], b_data: list[list], key_col: int = 0, key_row: int = 0,
-    col_meta: list | None = None,
+    col_meta: list | None = None, by_content: set | None = None,
 ) -> tuple[list[list], list[tuple[int | None, int | None]]]:
     """
     key_col 열 값을 키로 행을 매칭하여 diff를 계산한다.
@@ -292,6 +445,10 @@ def compute_diff(
     key_row: 헤더 행 인덱스(기본 0). 행 0..key_row(프리앰블 + 헤더)는 키 매칭 없이
     위치 기준 1:1로 상단에 그대로 방출하고, 행 key_row+1 이후만 key_col 값으로 매칭한다.
     key_row 가 데이터 범위를 벗어나면 본문 없이 전 행이 1:1이 된다(안전 처리).
+
+    키가 비었거나 겹치는 행도 빼지 않는다 — 그런 행이 하나라도 있으면 3파일과 같은 방식으로 **내용에 따라**
+    짝짓는다(diff3_engine.pair_rows2). 값이 하나도 없는 행만 뺀다. by_content 에 집합을 주면 그렇게 짝지은
+    화면 행 번호를 채운다 — 키로는 가리킬 수 없는 행이다.
 
     행 순서: A 의 순서를 뼈대로 하고, B 에만 있는 키(신규 행)는 B 에서의 자리에 끼운다
     (자세한 규칙은 아래 본문 주석 참고). B 끝에 추가된 신규 행만 표 맨 아래로 간다.
@@ -321,12 +478,6 @@ def compute_diff(
         a_key = b_key = key_col
     cols = len(col_meta)
 
-    def get_a_key(row):
-        return match_key(row[a_key]) if (row and a_key is not None and a_key < len(row)) else ""
-
-    def get_b_key(row):
-        return match_key(row[b_key]) if (row and b_key is not None and b_key < len(row)) else ""
-
     def make_row(a_row, b_row):
         row = []
         for ac, bc in col_meta:
@@ -335,25 +486,16 @@ def compute_diff(
             row.append((_cell_status(av, bv), av, bv))
         return row
 
-    # 본문(헤더 다음 행부터)만 키 인덱싱. 원본 행 번호 = n_head + body index.
-    a_body = a_data[n_head:] if len(a_data) > n_head else []
-    b_body = b_data[n_head:] if len(b_data) > n_head else []
-
-    a_map: dict[str, tuple[int, list]] = {}
-    for i, row in enumerate(a_body):
-        key = get_a_key(row)
-        if key == "":
-            continue   # 키가 없는 행(빈 행 등)은 키 비교 대상에서 제외
-        if key not in a_map:   # 중복 키는 첫 번째 행 사용
-            a_map[key] = (i + n_head, row)
-
-    b_map: dict[str, tuple[int, list]] = {}
-    for i, row in enumerate(b_body):
-        key = get_b_key(row)
-        if key == "":
-            continue
-        if key not in b_map:
-            b_map[key] = (i + n_head, row)
+    # 본문(헤더 다음 행부터)만 키 인덱싱. 원본 행 번호 그대로.
+    a_body = body_keys(a_data, a_key, n_head)
+    b_body = body_keys(b_data, b_key, n_head)
+    split = split_case_keys((k for _i, _r, k in a_body), (k for _i, _r, k in b_body))
+    a_keys = [row_key(k, split) for _i, _r, k in a_body]
+    b_keys = [row_key(k, split) for _i, _r, k in b_body]
+    a_map: dict = {k: (i, row) for k, (i, row, _raw) in zip(a_keys, a_body)}
+    b_map: dict = {k: (i, row) for k, (i, row, _raw) in zip(b_keys, b_body)}
+    unique = (len(a_map) == len(a_keys) and len(b_map) == len(b_keys)
+              and "" not in a_map and "" not in b_map)
 
     # 표시 순서: A 의 순서가 뼈대. B 에만 있는 키(= 신규 행)는 **B 에서의 제자리**에 끼운다.
     #
@@ -363,32 +505,25 @@ def compute_diff(
     #  · A 에만 있는 행(삭제)과 자리가 겹치면 삭제 → 신규 순서로 놓인다.
     #  · B 끝에 붙은 신규 행은 뒤에 공통 키가 없으므로 예전과 같이 표 맨 아래로 간다.
     #  · 공통 키의 순서가 A/B 에서 다르면 A 순서를 따른다(뼈대가 A 이므로).
-    inserts: dict[str, list[str]] = {}   # 공통 키 → 그 앞에 끼워 넣을 B 전용 키들
-    pending: list[str] = []
-    seen_b: set[str] = set()
-    for row in b_body:
-        k = get_b_key(row)
-        if k == "" or k in seen_b:
-            continue
-        seen_b.add(k)
-        if k in a_map:
-            if pending:
-                inserts.setdefault(k, []).extend(pending)
-                pending = []
-        else:
-            pending.append(k)
-    tail = pending   # 뒤에 공통 키가 없는 신규 행 = B 의 맨 끝에 추가된 행
+    if unique:
+        inserts: dict[str, list[str]] = {}   # 공통 키 → 그 앞에 끼워 넣을 B 전용 키들
+        pending: list[str] = []
+        for k in b_keys:
+            if k in a_map:
+                if pending:
+                    inserts.setdefault(k, []).extend(pending)
+                    pending = []
+            else:
+                pending.append(k)
 
-    all_keys: list[str] = []
-    seen: set[str] = set()
-    for row in a_body:
-        k = get_a_key(row)
-        if k == "" or k in seen:
-            continue
-        seen.add(k)
-        all_keys.extend(inserts.get(k, ()))
-        all_keys.append(k)
-    all_keys.extend(tail)
+        all_keys: list = []
+        for k in a_keys:
+            all_keys.extend(inserts.get(k, ()))
+            all_keys.append(k)
+        all_keys.extend(pending)   # 뒤에 공통 키가 없는 신규 행 = B 의 맨 끝에 추가된 행
+    else:
+        from .diff3_engine import pair_rows2
+        a_map, b_map, all_keys = pair_rows2(a_data, b_data, col_meta, key_col, kr)
 
     diff_matrix: list[list] = []
     row_meta: list[tuple] = []
@@ -406,6 +541,9 @@ def compute_diff(
     for key in all_keys:
         a_idx, a_row = a_map[key] if key in a_map else (None, [])
         b_idx, b_row = b_map[key] if key in b_map else (None, [])
+        if by_content is not None and not unique and (
+                isinstance(key, tuple) or key.startswith("\x00")):
+            by_content.add(len(diff_matrix))
         diff_matrix.append(make_row(a_row, b_row))
         row_meta.append((a_idx, b_idx))
 

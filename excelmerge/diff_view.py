@@ -20,7 +20,7 @@ from PyQt5.QtGui import QIcon, QKeySequence
 from .colref import get_column_letter
 
 from .diff_engine import (column_tags, count_changed_masked, keep_mask, match_columns,
-                          usable_col_meta,
+                          match_key, usable_col_meta,
                           row_change_masks)
 from .loaders import SAVABLE_EXTS, list_sheet_names, clear_values_cache, text_decode_note
 from .panels import FilePanel
@@ -66,29 +66,98 @@ _SRC_CHANGED_OUTSIDE = ("원본 값을 가져올 파일이 외부에서 변경�
                         "새로고침(F5)한 후 다시 병합하세요.\n\n")
 
 
-def _identity_in(matrix, col_meta, key_row, key_col, r: int, c: int):
-    """(r, c) 칸의 이름 (행 이름, 열 이름) — DiffView._cell_identity 의 본체(다른 시트 상태에도 쓴다)."""
-    kc, kr = key_col, (key_row or 0)
-    if kc < 0 or not (0 <= r < len(matrix)):
-        return None
-    col_id = (tuple(col_meta[c]) if (col_meta and 0 <= c < len(col_meta)) else ("pos", c))
-    if r <= kr:
-        return (("head", r), col_id)
-    row = matrix[r]
-    if not (0 <= kc < len(row)):
-        return None
-    _, av, bv = row[kc]
-    key = av or bv
-    return (("key", key), col_id) if key else None
+class _RowNames:
+    """저장한 뒤 다시 비교한 표에서 같은 행을 찾는 이름 — name(r) 로 붙이고, 새 표의 find(이름) 으로 찾는다.
+
+      · 머리글까지의 행 — 위치.
+      · 키로 맞춘 행 — 키. 정확히 같은 키가 먼저고, 없으면 대소문자만 다른 키를 양쪽 표에 하나뿐일 때만.
+      · 내용으로 짝지은 행(by_content — 키가 겹치거나 빔)과 키가 빈 행 — 키로는 다른 행과 구별되지 않는다.
+        이번 저장이 **쓰지 않은 파일**(keep: 0 A · 1 B)의 행 번호는 그대로이므로 그 번호로 찾고, 두 파일의
+        값이 모두 저장 뒤에 있어야 할 값과 같은지 확인한다. 그 파일에 없는 행은 값이 같은 행이 하나뿐일
+        때만. 어긋나면 찾지 않는다 — 준비를 다른 행에 붙이느니 풀고 알린다. 저장으로 겹치던 행이 지워져
+        새 표에서는 키로 맞춰졌을 수 있으므로, 찾을 때는 키로 맞춘 행까지 본다.
+    키가 없는 행 순서 모드(key_col < 0)는 저장으로 행이 지워지거나 붙으면 위치가 밀려 이름이 없다.
+    """
+
+    def __init__(self, matrix, row_meta, key_row, key_col, by_content, keep: int):
+        self.matrix, self.meta = matrix, row_meta
+        self.kr, self.kc = key_row or 0, key_col
+        self.by_content, self.keep = by_content or (), keep
+        self._at = None
+
+    def _key(self, r: int) -> str:
+        row = self.matrix[r]
+        if r in self.by_content or not (0 <= self.kc < len(row)):
+            return ""
+        return row[self.kc][1] or row[self.kc][2]
+
+    def _index(self):
+        if self._at is None:
+            keys, folds, nums, only = {}, {}, {}, {}
+            for r in range(self.kr + 1, len(self.matrix)):
+                k = self._key(r)
+                if k:
+                    keys.setdefault(k, []).append(r)
+                    folds.setdefault(match_key(k), []).append(r)
+                n = self.meta[r][self.keep] if r < len(self.meta) else None
+                if n is None:
+                    only.setdefault(self._values(r), []).append(r)
+                else:
+                    nums[n] = r
+            self._at = keys, folds, nums, only
+        return self._at
+
+    def _values(self, r: int) -> tuple:
+        return tuple((a, b) for _st, a, b in self.matrix[r])
+
+    def name(self, r: int):
+        if self.kc < 0 or not (0 <= r < len(self.matrix)):
+            return None
+        if r <= self.kr:
+            return ("head", r)
+        k = self._key(r)
+        if k:
+            fold = match_key(k)
+            return ("key", k, fold if len(self._index()[1][fold]) == 1 else None)
+        return ("row", self.meta[r][self.keep] if r < len(self.meta) else None, self._values(r))
+
+    def find(self, name):
+        if not name or self.kc < 0:
+            return None
+        if name[0] == "head":
+            return name[1] if name[1] <= self.kr and name[1] < len(self.matrix) else None
+        keys, folds, nums, only = self._index()
+        if name[0] == "key":
+            at = keys.get(name[1]) or (folds.get(name[2]) if name[2] is not None else None) or ()
+            return at[0] if len(at) == 1 else None
+        if name[1] is not None:
+            r = nums.get(name[1])
+            return r if r is not None and self._values(r) == name[2] else None
+        at = only.get(name[2], ())
+        return at[0] if len(at) == 1 else None
+
+
+def _col_name(col_meta, c: int) -> tuple:
+    """다시 비교한 뒤에도 같은 열을 찾는 이름 — 열 대응 (A 열, B 열), 위치 기준이면 자리."""
+    return tuple(col_meta[c]) if (col_meta and 0 <= c < len(col_meta)) else ("pos", c)
 
 
 def _carry_from_snap(name, snap, saved: dict) -> dict:
     """떠나 둔 시트(snap)를 저장한 뒤 — 다시 열 때 되살릴 것(_post_save_carry 모양 + key)."""
-    matrix, cm = snap["matrix"], snap["col_meta"]
+    matrix, cm = list(snap["matrix"]), snap["col_meta"]
     kr, kc = snap["key"]
+    # 저장이 끝난 모양으로 — 이름은 저장 뒤에 있어야 할 값으로 붙인다(_RowNames)
+    for r in {r for r, _c in saved}:
+        matrix[r] = list(matrix[r])
+    for (r, c), d in saved.items():
+        v = matrix[r][c][1 if d == DIR_A2B else 2]
+        matrix[r][c] = (STATUS_SAME, v, v)
+    keep = 0 if DIR_A2B in saved.values() else 1       # 이번에 쓰지 않은 파일
+    rows = _RowNames(matrix, snap["row_meta"], kr, kc, snap.get("by_content"), keep)
 
     def ident(rc):
-        return _identity_in(matrix, cm, kr, kc, rc[0], rc[1])
+        n = rows.name(rc[0])
+        return None if n is None else (n, _col_name(cm, rc[1]))
 
     merged = {ident(rc) for rc in set(snap["merged"]) | set(saved)}
     rest = [(ident(rc), d) for rc, d in snap["staged"].items() if rc not in saved]
@@ -96,8 +165,8 @@ def _carry_from_snap(name, snap, saved: dict) -> dict:
     return {
         "ctx": (pa, pb, name, kc, kr),
         "key": (kr, kc),
-        "excluded": {(tuple(cm[c]) if (cm and 0 <= c < len(cm)) else ("pos", c))
-                     for c in snap["excluded"]},
+        "keep": keep,
+        "excluded": {_col_name(cm, c) for c in snap["excluded"]},
         "merged": {i for i in merged if i is not None},
         "staged": [(i, d) for i, d in rest if i is not None],
         "lost": sum(1 for i, _d in rest if i is None),
@@ -142,6 +211,7 @@ class DiffView(QWidget):
         # _diff_matrix 를 건드리면 마스크와 갈라진다.
         self._row_masks: list = []
         self._diff_row_meta: list = []   # [(orig_a_row, orig_b_row), ...]
+        self._by_content: set = set()    # 키가 겹치거나 비어 내용으로 짝지은 화면 행
         # 병합 완료(저장 확정) 셀. _staged 와 똑같이 populate 에서 두 모델에 **참조로**
         # 넘어가므로(set_diff_data) 리셋은 항상 .clear() — 새 객체로 갈아치우면 다음
         # populate 까지 뷰와 모델이 서로 다른 set 을 본다.
@@ -629,6 +699,7 @@ class DiffView(QWidget):
             "excluded": set(self._excluded_cols), "raw_col_match": self._raw_col_match,
             "col_meta": self._diff_col_meta, "matrix": self._diff_matrix,
             "row_meta": self._diff_row_meta, "row_masks": self._row_masks,
+            "by_content": self._by_content,
             "staged": dict(self._staged), "merged": set(self._merged_cells),
             "undo": list(self._undo_stack),
             "display": (dict(self.panel_a._staged_display), dict(self.panel_b._staged_display)),
@@ -660,6 +731,7 @@ class DiffView(QWidget):
         self._diff_matrix = snap["matrix"]
         self._row_masks = snap["row_masks"]
         self._diff_row_meta = snap["row_meta"]
+        self._by_content = snap["by_content"]
         self._diff_col_meta = snap["col_meta"]
         self.panel_a._row_meta = snap["row_meta"]
         self.panel_b._row_meta = snap["row_meta"]
@@ -919,8 +991,8 @@ class DiffView(QWidget):
         self._compared_stats = stats
         self._external_note = ""
         self._stale_after_save = False
-        # 이 파일에 기억해 둔 키가 있으면 먼저 적용한다 — 전역 키 하나로 모든 파일을
-        # 비교하다 중복 키로 수천 행이 조용히 빠지던 문제를 막는다.
+        # 이 파일에 기억해 둔 키가 있으면 먼저 적용한다 — 전역 키 하나로 모든 파일을 비교하면
+        # 그 열이 키가 아닌 파일에서 대부분의 행이 키로 맞춰지지 않는다.
         self._apply_remembered_key()
         carry = self._post_save_carry
         if (carry is not None and "key" in carry and ctx is not None
@@ -932,7 +1004,7 @@ class DiffView(QWidget):
                 p.table.set_key_row(self._key_row)
                 p.table.set_key_col(self._key_col)
         # 키 열이 현재 데이터 폭을 벗어나면(예: 넓은 시트→좁은 시트) 기본(A열)으로 리셋 —
-        # 그대로 두면 전 행이 빈 키로 드롭돼 '차이 없음'처럼 보이는 착시가 생긴다.
+        # 그대로 두면 모든 행이 빈 키가 되어 키로 맞춰지지 않는다.
         # (자동 리셋은 전역 저장하지 않는다 — 사용자 조작만 저장.)
         ncols = max((len(r) for r in a_data), default=0)
         ncols = max(ncols, max((len(r) for r in b_data), default=0))
@@ -981,7 +1053,7 @@ class DiffView(QWidget):
         w.start()
 
     def _on_diff_ready(self, token, matrix, row_meta, col_meta, row_masks,
-                       changed, dropped, mode):
+                       changed, dropped, mode, by_content=None):
         # 낡은 결과(빠른 연속 키 변경/새 비교로 토큰이 밀림) 폐기.
         if token != self._diff_token:
             return
@@ -990,6 +1062,7 @@ class DiffView(QWidget):
         self._row_masks = row_masks   # 매트릭스와 같은 시점의 파생 상태 — 항상 함께 갱신
         self._diff_row_meta = row_meta
         self._diff_col_meta = col_meta
+        self._by_content = by_content or set()
         self.panel_a._row_meta = row_meta
         self.panel_b._row_meta = row_meta
         # 저장 뒤 다시 비교한 결과에만 건다. 어떤 결과든 도착하면 carry 는 소비한다 — 남겨 두면
@@ -1004,6 +1077,9 @@ class DiffView(QWidget):
         self._set_buttons_enabled(True)
         rows = len(matrix)
         cols = len(matrix[0]) if matrix else 0
+        # 키를 바꿔 다시 비교해도 알린다 — 내용으로 맞춘 짝은 틀릴 수 있다
+        warn = (f"  | ⚠ 키가 중복되거나 비어 있는 행 {dropped}개는 내용 기준으로 비교함(확인 필요)"
+                if dropped else "")
         if mode == "load":
             # 비교 완료 시 디폴트로 "변경 행만 보기" ON.
             # 이미 ON이면 toggled가 안 나오므로 _apply_diff_filter를 직접 호출.
@@ -1013,7 +1089,6 @@ class DiffView(QWidget):
                 self._apply_diff_filter()
             else:
                 self.diff_only_btn.setChecked(want)
-            warn = f"  | ⚠ 키가 중복되거나 비어 있는 행 {dropped}개 제외됨" if dropped else ""
             # 기억해 둔 제외 열이 되살아나면 변경 셀 수가 줄어 보인다 — 왜 줄었는지
             # 말해 주지 않으면 회색 열이 조용히 결과를 바꾼 꼴이 된다.
             excl = self._excluded_cols_label()
@@ -1026,9 +1101,6 @@ class DiffView(QWidget):
             self._focus_grid()
         else:
             anchor = self._key_anchor_label()
-            # 키를 바꿔 다시 비교해도 빠진 행은 알린다 — 예전엔 처음 비교에서만 알려, 중복 많은 열로 키를
-            # 바꾼 사용자가 빠진 행을 몰랐다(검수 보완 F8).
-            warn = f"  | ⚠ 키가 중복되거나 비어 있는 행 {dropped}개 제외됨" if dropped else ""
             self.status.showMessage(
                 f"키: {anchor}  |  {rows}행 × {cols}열  |  변경된 셀: {changed}개{warn}"
                 f"{self._decode_notes_label()}  "
@@ -2359,14 +2431,10 @@ class DiffView(QWidget):
 
     # ── 저장 뒤 다시 비교 ─────────────────────────────────────────────────────
 
-    def _cell_identity(self, r: int, c: int):
-        """다시 비교한 뒤에도 같은 칸을 찾을 수 있는 이름 (행 이름, 열 이름). 못 정하면 None.
-
-        행은 키 값(헤더·프리앰블 행은 위치), 열은 열 대응 (A 열, B 열). 키가 없는 행 순서
-        모드는 저장으로 행이 지워지거나 붙으면 위치가 밀리므로 이름을 정하지 않는다.
-        """
-        return _identity_in(self._diff_matrix, self._diff_col_meta,
-                            self._key_row, self._key_col, r, c)
+    def _row_names(self, keep: int) -> _RowNames:
+        """지금 표의 행 이름 — keep 은 저장이 쓰지 않은 파일(0 A · 1 B)."""
+        return _RowNames(self._diff_matrix, self._diff_row_meta, self._key_row, self._key_col,
+                         self._by_content, keep)
 
     def _finish_sheet_jobs(self, path: str) -> str:
         """함께 쓴 다른 시트를 '저장 뒤 다시 찾을 것'으로 바꾼다 → 상태바에 덧붙일 말.
@@ -2394,10 +2462,6 @@ class DiffView(QWidget):
             note += (f"  | {', '.join(carried)} 시트의 병합 준비는 저장되지 않았습니다. "
                      "해당 시트를 열어 확인한 후 다시 저장하세요.")
         return note
-
-    def _col_identity(self, c: int):
-        cm = self._diff_col_meta
-        return tuple(cm[c]) if (cm and 0 <= c < len(cm)) else ("pos", c)
 
     def _carry_ctx(self) -> tuple:
         pa, pb = (getattr(self, "_compared_paths", None)
@@ -2429,8 +2493,14 @@ class DiffView(QWidget):
                 "저장은 완료되었으나 파일을 다시 비교하지 못했습니다. "
                 "남은 병합 준비가 해제되었습니다. 경로를 확인한 후 새로고침(F5)하세요.")
             return False
-        merged = {self._cell_identity(r, c) for (r, c) in self._merged_cells}
-        staged = [(self._cell_identity(r, c), d) for (r, c), d in self._staged.items()]
+        keep = 1 if getattr(self, "_saving_side", "a") == "a" else 0     # 이번에 쓰지 않은 파일
+        rows = self._row_names(keep)
+        names = {r: rows.name(r) for r in {k[0] for k in (*self._merged_cells, *self._staged)}}
+
+        def ident(r, c):
+            return None if names[r] is None else (names[r], _col_name(self._diff_col_meta, c))
+        merged = {ident(r, c) for (r, c) in self._merged_cells}
+        staged = [(ident(r, c), d) for (r, c), d in self._staged.items()]
         self._post_save_carry = {
             # 이 비교(파일·시트·키)에서 잡은 것 — 다시 비교가 끝나기 전에 시트·파일·키가 바뀌면
             # 버린다. 확인 없이 다음 비교에 걸면 다른 시트의 같은 키 칸에 준비가 붙었다(검토 실측).
@@ -2439,7 +2509,8 @@ class DiffView(QWidget):
             # 지금 화면과 같다는 보장이 없다(키를 바꾸면 화면의 제외는 풀려도 기억은 남는다).
             # 저장 직전 화면을 그대로 잇는다. (예전엔 기억이 이름뿐이라 같은 이름 열('#' 여럿)에서
             # 다른 열이 제외되고 이름 없는 열은 풀렸다 — 검토 실측. 기억은 이제 열 식별자다.)
-            "excluded": {self._col_identity(c) for c in self._excluded_cols},
+            "keep": keep,
+            "excluded": {_col_name(self._diff_col_meta, c) for c in self._excluded_cols},
             "merged": {i for i in merged if i is not None},
             "staged": [(i, d) for i, d in staged if i is not None],
             "lost": sum(1 for i, _d in staged if i is None),
@@ -2452,21 +2523,16 @@ class DiffView(QWidget):
     def _apply_post_save_carry(self) -> str:
         """다시 비교한 매트릭스에 병합 표시·병합 준비를 되살린다 → 상태바에 덧붙일 말."""
         carry, self._post_save_carry = self._post_save_carry, None
-        kc, kr = self._key_col, (self._key_row or 0)
-        rows: dict = {}
-        for r, row in enumerate(self._diff_matrix):
-            if r <= kr:
-                rows[("head", r)] = r
-            elif 0 <= kc < len(row):
-                _, av, bv = row[kc]
-                if (av or bv) and ("key", av or bv) not in rows:
-                    rows[("key", av or bv)] = r
-        cm = self._diff_col_meta
+        rows = self._row_names(carry["keep"])
+        found: dict = {}                     # 행 이름 → 새 화면 행(칸마다 다시 찾지 않게)
         ncols = len(self._diff_matrix[0]) if self._diff_matrix else 0
-        cols = {(tuple(cm[c]) if (cm and c < len(cm)) else ("pos", c)): c for c in range(ncols)}
+        cols = {_col_name(self._diff_col_meta, c): c for c in range(ncols)}
 
         def where(ident):
-            r, c = rows.get(ident[0]), cols.get(ident[1])
+            name, col = ident
+            if name not in found:
+                found[name] = rows.find(name)
+            r, c = found[name], cols.get(col)
             return None if (r is None or c is None) else (r, c)
 
         for ident in carry["merged"]:

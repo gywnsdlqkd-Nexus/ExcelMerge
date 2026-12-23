@@ -3,9 +3,10 @@
 WinMerge · P4V 의 3-way 관례를 따른다: 가운데 = 공통 기준(base), 양옆 = 그 기준에서 갈라진 두
 버전(P4V 병합이면 왼쪽 theirs, 오른쪽 yours). 병합 결과는 가운데에 쓴다.
 
-**2파일 엔진(diff_engine)은 건드리지 않는다.** 셀·행·열 대응이 3원소가 되므로 2파일 경로
-(diff_model · staging · merge_build)에 섞으면 언패킹 오류가 나거나, 더 나쁘게는 오류 없이
-틀린 값이 나온다(구조 조사에서 실측). 이 모듈의 결과는 3파일 전용 모델·뷰만 쓴다.
+**2파일 결과와 모양이 다르다.** 셀·행·열 대응이 3원소가 되므로 2파일 경로(diff_model · staging ·
+merge_build)에 섞으면 언패킹 오류가 나거나, 더 나쁘게는 오류 없이 틀린 값이 나온다(구조 조사에서
+실측). compute_diff3 의 결과는 3파일 전용 모델·뷰만 쓴다. 2파일이 빌려 쓰는 것은 키가 겹치거나 빈
+행의 짝짓기(pair_rows2)뿐이고, 결과는 2원소 모양으로 돌려준다.
 
 출력
   matrix    : [[(status, l_val, b_val, r_val), ...], ...] — status 가 0번 자리라 diff_engine 의
@@ -31,7 +32,7 @@ from difflib import SequenceMatcher
 from operator import eq, itemgetter
 
 from .constants import STATUS_SAME
-from .diff_engine import match_columns, match_key
+from .diff_engine import _last_value_col, body_keys, match_columns, row_key, split_case_keys
 
 S3_SAME = STATUS_SAME          # 'same' — 마스크·필터 공용 함수가 그대로 동작하도록 같은 값
 S3_LEFT = "left"
@@ -218,9 +219,36 @@ def compute_diff3(left: list, base: list, right: list, key_col: int = 0, key_row
 
     kr = key_row if (key_row and key_row > 0) else 0
     n_head = kr + 1
+    (l_map, l_order), (b_map, b_order), (r_map, r_order) = _pair_rows(left, base, right, cols, key_col, kr)
+    keys = list(b_order)
+    present = set(keys)
+    keys = _weave(keys, l_order, present)
+    present = set(keys)
+    keys = _weave(keys, r_order, present)
+
+    matrix, meta = [], []
+    for i in range(min(n_head, max(len(left), len(base), len(right)))):
+        rows = [d[i] if i < len(d) else None for d in (left, base, right)]
+        matrix.append(_make_row(cols, *rows))
+        meta.append(tuple(i if i < len(d) else None for d in (left, base, right)))
+    for k in keys:
+        li, lrow = l_map.get(k, (None, None))
+        bi, brow = b_map.get(k, (None, None))
+        ri, rrow = r_map.get(k, (None, None))
+        if ambiguous is not None and isinstance(k, tuple):
+            ambiguous.add(len(matrix))
+        matrix.append(_make_row(cols, lrow, brow, rrow))
+        meta.append((li, bi, ri))
+    return matrix, meta
+
+
+def _pair_rows(left, base, right, cols, key_col, kr):
+    """세 파일의 본문 행을 짝짓는다 → [(식별자 → (원본 행 번호, 행), 파일 순서의 식별자 목록)] × 3.
+    식별자가 튜플이면 키가 아니라 내용으로 짝지은 행이다(_row_ids)."""
+    n_head = kr + 1
     lk, bk, rk = cols[key_col] if 0 <= key_col < len(cols) else (key_col,) * 3
 
-    rows3 = [_body_rows(d, kc, n_head) for d, kc in ((left, lk), (base, bk), (right, rk))]
+    rows3 = _body_rows3((left, base, right), (lk, bk, rk), n_head)
     heads = tuple(_head_rows(d, kr) for d in (left, base, right))
     key_t = cols[key_col] if 0 <= key_col < len(cols) else None
     # 키 행 바로 아래 글자 행 묶음(2·3단 머리글의 설명·형식 행 — '정렬'·'int32')이 세 파일 모두 같은 줄 수로
@@ -278,7 +306,7 @@ def compute_diff3(left: list, base: list, right: list, key_col: int = 0, key_row
         sub = 0
     if sub:
         rows3 = [[e for e in rows if not kr < e[0] <= kr + sub] for rows in rows3]
-    (l_map, l_order), (b_map, b_order), (r_map, r_order) = _row_ids(rows3, cols, heads, key_t)
+    (l_map, l_order), (b_map, b_order), (r_map, r_order) = _row_ids(rows3, cols, heads, key_t, left is base)
     if sub:
         hks = [f"\x00sub-head{j}" if same_rows[j] else ("\x00sub-head", j) for j in range(sub)]
         for mp, order, d in ((l_map, l_order, left), (b_map, b_order, base), (r_map, r_order, right)):
@@ -286,26 +314,35 @@ def compute_diff3(left: list, base: list, right: list, key_col: int = 0, key_row
                 mp[hk] = (kr + 1 + j, d[kr + 1 + j])
             order[0:0] = hks
 
-    keys = list(b_order)
-    present = set(keys)
-    keys = _weave(keys, l_order, present)
-    present = set(keys)
-    keys = _weave(keys, r_order, present)
+    return (l_map, l_order), (b_map, b_order), (r_map, r_order)
 
-    matrix, meta = [], []
-    for i in range(min(n_head, max(len(left), len(base), len(right)))):
-        rows = [d[i] if i < len(d) else None for d in (left, base, right)]
-        matrix.append(_make_row(cols, *rows))
-        meta.append(tuple(i if i < len(d) else None for d in (left, base, right)))
-    for k in keys:
-        li, lrow = l_map.get(k, (None, None))
-        bi, brow = b_map.get(k, (None, None))
-        ri, rrow = r_map.get(k, (None, None))
-        if ambiguous is not None and isinstance(k, tuple):
-            ambiguous.add(len(matrix))
-        matrix.append(_make_row(cols, lrow, brow, rrow))
-        meta.append((li, bi, ri))
-    return matrix, meta
+
+def pair_rows2(a, b, col_meta, key_col, kr):
+    """2파일의 본문 행 짝짓기 — 키가 겹치거나 빈 행이 있을 때 compute_diff 가 부른다.
+    → (A 식별자 → (행 번호, 행), B 식별자 → 〃, 화면 순서의 식별자 목록).
+
+    3파일의 짝짓기를 '가운데 = A, 왼쪽도 A' 로 돌린다. 끼운 행 하나가 묶음의 나머지를 밀지 않는 규칙
+    (_align)이 그대로 쓰인다.
+
+    2파일은 그 뒤에 한 번 더 — 남은 행 가운데 **내용이 똑같은** 것끼리는 다른 구간에 있어도 짝짓는다. 새 행은
+    시트 끝에 붙으므로, 구간이 다르다고 갈라 두면 키가 빈 행은 복사해 저장해도 계속 '한쪽에만 있음' 으로 남아
+    저장할 때마다 다시 붙었다. 자리만 옮긴 행을 같다고 보는 것은 고유 키 행과 같다.
+    """
+    cols = [(ac, ac, bc) for ac, bc in col_meta]
+    _l, (a_map, a_order), (b_map, b_order) = _pair_rows(a, a, b, cols, key_col, kr)
+    common = [t for t in cols if None not in t] or cols
+    spare: dict = {}
+    for k in reversed(a_order):              # 앞의 행부터 꺼내 쓰게
+        if isinstance(k, tuple) and k not in b_map:
+            spare.setdefault(_project(a_map[k][1], common, 1), []).append(k)
+    if spare:
+        for n, k in enumerate(b_order):
+            if isinstance(k, tuple) and k not in a_map:
+                same = spare.get(_project(b_map[k][1], common, 2))
+                if same:
+                    b_order[n] = same.pop()
+                    b_map[b_order[n]] = b_map.pop(k)
+    return a_map, b_map, _weave(a_order, b_order, set(a_order))
 
 
 def _describes_numbers(data, i, m, idxs) -> bool:
@@ -326,16 +363,12 @@ def _describes_numbers(data, i, m, idxs) -> bool:
     return False
 
 
-def _body_rows(data, kc, n_head):
-    """본문 행 [(원본 행 번호, 행, 키)] — 값이 하나도 없는 행은 뺀다.
-    키는 대소문자를 무시한 짝짓기용 값(match_key)이다 — 2파일과 같은 규칙."""
-    out = []
-    for i, row in enumerate(data[n_head:], start=n_head):
-        k = match_key(row[kc]) if (kc is not None and kc < len(row)) else ""
-        if k == "" and not any(v != "" for v in row):
-            continue
-        out.append((i, row, k))
-    return out
+def _body_rows3(datas, key_cols, n_head) -> list:
+    """파일마다 본문 행 [(원본 행 번호, 행, 키)] — 값이 하나도 없는 행은 뺀다. 키는 대소문자를 무시하되 그러면
+    헷갈리는 키는 적힌 그대로다(split_case_keys) — 2파일과 같은 규칙."""
+    rows = [body_keys(d, kc, n_head) for d, kc in zip(datas, key_cols)]
+    split = split_case_keys(*([k for _i, _r, k in rs] for rs in rows))
+    return [[(i, row, row_key(k, split)) for i, row, k in rs] for rs in rows]
 
 
 def _project(row, cols, idx):
@@ -368,10 +401,11 @@ def _cell_sim(p, q) -> float:
     return 0.5 * (pre + suf) / max(len(p), len(q))
 
 
+_PAIR2_CELLS_MAX = 1_000_000  # 2파일 — 시트 전체에서 비슷한 행을 견주는 칸 수 상한(5초 안팎)
 _BAND_CELLS_MAX = 2_000_000  # 띠 DP 칸 수 상한 — 넘으면(행 수가 크게 다를 때) 앞에서부터
 
 
-def _pair_block(b_seg, x_seg, b_tags=None, x_tags=None, weak=()):
+def _pair_block(b_seg, x_seg, b_tags=None, x_tags=None, weak=(), budget=None):
     """바뀐 구간 안에서 **비슷한 행끼리** 순서를 지키며 짝짓는다 → [(i, j)].
 
     앞에서부터 짝지으면, 한쪽이 행 하나를 끼우고 바로 다음 행도 고쳤을 때 기존 행이 끼운 행과
@@ -422,6 +456,11 @@ def _pair_block(b_seg, x_seg, b_tags=None, x_tags=None, weak=()):
         # 자리 아래가 모두 밀린 채 한쪽 수정이 충돌 없이 다른 행에 저장됐다(검토 실측). 짝이 없으면 다른
         # 쪽 수정은 '지운 행을 고침' 충돌로 드러난다.
         return []
+    if budget is not None:                   # 2파일 — 묶음이 여럿이어도 전체 계산량을 한도 안에(_align)
+        cells = a * (b if band is None else 2 * band + 1)
+        if cells > budget[0]:
+            return []
+        budget[0] -= cells
 
     def in_band(i, j):
         if band is None:
@@ -1057,13 +1096,16 @@ def _int_unique(rows, c, ascending=True) -> bool:
 
 
 def _align(b_rows, x_rows, g, tag, id_cols=(), fallback=None, renum=frozenset(), renum_w=frozenset(),
-           sheet_unique=frozenset()):
+           sheet_unique=frozenset(), budget=None):
     """같은 묶음의 가운데 행들과 한쪽 행들을 **내용으로** 짝짓는다 → 한쪽 행마다 식별자.
 
     같은 행은 같은 행끼리, 바뀐 구간은 비슷한 행끼리(_pair_block), 남는 것은 그 파일에서 새로
     생긴 행. 순서(n번째)로 짝지으면 한 행만 끼워도 그 뒤가 모두 한 칸씩 밀렸다(검토 실측).
     공통 앞뒤를 뗀 가운데는 먼저 **확실한 짝**(_join_pairs — 자리를 옮긴 행도)을 짓고, 그 가운데 순서를
     지키는 짝을 경계로 나눈 사이만 정렬한다. 너무 커서 정렬하지 못하는 조각은 짝짓지 않는다(지운 행 + 새 행).
+
+    budget: 2파일에서만 — 정렬에 쓸 수 있는 남은 칸 수 [n](묶음끼리 나눠 쓴다). 큰 가운데는 똑같은 행끼리
+    먼저 짝지어 덜어 낸다. 두 파일뿐이면 똑같은 행끼리의 짝은 어느 것이든 차이가 없으므로 틀릴 수 없다.
     """
     out = [None] * len(x_rows)
     nb, nx = len(b_rows), len(x_rows)
@@ -1087,24 +1129,73 @@ def _align(b_rows, x_rows, g, tag, id_cols=(), fallback=None, renum=frozenset(),
                 and _int_unique(b_rows, fallback, True) and _int_unique(x_rows, fallback, False):
             ids = [fallback]
         weak = (_renumbered_cols(x_rows, mb, mx) | set(renum_w)) - set(ids)
+        at_b, at_x = range(pre, nb - suf), range(pre, nx - suf)      # 가운데 행 → 묶음 안 번호
+        if budget is not None and not weak and len(mb) * len(mx) > _DIRECT_MAX:
+            same = _same_rows(mb, mx)
+            for i, j in same:
+                out[at_x[j]] = (g, "b", at_b[i])
+            for rows, gone in ((mb, {i for i, _j in same}), (mx, {j for _i, j in same})):
+                left = [n for n in range(len(rows)) if n not in gone]
+                rows[:] = [rows[n] for n in left]
+                if rows is mb:
+                    at_b = [at_b[n] for n in left]
+                else:
+                    at_x = [at_x[n] for n in left]
         joined = _join_pairs(mb, mx, weak, b_rows, x_rows, ids)
         for j, i in joined.items():
-            out[pre + j] = (g, "b", pre + i)
+            out[at_x[j]] = (g, "b", at_b[i])
         used = set(joined.values())
         bounds = [(-1, -1)] + _chain(joined) + [(len(mb), len(mx))]
         for (i1, j1), (i2, j2) in zip(bounds, bounds[1:]):
             bi = [i for i in range(i1 + 1, i2) if i not in used]
             xj = [j for j in range(j1 + 1, j2) if j not in joined]
             if bi and xj:
-                for i, j in _align_middle([mb[i] for i in bi], [mx[j] for j in xj], weak):
-                    out[pre + xj[j]] = (g, "b", pre + bi[i])
+                for i, j in _align_middle([mb[i] for i in bi], [mx[j] for j in xj], weak, budget):
+                    out[at_x[xj[j]]] = (g, "b", at_b[bi[i]])
     for j in range(nx):
         if out[j] is None:
             out[j] = (g, tag, j)
     return out
 
 
-def _align_middle(mb, mx, weak=frozenset()) -> list:
+def _same_rows(mb, mx) -> list:
+    """똑같은 행끼리의 짝 [(i, j)] — 구간 표식(맨 앞 칸)까지 같은 것을 먼저 짝짓는다.
+
+    같은 내용이 여럿이면 어느 것과 짝지어도 그 행은 맞지만, 멀리 있는 것을 쓰면 **고친 행의 원래 짝이 순서에서
+    벗어나** 새 행으로 남는다. 그래서 이어지는 세 행이 양쪽에 한 번씩만 나오는 자리를 기준으로 삼아 위아래로
+    넓혀 잇고, 그래도 남은 것만 앞에서부터 짝짓는다."""
+    pairs, used_b, used_x = [], set(), set()
+
+    def take(i, j):
+        pairs.append((i, j))
+        used_b.add(i)
+        used_x.add(j)
+
+    for start in (0, 1):
+        b, x = [t[start:] for t in mb], [t[start:] for t in mx]
+        runs = [[tuple(rows[i:i + 3]) for i in range(len(rows) - 2)] for rows in (b, x)]
+        nb, nx = Counter(runs[0]), Counter(runs[1])
+        at = {t: i for i, t in enumerate(runs[0]) if nb[t] == 1}
+        for j, t in enumerate(runs[1]):
+            if nx[t] != 1 or t not in at:
+                continue
+            i = at[t]
+            for step, k in ((1, 0), (-1, -1)):
+                while (0 <= i + k < len(b) and 0 <= j + k < len(x) and i + k not in used_b
+                       and j + k not in used_x and b[i + k] == x[j + k]):
+                    take(i + k, j + k)
+                    k += step
+        left: dict = {}
+        for i in range(len(b) - 1, -1, -1):
+            if i not in used_b:
+                left.setdefault(b[i], []).append(i)
+        for j, t in enumerate(x):
+            if j not in used_x and left.get(t):
+                take(left[t].pop(), j)
+    return pairs
+
+
+def _align_middle(mb, mx, weak=frozenset(), budget=None) -> list:
     """가운데 조각 정렬(순서를 지킴) → [(i, j)]. 맨 앞 칸은 구간 표식이다 — 같은 구간끼리만 짝이 되고
     (다르면 감점), 유사도에는 넣지 않는다(넣으면 늘 같은 값이라 모든 쌍이 비슷해진다)."""
     pairs = []
@@ -1116,7 +1207,7 @@ def _align_middle(mb, mx, weak=frozenset()) -> list:
             return
         for i, j in _pair_block([t[1:] for t in seg_b], [t[1:] for t in seg_x],
                                 [t[0] for t in seg_b], [t[0] for t in seg_x],
-                                weak=[c - 1 for c in weak]):
+                                weak=[c - 1 for c in weak], budget=budget):
             pairs.append((ob + i, ox + j))
 
     def pair_big(seg_b, seg_x, ob, ox):
@@ -1195,10 +1286,10 @@ def _is_id_name(name) -> bool:
             or n in ("no", "num", "number") or n.endswith(("_no", " no", "number", "_num")))
 
 
-def _row_ids(rows3, cols, heads=None, key_t=None):
+def _row_ids(rows3, cols, heads=None, key_t=None, two=False):
     """세 파일의 행 식별자 — [(식별자 → (원본 행 번호, 행), 파일 순서의 식별자 목록)] × 3.
 
-    키가 세 파일 모두에서 한 번씩만 나오면 식별자 = 키(2파일과 같은 짝짓기). 그 밖의 행은 묶음
+    키가 세 파일 모두에서 한 번씩만 나오면 식별자 = 키. 그 밖의 행은 묶음
     안에서 가운데 기준으로 내용 정렬해 짝짓는다(_align).
       · 키가 **겹치는** 행은 그 키끼리 한 묶음(보상 그룹처럼 같은 ID 가 이어지는 행).
       · 키가 **빈** 행은 (직전 구간 키, 빈 키) 묶음. 시트 전체를 한 묶음으로 잡으면 내용이 같은
@@ -1209,9 +1300,10 @@ def _row_ids(rows3, cols, heads=None, key_t=None):
     달라 보여 정렬이 무너졌다(검토 실측).
     양쪽이 **똑같은 행**을 새로 넣었으면 하나로 묶는다(두 번 들어가지 않게).
 
-    2파일은 이런 행을 비교에서 빼도 고른 칸만 덧쓰므로 대상에 그대로 남는다. 3파일 저장은
-    가운데 원본에서 다시 만들기 때문에 비교에서 빠진 행의 양쪽 수정이 기준값으로 되돌아간다
-    (검토 실측) — 그래서 빼지 않는다.
+    이런 행을 비교에서 빼면 안 된다. 3파일 저장은 가운데 원본에서 다시 만들기 때문에 빠진 행의 양쪽
+    수정이 기준값으로 되돌아가고(검토 실측), 2파일은 바뀐 행이 안 보인 채 '변경 0개' 로 나온다.
+
+    two: 왼쪽이 가운데와 같은 파일이다(2파일 — pair_rows2). 왼쪽 짝짓기를 되풀이하지 않는다.
     """
     counts = [Counter(k for _i, _r, k in rows) for rows in rows3]
     keys = set().union(*counts)
@@ -1738,7 +1830,7 @@ def _row_ids(rows3, cols, heads=None, key_t=None):
             bcol = _numbered(rows3[1], t[1])
             if bcol is None:
                 continue
-            for f in (0, 2):
+            for f in ((2,) if two else (0, 2)):
                 if _numbered(rows3[f], t[f]) is not None:
                     sides[f][k] = True
         renum = ({}, None, {})
@@ -1824,7 +1916,8 @@ def _row_ids(rows3, cols, heads=None, key_t=None):
         if vals and len(set(vals)) == len(vals):
             sheet_unique.add(c)
     renums = None
-    for g in set(groups[0]) | set(groups[1]) | set(groups[2]):
+    budget = [_PAIR2_CELLS_MAX] if two else None
+    for g in dict.fromkeys(g for m in groups for g in m):     # 파일 순서 — budget 을 쓰는 묶음이 늘 같게
         L, B, R = (groups[f].get(g, []) for f in range(3))
         if not isinstance(g, tuple):
             for f, rows in enumerate((L, B, R)):
@@ -1835,10 +1928,10 @@ def _row_ids(rows3, cols, heads=None, key_t=None):
             renums = _renums()
         renum, renum_w = renums
         bp = [(tags[1][(g, n)],) + _project(row, common, 1) for n, (_i, row) in enumerate(B)]
-        lp = [(tags[0][(g, n)],) + _project(row, common, 0) for n, (_i, row) in enumerate(L)]
+        lp = bp if two else [(tags[0][(g, n)],) + _project(row, common, 0) for n, (_i, row) in enumerate(L)]
         rp = [(tags[2][(g, n)],) + _project(row, common, 2) for n, (_i, row) in enumerate(R)]
         lid = _align(bp, lp, g, "l", id_cols, fallback, set(renum[0]), set(renum_w[0]), sheet_unique)
-        rid = _align(bp, rp, g, "r", id_cols, fallback, set(renum[2]), set(renum_w[2]), sheet_unique)
+        rid = _align(bp, rp, g, "r", id_cols, fallback, set(renum[2]), set(renum_w[2]), sheet_unique, budget)
         # 양쪽이 똑같이 새로 넣은 행 — 오른쪽 것을 왼쪽 것의 식별자로. **같은 자리**(그 파일에서
         # 바로 앞의 고유 키가 같음)일 때만 — 양쪽이 서로 다른 새 부모 행 밑에 같은 내용의 빈 키
         # 자식을 달았을 때 둘이 하나로 합쳐져 한 부모의 자식이 사라졌다(검토 실측).
@@ -1871,20 +1964,101 @@ def count_dropped3(left: list, base: list, right: list, col_meta3, key_col: int,
         return 0
     cm = usable_col_meta3(col_meta3, key_col)
     kr = key_row if (key_row and key_row > 0) else 0
+    rows3 = _body_rows3((left, base, right), cm[key_col] if cm else (key_col,) * 3, kr + 1)
     total = 0
-    for i, data in enumerate((left, base, right)):
-        kc = cm[key_col][i] if cm else key_col
-        seen = set()
-        for row in data[kr + 1:]:
-            k = match_key(row[kc]) if (kc is not None and kc < len(row)) else ""
-            if k == "":
-                if any(v != "" for v in row):
-                    total += 1
-                continue
-            if k in seen:
-                total += 1
-            seen.add(k)
+    for rows in rows3:
+        keys = [k for _i, _r, k in rows if k != ""]
+        total += len(rows) - len(set(keys))
     return total
+
+
+def _is_plain_numbering(keys) -> bool:
+    """키 열이 처음부터 빠짐없이 매긴 번호(1..N)인가 — '합계' 처럼 번호가 아닌 키가 섞여도 절반 넘게 번호면 본다."""
+    keys = [k for k in keys if k != ""]
+    if not _is_numbering([k for k in keys[:100] if _is_int(k)]):
+        return False                          # 앞부터 번호 모양이 아니다 — 끝까지 볼 필요 없다(넓은 시트 속도)
+    nums = [k for k in keys if _is_int(k)]
+    return len(nums) >= 3 and 2 * len(nums) > len(keys) and _is_numbering(nums)
+
+
+def renumbered_keys(base, side, idx, col_meta3, key_col: int, key_row: int) -> bool:
+    """키 열이 단순한 순번이고 side(idx: 0 왼쪽 · 2 오른쪽)가 행을 끼우거나 지운 뒤 **번호를 다시 매겼는가**.
+
+    'No' · '#' 열을 키로 쓰는 목록에 한 행을 끼우면 그 아래 번호가 모두 밀린다. 번호로 짝지으면 다른 쪽의
+    수정이 옆 행에 충돌 없이 저장됐다. 두 파일 모두 1..N 이고, 나머지 칸이 똑같은 행(양쪽에 한 번씩)이 다른
+    번호 아래에 있을 때만 그렇다고 본다.
+      · 같은 폭으로 밀린 행이 둘 이상이거나 옮겨 간 행이 셋 이상이어야 한다 — 진짜 ID 표에서 두 행의 내용을
+        맞바꾼 것은 다시 매김이 아니다.
+      · 하나는 **원래 있던 번호**로 옮겨 가야 한다 — 새 번호로만 갔으면 끝에 복사해 붙이고 원래 행을 고친 것이다.
+    함께 다시 매긴 다른 순번 열은 빼고 견준다.
+    """
+    if key_col < 0 or not base or not side:
+        return False
+    cm = usable_col_meta3(col_meta3, key_col)
+    if not cm:
+        wide = max(max(len(r) for r in base), max(len(r) for r in side))
+        cm = [(c, c, c) for c in range(wide)]
+    if key_col >= len(cm):
+        return False
+    n_head = (key_row if key_row and key_row > 0 else 0) + 1
+    rows = [body_keys(d, cm[key_col][f], n_head) for d, f in ((base, 1), (side, idx))]
+    if not all(_is_plain_numbering([k for _i, _r, k in rs]) for rs in rows):
+        return False
+    here = {k: r for _i, r, k in rows[1]}
+    if sum(1 for _i, r, k in rows[0] if here.get(k) != r) < 2:
+        return False                          # 바뀐 행이 없거나 하나뿐이다 — 아래는 모든 칸을 본다
+
+    def numbered(t):
+        def values(rs, c):
+            return [r[c] if c < len(r) else "" for _i, r, _k in rs]
+        return all(_is_plain_numbering(values(rs[:100], t[f])) and _is_plain_numbering(values(rs, t[f]))
+                   for rs, f in zip(rows, (1, idx)))
+    keep = [t for i, t in enumerate(cm) if i != key_col and t[1] is not None and t[idx] is not None
+            and not numbered(t)]
+    if not keep:
+        return False
+
+    def contents(rs, f):
+        cols = [t[f] for t in keep]
+        pick, wide = itemgetter(*cols) if len(cols) > 1 else None, max(cols)
+        return {k: pick(r) if pick and len(r) > wide else _project(r, keep, f) for _i, r, k in rs if _is_int(k)}
+    old, new = contents(rows[0], 1), contents(rows[1], idx)
+    changed = [k for k, v in old.items() if new.get(k) != v]
+    if len(changed) < 2:
+        return False
+    n_old, n_new = Counter(old.values()), Counter(new.values())
+    at = {v: k for k, v in new.items() if n_new[v] == 1}
+    moved = [(k, at[old[k]]) for k in changed
+             if n_old[old[k]] == 1 and old[k] in at and any(old[k])]
+    shifts = Counter(int(n) - int(k) for k, n in moved)
+    return (any(n in old for _k, n in moved)
+            and (len(moved) >= 3 or max(shifts.values()) >= 2))
+
+
+def unnamed_tail_differs(base, side, key_row: int) -> bool:
+    """이름 없는 꼬리 열을 위치로 짝지었는데 두 파일의 꼬리 구성이 다른가.
+
+    1행이 '월별 가격표' 같은 제목 한 칸이면 진짜 머리글(2행)의 열은 모두 이름 없는 꼬리가 돼 위치로 짝지어진다.
+    한쪽이 열을 끼우면 그 뒤가 모두 밀려 자동 병합이 이름 자리에 가격을 저장했다. 꼬리 열 수가 다르거나, 키 행
+    아래에서 키 행보다 칸을 더 채운 첫 행(진짜 머리글일 수 있는 행)의 꼬리 칸이 다르면 그렇다고 본다."""
+    kr = key_row if (key_row and key_row > 0) else 0
+
+    def tail(data):
+        names = _header_names(data, kr)
+        while names and names[-1] == "":
+            names.pop()
+        return len(names), max(0, _last_value_col(data, len(names)) - len(names) + 1)
+
+    def head(data, n):
+        filled = sum(1 for v in _header_names(data, kr) if v != "")
+        cells = list(next((r for r in data[kr + 1:] if sum(1 for v in r if v != "") > filled), ())[n:])
+        while cells and cells[-1] == "":
+            cells.pop()
+        return cells
+    if not base or not side:
+        return False
+    (nb, tb), (ns, ts) = tail(base), tail(side)
+    return bool(tb and ts) and (tb != ts or head(base, nb) != head(side, ns))
 
 
 def perspective(matrix: list, row_meta3: list, col_meta3: list | None, perm: tuple):

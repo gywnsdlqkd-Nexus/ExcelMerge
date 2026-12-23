@@ -35,13 +35,13 @@ def test_two_way_new_row_still_new():
     assert [m for m in meta[1:]] == [(1, 1), (None, 2)]
 
 
-def test_dropped_counts_case_variant_duplicates():
-    # 한 파일 안에 대소문자만 다른 키 둘 → 짝짓기에선 중복 키, 첫 행만 쓰므로 1행 제외로 센다
+def test_case_variant_keys_in_one_file_are_different_rows():
+    # 한 파일 안에 대소문자만 다른 키 둘 → 다른 키다. 정확히 같은 키끼리만 맞추고 중복으로 세지 않는다
     a = [HEAD, ["K.Abc", "1"], ["K.ABC", "2"]]
     b = [HEAD, ["K.Abc", "1"]]
-    assert count_dropped_key_rows(a, b, key_col=0, key_row=0) == 1
+    assert count_dropped_key_rows(a, b, key_col=0, key_row=0) == 0
     dm, meta = compute_diff(a, b, key_col=0, key_row=0)
-    assert meta[1:] == [(1, 1)]
+    assert meta[1:] == [(1, 1), (2, None)]
 
 
 def test_three_way_case_only_key_is_same_row():

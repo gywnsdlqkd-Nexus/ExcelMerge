@@ -134,13 +134,14 @@ class LoadWorker(QThread):
 
 
 class DiffWorker(QThread):
-    """A/B 값 매트릭스의 비교(compute_diff)와 무거운 O(R×C) 스캔(변경 셀 수·드롭 행 수)을
+    """A/B 값 매트릭스의 비교(compute_diff)와 무거운 O(R×C) 스캔(변경 셀 수·키가 겹치거나 빈 행 수)을
     백그라운드에서 수행한다 — 과거엔 _on_loaded/_recompute_diff가 이를 UI 스레드에서 동기
     실행해 대형 데이터에서 로드 직후 프리즈가 생겼다.
     token/mode를 그대로 echo해 UI가 낡은 결과를 버리고(빠른 연속 키 변경 등) 상황별 후처리를
     하도록 한다. matrix/row_meta/row_masks는 동일 프로세스라 시그널로 참조 전달(복사 없음)."""
-    # (token, matrix, row_meta, col_meta, row_masks, changed_count, dropped_count, mode)
-    done = pyqtSignal(int, object, object, object, object, int, int, str)
+    # (token, matrix, row_meta, col_meta, row_masks, changed_count, dropped_count, mode,
+    #  by_content — 키가 겹치거나 비어 내용으로 짝지은 화면 행 집합)
+    done = pyqtSignal(int, object, object, object, object, int, int, str, object)
     error = pyqtSignal(str)
 
     def __init__(self, a_data, b_data, key_col, key_row, excluded_cols,
@@ -163,8 +164,9 @@ class DiffWorker(QThread):
         try:
             # 열 매핑은 DiffView 가 이미 걸러서(usable_col_meta) 넘겨 준다.
             col_meta = self.col_meta
+            by_content: set = set()
             matrix, row_meta = compute_diff(
-                self.a_data, self.b_data, self.key_col, self.key_row, col_meta)
+                self.a_data, self.b_data, self.key_col, self.key_row, col_meta, by_content)
             # 행별 변경열 비트마스크 — 필터/미니맵/변경점 이동/변경 셀 수가 공유하는
             # 파생 상태. 변경 셀 수도 이 마스크에서 뽑아 O(R x C) 스캔을 두 번 돌지 않는다.
             row_masks = row_change_masks(matrix)
@@ -175,7 +177,7 @@ class DiffWorker(QThread):
                 self.a_data, self.b_data, self.key_col, self.key_row, col_meta)
                 if self.want_dropped else 0)
             self.done.emit(self.token, matrix, row_meta, col_meta, row_masks,
-                           changed, dropped, self.mode)
+                           changed, dropped, self.mode, by_content)
         except Exception as e:
             self.error.emit(str(e))
 

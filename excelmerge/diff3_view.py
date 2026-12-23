@@ -39,13 +39,13 @@ from . import confirm
 from .compare_toolbar import add_legend, build_find_box, make_find_matcher
 from .diff3_engine import (S3_BOTH, S3_CONFLICT, S3_LEFT, S3_RIGHT, S3_SAME, SRC_LEFT,
                            SRC_RIGHT, auto_merge_plan, match_columns3, perspective,
-                           usable_col_meta3)
+                           unnamed_tail_differs, usable_col_meta3)
 from .diff3_model import (ROLE_BASE, ROLE_LEFT, ROLE_RIGHT, TARGET_PERM, Diff3TableModel,
                           src_role, src_token)
 from .worker_delivery import connect_read, finish_workers
 from .diff3_workers import (Diff3Worker, Formula3Worker, Load3Worker, Merge3Worker,
                             Sheet3DiffWorker)
-from .diff_engine import count_changed_masked, keep_mask
+from .diff_engine import column_doubt, count_changed_masked, keep_mask
 from .loaders import clear_values_cache, list_sheet_names
 from .merge3_build import plan_stage
 from .merge_notes import (READ_ONLY_HINT, Effects, blocked_reason, effects_text,
@@ -70,6 +70,23 @@ _ROLE_NAME = {ROLE_LEFT: "왼쪽", ROLE_BASE: "가운데", ROLE_RIGHT: "오른�
 _DIRECTIONS = ((ROLE_LEFT, ROLE_BASE), (ROLE_RIGHT, ROLE_BASE),
                (ROLE_BASE, ROLE_LEFT), (ROLE_RIGHT, ROLE_LEFT),
                (ROLE_BASE, ROLE_RIGHT), (ROLE_LEFT, ROLE_RIGHT))
+
+# 자동 병합을 하지 않는 이유(_risk_of) → 안내 창에 이어 쓸 (잘못 연결되는 것, 할 일).
+# 상태바에는 '이유(자동 병합 제외)' 로 나온다.
+_RISK_HEADS = "파일마다 머리글이 다릅니다"
+_RISK_TAIL = "머리글에 이름이 없는 열의 구성이 파일마다 다릅니다"
+_RISK_COLS = "머리글로 연결한 열의 데이터가 서로 다릅니다"
+_RISK_ORDER = "키 열이 없어 행 순서로 비교했습니다"
+_RISK_NUMBERS = "키 열의 번호가 다시 매겨져 같은 번호가 서로 다른 행을 가리킵니다"
+_USE_HEADER_ROW = "열 이름이 모두 있는 행을 키 행으로 설정하거나, 병합할 셀을 직접 선택하세요."
+_USE_SHARED_KEY = "모든 파일에 있는 열을 키 열로 설정하거나, 병합할 셀을 직접 선택하세요."
+_RISK_HELP = {
+    _RISK_HEADS: ("열이", _USE_SHARED_KEY),
+    _RISK_TAIL: ("열이", _USE_HEADER_ROW),
+    _RISK_COLS: ("열이", _USE_HEADER_ROW),
+    _RISK_ORDER: ("행이", _USE_SHARED_KEY),
+    _RISK_NUMBERS: ("행이", "행마다 고유한 값이 있는 다른 열을 키 열로 설정하거나, 병합할 셀을 직접 선택하세요."),
+}
 
 
 def _choices(directions) -> tuple:
@@ -1155,7 +1172,8 @@ class Diff3View(QWidget):
         cm3 = usable_col_meta3(self._col_match, self._key_col)
         self._pending_risk = self._risk_of(cm3)
         w = Diff3Worker(*self._raw, self._key_col, self._key_row, self._excluded_cols,
-                        self._diff_token, mode, cm3)
+                        self._diff_token, mode, cm3,
+                        [i for i in (0, 2) if self._presence()[i]])
         token = self._diff_token
         connect_read(self, w, lambda: self._diff_token == token, self._on_diff_ready,
                      error=self._on_error)
@@ -1168,10 +1186,15 @@ class Diff3View(QWidget):
         열을 위치로 맞추면(이름으로 못 맞췄거나 키 열이 한쪽에 없음) 한쪽이 열 하나만 끼워도 오른쪽
         열이 모두 밀린 채 '한쪽만 바뀜'이 된다. 행 순서로 맞추면 한쪽이 행 하나만 끼워도 아래가
         모두 밀린다. 그때 자동 병합은 값을 엉뚱한 열·행에 쓴다(검토 실측) — 사람이 보고 고르게 한다.
+        이름 없는 꼬리 열의 구성이 다르거나(1행이 제목 한 칸), 머리글로 맞춘 열이 데이터와 어긋나거나(머리글
+        행이 없는 파일), 키가 순번인데 한쪽이 행을 끼우고 다시 매겼을 때도 같다. 마지막 것은 행이 많으면 오래
+        걸려 비교 워커가 본다(_on_diff_ready 의 renumbered).
         """
         kr = self._key_row
         # 그 시트가 아예 없는 파일은 뺀다 — 그쪽은 어차피 병합 출처로 쓰지 않는다(_Persp.blocked).
-        present = [d for d, here in zip(self._raw, self._presence()) if here and d]
+        here = [d if there else [] for d, there in zip(self._raw, self._presence())]
+        present = [d for d in here if d]
+        left, base, right = here
         if cm3 is None:
             heads = set()
             for d in present:
@@ -1180,15 +1203,20 @@ class Diff3View(QWidget):
                     h.pop()
                 heads.add(tuple(h))
             if len(heads) > 1:
-                return "파일마다 머리글이 다릅니다"
+                return _RISK_HEADS
+        else:
+            if any(unnamed_tail_differs(base, d, kr) for d in (left, right)):
+                return _RISK_TAIL
+            if any(column_doubt(base, d, kr) for d in (left, right)):
+                return _RISK_COLS
         if self._key_col < 0:
             # 행 수가 같아도 한쪽이 행을 하나 끼우고 하나 지우면 그 사이가 모두 밀린다 — 다른 시트에서
             # 고른 행 순서가 이어져 P4V 자동 병합이 다른 행에 썼다(검토 실측). 행 순서는 사람이 본다.
-            return "키 열이 없어 행 순서로 비교했습니다"
+            return _RISK_ORDER
         return ""
 
     def _on_diff_ready(self, token, matrix, row_meta, col_meta, masks, cmasks, _changed,
-                       dropped, mode, ambiguous=None):
+                       dropped, mode, ambiguous=None, renumbered=False):
         if token != self._diff_token:
             return
         self._computing = False
@@ -1196,7 +1224,8 @@ class Diff3View(QWidget):
         self.status.end_progress(owner=self._read_owner)
         self._matrix, self._row_meta, self._col_meta3 = matrix, row_meta, col_meta
         self._row_masks, self._conf_masks = masks, cmasks
-        self._auto_risk = self._pending_risk       # 이 매트릭스의 위험 — 결과가 도착해야 확정
+        # 이 매트릭스의 위험 — 결과가 도착해야 확정
+        self._auto_risk = self._pending_risk or (_RISK_NUMBERS if renumbered else "")
         self._ambiguous = set(ambiguous or ())
         self._moved = self._count_moved()
         self._matrix_key = (self._key_col, self._key_row)
@@ -2038,9 +2067,10 @@ class Diff3View(QWidget):
         if not self._matrix or self._computing or self._refuse_if_saving():
             return
         if self._auto_risk:
+            what, todo = _RISK_HELP.get(self._auto_risk, ("행이", _USE_SHARED_KEY))
             QMessageBox.information(
-                self, "알림", f"{self._auto_risk}. 행이 잘못 연결될 수 있어 자동 병합을 실행하지 않습니다.\n"
-                "모든 파일에 있는 열을 키 열로 설정하거나, 병합할 셀을 직접 선택하세요.")
+                self, "알림", f"{self._auto_risk}. {what} 잘못 연결될 수 있어 자동 병합을 실행하지 않습니다.\n"
+                f"{todo}")
             return
         n, bad = self._stage_plan(auto_merge_plan(self._matrix, self._row_meta, self._ambiguous))
         note = f"  | 병합할 수 없는 셀 {bad}개" if bad else ""

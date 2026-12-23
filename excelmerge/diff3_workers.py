@@ -11,7 +11,7 @@ import time
 from PyQt5.QtCore import QThread, pyqtSignal
 
 from .colref import column_index_from_string
-from .diff3_engine import compute_diff3, conflict_masks, count_dropped3
+from .diff3_engine import compute_diff3, conflict_masks, count_dropped3, renumbered_keys
 from .diff_engine import count_changed_masked, keep_mask, row_change_masks
 from .loaders import load_formula_flags_any, load_values_any
 from .merge3_build import build_merge3_patches, deleted_rows3
@@ -76,14 +76,15 @@ class Load3Worker(QThread):
 
 class Diff3Worker(QThread):
     # (token, matrix, row_meta3, col_meta3, row_masks, conflict_masks, changed, dropped, mode,
-    #  ambiguous — 내용으로 짝지은 화면 행 집합)
-    done = pyqtSignal(int, object, object, object, object, object, int, int, str, object)
+    #  ambiguous — 내용으로 짝지은 화면 행 집합, renumbered — 키 열의 번호를 다시 매긴 파일이 있나)
+    done = pyqtSignal(int, object, object, object, object, object, int, int, str, object, bool)
     error = pyqtSignal(str)
 
     def __init__(self, left, base, right, key_col, key_row, excluded_cols, token, mode,
-                 col_meta3=None):
+                 col_meta3=None, sources=(0, 2)):
         super().__init__()
         self.data = (left, base, right)
+        self.sources = sources              # 병합 출처로 쓰는 파일 자리 — 이 시트가 없는 파일은 뺀다
         self.key_col = key_col
         self.key_row = key_row
         self.excluded_cols = set(excluded_cols)
@@ -101,8 +102,11 @@ class Diff3Worker(QThread):
             cols = len(matrix[0]) if matrix else 0
             changed = count_changed_masked(masks, keep_mask(cols, self.excluded_cols))
             dropped = count_dropped3(*self.data, self.col_meta3, self.key_col, self.key_row)
+            # 행이 많으면 오래 걸려 화면이 아니라 여기서 본다(자동 병합을 막을 이유 — Diff3View._risk_of)
+            renumbered = any(renumbered_keys(self.data[1], self.data[i], i, self.col_meta3,
+                                             self.key_col, self.key_row) for i in self.sources)
             self.done.emit(self.token, matrix, row_meta, self.col_meta3, masks, cmasks,
-                           changed, dropped, self.mode, ambiguous)
+                           changed, dropped, self.mode, ambiguous, renumbered)
         except Exception as e:
             self.error.emit(str(e))
 
