@@ -1990,6 +1990,9 @@ def renumbered_keys(base, side, idx, col_meta3, key_col: int, key_row: int) -> b
       · 같은 폭으로 밀린 행이 둘 이상이거나 옮겨 간 행이 셋 이상이어야 한다 — 진짜 ID 표에서 두 행의 내용을
         맞바꾼 것은 다시 매김이 아니다.
       · 하나는 **원래 있던 번호**로 옮겨 가야 한다 — 새 번호로만 갔으면 끝에 복사해 붙이고 원래 행을 고친 것이다.
+      · 표의 끝 가까이에 끼우거나 지우면 마지막 몇 행만 밀린다(마지막 행 바로 앞에 끼우면 한 행). 마지막 행까지
+        같은 폭으로 밀렸고 표 길이도 그만큼 달라졌으며, 원래 번호 자리에 **비슷하지도 않은 행**이 있거나 자리가
+        없어졌으면 다시 매긴 것이다 — 복사해 붙이고 원래 행을 조금 고친 표는 자리에 비슷한 행이 남는다.
     함께 다시 매긴 다른 순번 열은 빼고 견준다.
     """
     if key_col < 0 or not base or not side:
@@ -2005,8 +2008,8 @@ def renumbered_keys(base, side, idx, col_meta3, key_col: int, key_row: int) -> b
     if not all(_is_plain_numbering([k for _i, _r, k in rs]) for rs in rows):
         return False
     here = {k: r for _i, r, k in rows[1]}
-    if sum(1 for _i, r, k in rows[0] if here.get(k) != r) < 2:
-        return False                          # 바뀐 행이 없거나 하나뿐이다 — 아래는 모든 칸을 본다
+    if all(here.get(k) == r for _i, r, k in rows[0]):
+        return False                          # 바뀐 행이 없다 — 아래는 모든 칸을 본다
 
     def numbered(t):
         def values(rs, c):
@@ -2024,15 +2027,28 @@ def renumbered_keys(base, side, idx, col_meta3, key_col: int, key_row: int) -> b
         return {k: pick(r) if pick and len(r) > wide else _project(r, keep, f) for _i, r, k in rs if _is_int(k)}
     old, new = contents(rows[0], 1), contents(rows[1], idx)
     changed = [k for k, v in old.items() if new.get(k) != v]
-    if len(changed) < 2:
-        return False
     n_old, n_new = Counter(old.values()), Counter(new.values())
     at = {v: k for k, v in new.items() if n_new[v] == 1}
     moved = [(k, at[old[k]]) for k in changed
              if n_old[old[k]] == 1 and old[k] in at and any(old[k])]
+    if not moved:
+        return False
     shifts = Counter(int(n) - int(k) for k, n in moved)
-    return (any(n in old for _k, n in moved)
-            and (len(moved) >= 3 or max(shifts.values()) >= 2))
+    if any(n in old for _k, n in moved) and (len(moved) >= 3 or max(shifts.values()) >= 2):
+        return True
+
+    last = max(map(int, old))
+    if (len(shifts) != 1 or all(int(k) != last for k, _n in moved)
+            or max(map(int, new)) - last != next(iter(shifts))):
+        return False
+    # 절반 넘게 같은 값인 열(상태 · 구분)은 어느 행이나 비슷해 보이게 한다 — 그 밖의 열로 견준다
+    telling = [c for c in range(len(keep)) if 2 * max(Counter(v[c] for v in old.values()).values()) <= len(old)]
+
+    def replaced(k):
+        now = new.get(k)
+        cells = [c for c in (telling or range(len(keep))) if old[k][c] != ""]
+        return now is None or 2 * sum(1 for c in cells if old[k][c] == now[c]) < len(cells)
+    return all(replaced(k) for k, _n in moved)
 
 
 def unnamed_tail_differs(base, side, key_row: int) -> bool:
@@ -2040,7 +2056,9 @@ def unnamed_tail_differs(base, side, key_row: int) -> bool:
 
     1행이 '월별 가격표' 같은 제목 한 칸이면 진짜 머리글(2행)의 열은 모두 이름 없는 꼬리가 돼 위치로 짝지어진다.
     한쪽이 열을 끼우면 그 뒤가 모두 밀려 자동 병합이 이름 자리에 가격을 저장했다. 꼬리 열 수가 다르거나, 키 행
-    아래에서 키 행보다 칸을 더 채운 첫 행(진짜 머리글일 수 있는 행)의 꼬리 칸이 다르면 그렇다고 본다."""
+    아래에서 키 행보다 칸을 더 채운 첫 행(진짜 머리글일 수 있는 행)의 꼬리 칸이 다르면 그렇다고 본다.
+    단 열 수가 같은데 **한 칸만** 다르고 그 값이 다른 꼬리 칸에 없으면 밀린 열이 있을 수 없다. 그 열의 값이 절반
+    넘게 그대로면 열을 바꿔 넣은 것도 아니라 그 칸만 고친 것이다(이름 없는 메모 열의 첫 메모)."""
     kr = key_row if (key_row and key_row > 0) else 0
 
     def tail(data):
@@ -2058,7 +2076,22 @@ def unnamed_tail_differs(base, side, key_row: int) -> bool:
     if not base or not side:
         return False
     (nb, tb), (ns, ts) = tail(base), tail(side)
-    return bool(tb and ts) and (tb != ts or head(base, nb) != head(side, ns))
+    if not (tb and ts):
+        return False
+    if tb != ts:
+        return True
+    old, new = ([*h, *[""] * (tb - len(h))] for h in (head(base, nb), head(side, ns)))
+    diff = [c for c in range(tb) if old[c] != new[c]]
+    if len(diff) != 1:
+        return bool(diff)
+    c = diff[0]
+    if any(v != "" and v in other[:c] + other[c + 1:] for v, other in ((old[c], new), (new[c], old))):
+        return True
+
+    def values(data, i):
+        return Counter(r[i] for r in data[kr + 1:] if i < len(r) and r[i] != "")
+    vb, vs = values(base, nb + c), values(side, ns + c)
+    return 2 * sum((vb & vs).values()) <= min(sum(vb.values()), sum(vs.values()))
 
 
 def perspective(matrix: list, row_meta3: list, col_meta3: list | None, perm: tuple):

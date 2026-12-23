@@ -209,6 +209,18 @@ def test_an_unnamed_note_column_does_not_make_three_files_doubtful():
     assert not column_doubt(base, side, 0)
 
 
+def test_a_headerless_file_with_a_column_removed_is_doubtful():
+    """첫 행에 같은 값이 여럿인 머리글 없는 파일에서 열을 지우면 'n번째 같은 이름' 이 옆 열로 밀린다."""
+    base = [["s0", "1", "20.5", "1", "0"]] + [[f"s{i}", str(i % 4), f"{20 + i}.5", str(i % 7), "0"]
+                                              for i in range(1, 20)]
+    removed = [[r[0], *r[2:]] for r in base]
+    assert (1, 2) in match_columns(base, removed, 0, unnamed_tail=False)           # 지운 열이 다른 열과 짝지어졌다
+    assert column_doubt(base, removed, 0)
+    header = [["ID", "Temp", "Time", "Flag"]] + [[f"s{i}", str(i % 4), str(i * 9), "0"] for i in range(1, 20)]
+    for side in ([[r[0], *r[2:]] for r in header], [[r[0], "x", *r[1:]] for r in header]):
+        assert not column_doubt(header, side, 0)                                    # 진짜 머리글이면 의심하지 않는다
+
+
 # ── keys-2: 병합한 머리글 ─────────────────────────────────────────────────────
 
 MERGED = [["Product", "2024", "", "2025", ""], ["", "Q1", "Q2", "Q1", "Q2"],
@@ -241,6 +253,15 @@ def test_a_different_unnamed_tail_is_a_risk():
     assert not unnamed_tail_differs(PRICES, wide, 1)                             # 키 행이 진짜 머리글이면 꼬리가 없다
 
 
+def test_editing_a_cell_of_an_unnamed_note_column_is_not_a_risk():
+    """머리글에 이름이 없는 메모 열이 하나 있는 보통 표 — 첫 메모만 고쳤다고 자동 병합을 끄지 않는다."""
+    table = [["ID", "Name", "Price"]] + [[f"p{i}", f"n{i}", str(i * 3), f"memo {i}", "chk"] for i in range(1, 6)]
+    assert not unnamed_tail_differs(table, _edit(table, c1_3="new memo"), 0)
+    assert not unnamed_tail_differs(PRICES, _edit(PRICES, c1_2="Unit price"), 0)     # 제목 줄 아래 머리글의 이름만
+    replaced = [PRICES[0], ["SKU", "Name", "Stock"], ["S1", "Pen", "7"], ["S2", "Cup", "8"]]
+    assert unnamed_tail_differs(PRICES, replaced, 0)                               # 열을 바꿔 넣었다
+
+
 # ── keys-1: 다시 매긴 순번 키 ─────────────────────────────────────────────────
 
 TASKS = [["No", "Task", "Owner", "Status"], ["1", "Plan", "Ann", "Open"], ["2", "Build", "Bob", "Open"],
@@ -258,6 +279,23 @@ def _risk(base, side):
 def test_a_renumbered_list_is_a_risk():
     assert _risk(TASKS, _renumber(TASKS[:2] + [["", "Design", "Eve", "Open"]] + TASKS[2:]))
     assert _risk(TASKS, _renumber(TASKS[:2] + TASKS[3:]))                        # 행을 지우고 다시 매겼다
+
+
+@pytest.mark.parametrize("side", [
+    TASKS[:4] + [["", "Design", "Eve", "Open"]] + TASKS[4:],                       # 마지막 행 바로 앞에 끼웠다
+    TASKS[:3] + [["", "Design", "Eve", "Open"], ["", "Draw", "Fay", "Open"]] + TASKS[3:],
+    TASKS[:3] + TASKS[4:],                                                        # 마지막에서 둘째 행을 지웠다
+], ids=["insert-one", "insert-two", "delete-one"])
+def test_a_list_renumbered_near_its_end_is_a_risk(side):
+    """마지막 한두 행만 밀려도 다른 쪽이 그 행을 고치면 끼운 행에 저장된다."""
+    assert _risk(TASKS, _renumber(side))
+
+
+def test_copying_the_last_record_and_editing_the_original_is_not_renumbering():
+    last = TASKS[4]
+    assert not _risk(TASKS, _edit(TASKS, c4_2="Zoe") + [["5", *last[1:]]])
+    assert not _risk(TASKS, TASKS[:4] + [["4", "Pack", "Hal", "Open"], ["5", "Send", "Ida", "Open"]])
+    assert not _risk(TASKS, TASKS[:3] + [["3", *last[1:]], ["4", *TASKS[3][1:]]])
 
 
 def test_a_real_id_table_is_not_a_renumbered_list():
@@ -499,6 +537,14 @@ def test_columns_the_data_contradicts_but_cannot_settle_are_a_risk():
     base = [["1", "a", "b", "c"]] + [[str(i), f"x{i}", f"y{i}", f"z{i}"] for i in range(2, 14)]
     side = [["1", "b", "a", "q"]] + [[r[0], r[1], f"new{r[0]}", r[3]] for r in base[1:]]
     assert column_doubt(base, side, 0)
+
+
+def test_an_edit_does_not_land_on_a_row_inserted_before_the_last_one(win, tmp_path):
+    left = _renumber(TASKS[:4] + [["", "Design", "Eve", "Open"]] + TASKS[4:])
+    view, path = _open3(win, tmp_path, left, TASKS, _edit(TASKS, c4_3="Done"))
+    assert "자동 병합 제외" in view.status.currentMessage()
+    view._auto_merge()
+    assert not view._staged and _rows(path) == TASKS
 
 
 def test_auto_merge_stays_on_for_an_ordinary_id_table(win, tmp_path):

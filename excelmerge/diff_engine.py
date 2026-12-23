@@ -204,9 +204,12 @@ def match_columns(a_data: list, b_data: list, key_row: int = 0,
 
 
 def column_doubt(a_data: list, b_data: list, key_row: int = 0) -> bool:
-    """3파일용 — 이름으로 맞춘 열이 데이터와 어긋나는데 위치로 맞추기에도 확실하지 않은가(자동 병합 제외)."""
+    """3파일용 — 이름으로 맞춘 열이 데이터와 어긋나는데 위치로 맞추기에도 확실하지 않거나, 열 수가 다른가
+    (자동 병합 제외)."""
     found = _match_columns(a_data, b_data, key_row, False)
-    return bool(found and found[1])
+    if not found:
+        return False
+    return found[1] or _names_contradicted(a_data, b_data, key_row if (key_row and key_row > 0) else 0, found[0])
 
 
 def _match_columns(a_data, b_data, key_row, unnamed_tail):
@@ -296,7 +299,7 @@ def _check_positions(a_data, b_data, kr, width, pairs):
 
     판정: True = 자리가 다른 열 모두에서 위치가 낫다 / None = 일부 열만 낫다 / False = 아니다.
     이름 짝과 위치 짝이 같은 열(예: 키 열) 가운데 값이 가장 고유한 열로 행을 맞추고, 짝마다 값이 같은 정도를
-    **우연히 같을 몫을 뺀** 비율(Cohen's kappa)로 잰다 — 거의 0 인 플래그 열끼리는 상관없는 열이어도 대부분
+    **우연히 같을 몫을 뺀** 비율(_agreement)로 잰다 — 거의 0 인 플래그 열끼리는 상관없는 열이어도 대부분
     같아 보이기 때문이다. 늘 같은 값인 열은 근거가 되지 않는다. 한쪽에만 있는 열로 갈라진 짝은 '맞지 않음'(0)
     으로 센다. 동점이면 이름 짝을 따른다 — 값이 똑같은 두 열을 맞바꾼 것일 수 있다.
     """
@@ -305,40 +308,14 @@ def _check_positions(a_data, b_data, kr, width, pairs):
     if not moved or not same:
         return False, False
 
-    def col(rows, c):
-        return [r[c] if c < len(r) else "" for r in rows]
-    a_rows, b_rows = a_data[kr + 1:], b_data[kr + 1:]
-    want = 0.9 * min(len(a_rows), len(b_rows))
-    best: list = []
-
-    def join(av, bv):
-        """양쪽에 한 번씩만 있는 값으로 맞춘 행 짝."""
-        ca, cb = Counter(av), Counter(bv)
-        at = {v: i for i, v in enumerate(av) if ca[v] == 1}
-        return [(at[v], j) for j, v in enumerate(bv) if cb[v] == 1 and v in at and any(v)]
-    for c in same[:12]:
-        got = join(col(a_rows, c), col(b_rows, c))
-        if len(got) > len(best):
-            best = got
-        if len(best) >= want:
-            break
-    if len(best) < want and len(same) > 1:   # 고유한 열이 없다 — 이름·자리가 같은 열을 묶어 맞춘다
-        got = join(*(list(zip(*(col(rows, c) for c in same))) for rows in (a_rows, b_rows)))
-        if len(got) > len(best):
-            best = got
-    if len(best) < 2:
+    joined = _joined_rows(a_data[kr + 1:], b_data[kr + 1:], [(c, c) for c in same], _FIT_ROWS)
+    if joined is None:
         return False, False
-    best = best[::len(best) // _FIT_ROWS + 1]
-    n = len(best)
-    ra, rb = [a_rows[i] for i, _j in best], [b_rows[j] for _i, j in best]
+    ra, rb = joined
+    n = len(ra)
 
     def kappa(a, b):
-        xs, ys = col(ra, a), col(rb, b)
-        cx, cy = Counter(xs), Counter(ys)
-        chance = sum(k * cy.get(v, 0) for v, k in cx.items()) / (n * n)
-        if chance > 1 - 1e-9:
-            return None
-        return (sum(1 for x, y in zip(xs, ys) if x == y) / n - chance) / (1 - chance)
+        return _agreement(_column(ra, a), _column(rb, b))
     by_a = {a: b for a, b in pairs if a is not None and b is not None}
     by_b = {b: a for a, b in by_a.items()}
     good = bad = unsure = 0
@@ -357,6 +334,78 @@ def _check_positions(a_data, b_data, kr, width, pairs):
     if not good:
         return False, False
     return (None if bad else True), not (bad or unsure)
+
+
+def _column(rows, c) -> list:
+    return [r[c] if c < len(r) else "" for r in rows]
+
+
+def _agreement(xs, ys):
+    """두 열이 같은 정도 — 우연히 같을 몫을 뺀 비율(Cohen's kappa). 둘 다 늘 같은 값이면 근거가 없어 None."""
+    n, cx, cy = len(xs), Counter(xs), Counter(ys)
+    chance = sum(k * cy.get(v, 0) for v, k in cx.items()) / (n * n)
+    if chance > 1 - 1e-9:
+        return None
+    return (sum(1 for x, y in zip(xs, ys) if x == y) / n - chance) / (1 - chance)
+
+
+def _joined_rows(a_rows, b_rows, pairs, limit):
+    """pairs(열 짝) 가운데 값이 가장 고유한 열로 맞춘 (A 행들, B 행들) — limit 행까지. 두 행도 못 맞추면 None."""
+    want = 0.9 * min(len(a_rows), len(b_rows))
+    best: list = []
+
+    def join(av, bv):
+        """양쪽에 한 번씩만 있는 값으로 맞춘 행 짝."""
+        ca, cb = Counter(av), Counter(bv)
+        at = {v: i for i, v in enumerate(av) if ca[v] == 1}
+        return [(at[v], j) for j, v in enumerate(bv) if cb[v] == 1 and v in at and any(v)]
+    for a, b in pairs[:12]:
+        got = join(_column(a_rows, a), _column(b_rows, b))
+        if len(got) > len(best):
+            best = got
+        if len(best) >= want:
+            break
+    if len(best) < want and len(pairs) > 1:   # 고유한 열이 없다 — 짝지은 열을 묶어 맞춘다
+        got = join(list(zip(*(_column(a_rows, a) for a, _b in pairs))),
+                   list(zip(*(_column(b_rows, b) for _a, b in pairs))))
+        if len(got) > len(best):
+            best = got
+    if len(best) < 2:
+        return None
+    best = best[::len(best) // limit + 1]
+    return [a_rows[i] for i, _j in best], [b_rows[j] for _i, j in best]
+
+
+def _names_contradicted(a_data, b_data, kr, pairs) -> bool:
+    """3파일용 — 이름으로 맞춘 열의 값은 서로 다른데 **다른 열과는 뚜렷이 같은가**.
+
+    머리글 행이 없는 파일에서 첫 행에 같은 값이 여럿이면(1,0,0,5) 열 하나를 끼우거나 지웠을 때 'n번째 같은
+    이름' 이 옆 열로 밀려, 다른 열의 값이 충돌 없이 자동 병합됐다. 열 수가 달라 위치로도 맞출 수 없으므로
+    사람이 보게 한다."""
+    if all(a == b for a, b in pairs):
+        return False                         # 밀린 열이 없다
+    both = [(a, b) for a, b in pairs if a is not None and b is not None]
+    joined = _joined_rows(a_data[kr + 1:], b_data[kr + 1:], sorted(both, key=lambda t: t[0] != t[1]), 300)
+    if joined is None:
+        return False
+    ra, rb = joined
+    a_cols = [_column(ra, c) for c in range(sum(1 for a, _b in pairs if a is not None))]
+    b_cols = [_column(rb, c) for c in range(sum(1 for _a, b in pairs if b is not None))]
+    left = 4000                              # 견주는 횟수 상한 — 열이 아주 많은 시트
+    for a, b in both:
+        own = _agreement(a_cols[a], b_cols[b])
+        if own is None or own >= 0.3:
+            continue
+        for xs, others, skip in ((a_cols[a], b_cols, b), (b_cols[b], a_cols, a)):
+            for c, ys in enumerate(others):
+                if c == skip:
+                    continue
+                left -= 1
+                if left < 0:
+                    return False
+                if (_agreement(xs, ys) or 0) > max(0.5, own + 0.4):
+                    return True
+    return False
 
 
 def _last_value_col(data: list, start: int) -> int:
