@@ -924,6 +924,7 @@ def _write_patches_to_file(
         # 이유를 단정하지 않는다 — 열려 있을 수도, 읽기 전용일 수도 있다.
         raise PermissionError(f"파일을 저장할 수 없습니다.\n{target}")
 
+    _check_text_lengths(patches, insert_rows)
     tmp = target + ".tmp_merge"
     try:
         with zipfile.ZipFile(path_base, "r") as zin, \
@@ -2001,6 +2002,28 @@ def _needs_space_preserve(text: str) -> bool:
     return text != text.strip()
 
 
+_MAX_TEXT = 32767                        # Excel 한 칸의 글자 수 한도
+_XSTRING_RE = re.compile("_(?=x[0-9A-Fa-f]{4}_)|[\x00-\x08\x0b-\x1f\ufffe\uffff]")
+
+
+def _xstring(text: str) -> str:
+    """칸 글자를 Excel 이 적는 꼴로 — 제어 문자는 _x000B_, 글자 그대로의 '_x0041_' 은 _x005F_x0041_.
+
+    세로 탭(Word 에서 붙여 넣은 줄바꿈)은 XML 에 그대로 적을 수 없어 저장 전체가 실패했고, 글자 '_x0041_' 은 읽을 때
+    'A' 로 바뀌어 저장 검증에 막혔다."""
+    return _XSTRING_RE.sub(lambda m: f"_x{ord(m.group(0)):04X}_", text)
+
+
+def _check_text_lengths(patches, insert_rows) -> None:
+    """Excel 한 칸의 한도보다 긴 글자(CSV · JSON 에서 온다)를 쓰면 Excel 이 파일을 열지 못한다 — 쓰지 않고 알린다."""
+    texts = [v for v in (patches or {}).values()] + [c[1] for cells in insert_rows or () for c in cells]
+    for text in texts:
+        if text and len(text) > _MAX_TEXT // 2 and len(text.encode("utf-16-le", "surrogatepass")) // 2 > _MAX_TEXT:
+            raise ValueError(f"셀 하나에 저장할 수 있는 최대 글자 수({_MAX_TEXT:,}자)를 초과하는 값이 있어 저장할 수 없습니다. "
+                             f"원본 파일은 변경되지 않았습니다.\n값: {text[:30]}…\n"
+                             "해당 셀을 병합 준비에서 제외한 후 다시 저장하세요.")
+
+
 def _set_cell_value(c_el, new_val: str, src=None):
     """셀 <c> 요소의 값을 설정 — 기존 자식을 지우고 **소스 칸과 같은 종류**로 다시 쓴다.
 
@@ -2036,7 +2059,7 @@ def _set_cell_value(c_el, new_val: str, src=None):
         return
     c_el.set("t", "inlineStr")
     t_el = etree.SubElement(etree.SubElement(c_el, _TAG_IS), _TAG_T)
-    t_el.text = new_val
+    t_el.text = _xstring(new_val)
     if _needs_space_preserve(new_val):
         t_el.set(_XML_SPACE, "preserve")
 
@@ -2727,7 +2750,7 @@ def _written_text(row_map, ref):
     c_el = next((c for c in (row_el if row_el is not None else ()) if c.get("r") == ref), None)
     if c_el is None:
         return ""
-    return _inline_text(c_el.find(_TAG_IS)) if c_el.get("t") == "inlineStr" else None
+    return row_shift._col_name(_inline_text(c_el.find(_TAG_IS))) if c_el.get("t") == "inlineStr" else None
 
 
 def _cell_has_value(c_el) -> bool:

@@ -1032,12 +1032,13 @@ def _sync_totals(root, written, del_cols, dele) -> bool:
 
 
 def _xstring(text) -> str:
-    """속성에 적을 글자 — 줄바꿈 · 탭은 _x000a_ 꼴로(그대로 쓰면 읽을 때 빈칸이 된다)."""
-    return re.sub(r"[\x00-\x1f]", lambda m: f"_x{ord(m.group(0)):04x}_", text)
+    """속성에 적을 글자 — 줄바꿈 · 탭은 _x000a_ 꼴로(그대로 쓰면 읽을 때 빈칸이 된다). 글자 그대로의 '_x0041_' 은
+    칸 글자처럼 _x005f_x0041_ 로 적는다."""
+    return re.sub(r"_(?=x[0-9A-Fa-f]{4}_)|[\x00-\x1f]", lambda m: f"_x{ord(m.group(0)):04x}_", text)
 
 
 def _col_name(text) -> str:
-    """tableColumn 의 name 속성 → 보이는 글자(_x000a_ 는 줄바꿈)."""
+    """파일에 적힌 글자(칸 글자 · tableColumn 의 name) → 보이는 글자(_x000a_ 는 줄바꿈)."""
     return re.sub(r"_x([0-9A-Fa-f]{4})_", lambda m: chr(int(m.group(1), 16)), text or "")
 
 
@@ -1262,10 +1263,13 @@ def _bracket_end(text, i) -> int:
 
 
 def _rename_spec(spec, cols) -> str:
-    """표 참조의 꺾쇠 부분([값] · [[#This Row],[값]] · [[가]:[나]])에서 열 이름을 바꾼다."""
+    """표 참조의 꺾쇠 부분([값] · [[#This Row],[값]] · [[가]:[나]])에서 열 이름을 바꾼다. 수식 글자도 칸 글자처럼
+    _xHHHH_ 꼴로 적힌다 — 그대로 두면 Excel 이 다른 이름으로 읽어 파일을 열지 못한다."""
+    from . import xlsx_writer as xw
+
     def one(text):
-        new = None if text.startswith("#") else cols.get(re.sub(r"'(.)", r"\1", text).casefold())
-        return text if new is None else re.sub(r"([\[\]#'])", r"'\1", new)
+        new = None if text.startswith("#") else cols.get(re.sub(r"'(.)", r"\1", _col_name(text)).casefold())
+        return text if new is None else xw._xstring(re.sub(r"([\[\]#'])", r"'\1", new))
     inner = spec[1:-1]
     if not inner.lstrip().startswith("["):
         return f"[{one(inner)}]"
