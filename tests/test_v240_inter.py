@@ -253,3 +253,31 @@ def test_a_file_opened_during_a_save_is_compared_after_the_question(win, ask, tm
     shown = v._raw_data["a"] if files == 2 else v._raw[0]
     assert len(shown) == 5, "새로 넣은 파일이 비교되지 않았다"
     assert open(b, "rb").read() == before
+
+
+# ── 제목 줄이 있는 시트와 없는 시트 ──────────────────────────────────────────
+
+def test_the_notes_of_a_three_file_sheet_come_back_with_it(win, tmp_path):
+    """시트를 옮겼다 돌아오면 머리글 행과 '자동 병합 제외' 안내가 사라져, 자동 병합이 가능한 시트처럼 보였다."""
+    titled = [["Orders of May"], ["Draft"], []] + ORDERS
+    twice = [["Key", "Value"], ["a", 1], ["a", 2], ["b", 3]]
+    lt, lw = copy.deepcopy(titled), copy.deepcopy(twice)
+    lt[6][3], lw[1][1], lw[3][1] = 999, 8, 9
+    base = _book(tmp_path / "m.xlsx", {"Orders": titled, "Twice": twice})
+    v = win.open_merge3(_book(tmp_path / "l.xlsx", {"Orders": lt, "Twice": lw}), base, base, "")
+    assert _wait(lambda: "머리글: 4행(자동)" in _msg(v) and v._sheet_check != "busy")
+    notes = lambda: _msg(v).split("  | ")[1:]
+
+    def stage():                                             # 준비가 있는 시트는 비교를 다시 하지 않고 되돌린다
+        _key(v, "Alt+Down")
+        v._stage_selected("l>b")
+    first = notes()
+    stage()
+    _key(v, "Alt+PgDown")
+    assert _wait(lambda: v._compared and not v._computing and v._current_sheet == "Twice")
+    second = notes()
+    assert "자동 병합 제외" in second[0] and "머리글:" not in _msg(v)
+    stage()
+    for seq, want in (("Alt+PgUp", first), ("Alt+PgDown", second), ("Alt+PgUp", first)):
+        _key(v, seq)
+        assert notes() == want and "병합 준비 1 " in _msg(v)
