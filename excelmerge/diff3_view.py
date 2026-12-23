@@ -925,6 +925,8 @@ class Diff3View(QWidget, ChangeNav):
                 self.sheet_tabs.blockSignals(blocked)
             return
         self._stash_sheet()
+        if not self._count_holds():
+            self._drop_sheet_count(self._current_sheet)
         self._forget_inflight()
         self._current_sheet = name
         save_last_sheet(self.panel_b.get_path(), name)
@@ -958,6 +960,17 @@ class Diff3View(QWidget, ChangeNav):
                      for role in (ROLE_LEFT, ROLE_RIGHT)},
             "nav_pos": self._nav_pos,
         }
+
+    def _count_holds(self) -> bool:
+        """지금 시트를 떠났다가 다시 열어도 변경된 셀 수가 같은가(탭 툴팁).
+        다시 비교하는 중이면 화면의 수는 옛 키 것이다. 결정이 있어 둔 시트는 그대로 되살아나고, 나머지는 제외 열이
+        풀린 채 기억해 둔 키로 연다 — 키는 가운데 파일의 열로 기억하므로 거기 없는 열은 다른 열로 열린다."""
+        if self._computing or not self._matrix:
+            return False
+        if self._current_sheet in self._sheet_cache:
+            return True
+        cm, kc = self._col_match, self._key_col
+        return not self._excluded_cols and not (cm and 0 <= kc < len(cm) and cm[kc][1] is None)
 
     def _restore_sheet(self, snap):
         self._raw = snap["raw"]

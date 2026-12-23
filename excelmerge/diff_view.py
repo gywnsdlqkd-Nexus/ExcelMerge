@@ -616,6 +616,7 @@ class DiffView(QWidget, ChangeNav):
         # → 색칠은 첫 결과가 화면에 뜬 뒤로 미룬다(_flush_sheet_diff). 색은 부가 정보라 무해.
         self.sheet_tabs.clear_changed()
         self._sheet_counts.clear()
+        self._sheet_diff_token += 1      # 돌고 있던 판정은 옛 시트 목록 것이다
         self._set_sheet_check("busy" if path_a and path_b and len(names) > 1 else "")
         self._pending_sheet_diff = (path_a, path_b, names)
 
@@ -700,6 +701,8 @@ class DiffView(QWidget, ChangeNav):
         name = self._sheet_names[index]
         if name != self._current_sheet:
             self._stash_sheet()
+            if not self._count_holds():
+                self._drop_sheet_count(self._current_sheet)
         self._current_sheet = name
         path_a = self.panel_a.get_path()
         path_b = self.panel_b.get_path()
@@ -756,6 +759,16 @@ class DiffView(QWidget, ChangeNav):
             "diff_only": self.diff_only_btn.isChecked(), "flags": dict(self._formula_flags),
             "nav_pos": self._nav_pos,
         }
+
+    def _count_holds(self) -> bool:
+        """지금 시트를 떠났다가 다시 열어도 변경된 셀 수가 같은가(탭 툴팁).
+        읽거나 다시 비교하는 중이면 화면의 수는 옛 키 것이다. 준비가 있어 둔 시트는 그대로 되살아나고, 나머지는
+        기억해 둔 제외 열로 연다 — 키를 바꾸면 화면의 제외만 풀리고 기억은 남아 둘이 다를 수 있다."""
+        if not self._diff_matrix or self._shown_token != self._diff_token:
+            return False
+        return (self._current_sheet in self._sheet_cache
+                or (self._remembered_excluded_cols(len(self._diff_matrix[0])) or set())
+                == self._excluded_cols)
 
     def _restore_sheet(self, snap):
         """_stash_sheet 으로 둔 시트를 파일을 다시 읽지 않고 그대로 되살린다(3파일과 같다).
@@ -1124,6 +1137,7 @@ class DiffView(QWidget, ChangeNav):
         self._row_masks = row_masks   # 매트릭스와 같은 시점의 파생 상태 — 항상 함께 갱신
         self._diff_row_meta = row_meta
         self._diff_col_meta = col_meta
+        self._nav_pos = None             # 다시 비교하는 동안 옛 표에서 기억한 자리일 수 있다
         self._by_content, self._dropped = by_content or set(), dropped
         self.panel_a._row_meta = row_meta
         self.panel_b._row_meta = row_meta
@@ -1471,25 +1485,31 @@ class DiffView(QWidget, ChangeNav):
           · 지금 화면에 없는 열 — 식별자를 못 찾거나 폭을 벗어나면 버린다.
           · 키 열 — 키는 제외할 수 없다(excludable_cols 와 같은 규칙).
         """
+        cols = self._remembered_excluded_cols(ncols)
+        if cols is None:
+            return False
+        self._excluded_cols.clear()
+        self._excluded_cols.update(cols)
+        for p in (self.panel_a, self.panel_b):
+            p.table.set_excluded_cols(self._excluded_cols)
+        return bool(cols)
+
+    def _remembered_excluded_cols(self, ncols: int = 0) -> set | None:
+        """이 시트에 기억된 제외 열의 화면 열 번호(_apply_remembered_excluded 의 규칙). 기억이 없으면 None."""
         meta = self._effective_col_meta()
         ids = self._display_col_ids(meta, ncols)
         where = {ident: c for c, ident in enumerate(ids)}
         width = len(meta) if meta else ncols
         remembered = self._sheet_excluded_memory()
         if remembered is None:              # [] 는 "전부 해제" 라는 선택이다
-            return False
+            return None
         if remembered and all(isinstance(x, int) for x in remembered):
             # 아주 옛 형식 — 화면 열 번호
             cols = [c for c in remembered if not width or c < width]
         else:
             idents = ((x, 0) if isinstance(x, str) else tuple(x) for x in remembered)
             cols = [where[i] for i in idents if i in where]
-        cols = staging.excludable_cols(cols, self._key_col, set())
-        self._excluded_cols.clear()
-        self._excluded_cols.update(cols)
-        for p in (self.panel_a, self.panel_b):
-            p.table.set_excluded_cols(self._excluded_cols)
-        return bool(cols)
+        return set(staging.excludable_cols(cols, self._key_col, set()))
 
     def _on_key_col_changed(self, col: int):
         if col == self._key_col:

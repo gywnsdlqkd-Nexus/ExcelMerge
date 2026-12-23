@@ -259,6 +259,34 @@ def test_the_place_is_the_clicked_panel(win, tmp_path):
     assert _at(v) == (25, 3)
 
 
+def test_the_place_is_the_last_cell_of_a_selection_in_the_other_panel(win, tmp_path):
+    """B 패널에서 여러 칸을 고르면 A 의 옛 현재 셀도 선택 안에 든다 — 포커스가 있는 표의 칸에서 이어 간다."""
+    a = _lager()
+    v = _open(win, tmp_path, a, _with_edits(a, SPOTS))
+    _key(v, "Alt+Down")
+    t = v.panel_b.table
+    t.setFocus()
+    sel = QItemSelection(t.model().index(2, 1), t.model().index(9, 3))
+    t.selectionModel().setCurrentIndex(t.model().index(9, 3), QItemSelectionModel.NoUpdate)
+    t.selectionModel().select(sel, QItemSelectionModel.ClearAndSelect)
+    QTest.keyClick(t, Qt.Key_Right, Qt.AltModifier)
+    assert len(v._staged) == 5
+    _key(v, "Alt+Down")
+    assert _at(v) == SPOTS[5], "준비한 범위 안으로 되돌아갔다"
+
+
+def test_a_place_noted_while_comparing_again_is_forgotten(win, tmp_path):
+    """키를 바꿔 다시 비교하는 동안에도 옛 표의 열은 제외할 수 있다 — 그때 기억한 자리는 새 표의 칸이 아니다."""
+    a = _lager()
+    v = _open(win, tmp_path, a, _with_edits(a, SPOTS))
+    for _ in range(5):
+        _key(v, "Alt+Down")
+    v._on_key_col_changed(-1)
+    v.panel_a.table.columns_exclude_set.emit([3], True)
+    assert _wait(lambda: v._shown_token == v._diff_token)
+    assert _key(v, "Alt+Down").startswith("변경 1/") and _at(v) == SPOTS[0]
+
+
 # ── 비교 직후 ───────────────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("three", [False, True])
@@ -578,9 +606,87 @@ def test_tab_tooltips_count_only_what_was_compared(win, tmp_path, three):
     v.status.clearMessage()
     v.sheet_tabs.setCurrentIndex(2)
     assert _wait(_done(v))
-    assert _key(v, "Alt+PgUp") == "이전 변경 시트가 없습니다.", "변경이 남지 않은 시트로 보냈다"
+    if three:                                            # 3파일은 다시 열면 제외 열이 풀린다 — 옛 수로 건너뛰지 않는다
+        assert tip(0).startswith("변경된 시트입니다.")
+        _key(v, "Alt+PgUp")
+        assert v._current_sheet == "Jan" and _wait(_done(v)) and v._count_changed() == 2
+    else:
+        assert _key(v, "Alt+PgUp") == "이전 변경 시트가 없습니다.", "변경이 남지 않은 시트로 보냈다"
     v._run_refresh()
     assert v.sheet_tabs.tabToolTip(0).count("개") == 0, "다시 읽기 전의 수가 남았다"
+
+
+def _leave_and_return(v):
+    """둘째 시트로 갔다가 첫 시트로 — (떠나 있을 때의 툴팁, 다시 열어 센 수)."""
+    v.status.clearMessage()
+    v.sheet_tabs.setCurrentIndex(1)
+    assert _wait(_done(v))
+    tip = v.sheet_tabs.tabToolTip(0).split("\n")[0]
+    v.status.clearMessage()
+    v.sheet_tabs.setCurrentIndex(0)
+    assert _wait(_done(v))
+    return tip, v._count_changed()
+
+
+def test_the_count_of_a_left_sheet_is_what_reopening_shows(win, tmp_path):
+    """키를 바꾸면 화면의 제외 열만 풀리고 기억은 남는다 — 다시 열면 달라질 수를 툴팁에 두지 않는다."""
+    a = {"Ventas": _lager(10), "Compras": _lager(10)}
+    b = {"Ventas": _with_edits(a["Ventas"], [(2, 1), (3, 2)]), "Compras": _lager(10)}
+    v = _open(win, tmp_path, a, b)
+    assert _wait(lambda: v._sheet_check == "done")
+    v.panel_a.table.columns_exclude_set.emit([1], True)
+    assert _leave_and_return(v) == ("변경된 셀: 1개", 1), "기억한 제외 열로 다시 여는 수는 그대로 둔다"
+    v.status.clearMessage()
+    v._on_key_col_changed(-1)
+    assert _wait(lambda: v.status.currentMessage().startswith("키: ")) and v._count_changed() == 2
+    tip, n = _leave_and_return(v)
+    assert n == 1 and tip.startswith("변경된 시트입니다."), tip
+
+
+@pytest.mark.parametrize("three", [False, True])
+def test_leaving_while_comparing_again_drops_the_old_count(win, tmp_path, three):
+    a = _lager(10)
+    b = [a[0], ["L-000", 0, 0, "neu"], *a[1:]]
+    a, b = {"Ventas": a, "Compras": a}, {"Ventas": b, "Compras": a}
+    v = _open3(win, tmp_path, b, a, a) if three else _open(win, tmp_path, a, b)
+    assert _wait(lambda: v._sheet_check == "done") and v._count_changed() == 4
+    v._on_key_col_changed(-1)                            # 행 순서로 다시 비교하는 중에 떠난다
+    tip, n = _leave_and_return(v)
+    assert n > 4 and tip.startswith("변경된 시트입니다."), (tip, n)
+
+
+def test_a_key_missing_in_the_middle_file_leaves_no_count(win, tmp_path):
+    """3파일은 키를 가운데 파일의 열로 기억한다 — 거기 없는 열은 다시 열 때 다른 열이 된다."""
+    base = _lager(10)
+    left = [["Farbe" if i == 0 else f"f{i}", *r] for i, r in enumerate(_with_edits(base, [(2, 1)]))]
+    v = _open3(win, tmp_path, {"Ventas": left, "Compras": base}, {"Ventas": base, "Compras": base},
+               {"Ventas": base, "Compras": base})
+    assert _wait(lambda: v._sheet_check == "done")
+    v.status.clearMessage()
+    v._on_key_col_changed(next(c for c, t in enumerate(v._col_meta3) if t[1] is None))
+    assert _wait(_done(v))
+    tip, n = _leave_and_return(v)
+    assert tip.startswith("변경된 시트입니다.") or tip == f"변경된 셀: {n}개", (tip, n)
+
+
+def test_a_late_sheet_check_of_the_old_workbook_is_ignored(win, tmp_path, monkeypatch):
+    """판정이 도는 동안 시트가 줄어든 파일로 새로고침해도 옛 시트 번호가 탭에 남지 않는다."""
+    from excelmerge import diff_view
+    workers = []
+    monkeypatch.setattr(diff_view.SheetDiffWorker, "run", lambda self: workers.append(self))
+    a, b = _months({m: [(2, 1)] for m in MONTHS})
+    v = _open(win, tmp_path, a, b)
+    assert _wait(lambda: workers)
+    late = v._sheet_diff_token
+    for name, rows in (("a", _lager(10)), ("b", _with_edits(_lager(10), [(2, 1)]))):
+        _book(tmp_path / f"{name}.xlsx", {"Jan": rows, "Feb": rows})
+    v.status.clearMessage()
+    v._run_refresh()
+    v._on_sheet_diff_done(set(MONTHS), late, (v.panel_a.get_path(), v.panel_b.get_path()), MONTHS)
+    assert v.sheet_tabs.changed_indices() == set()
+    v._goto_changed_sheet(+1)
+    assert v._sheet_check == "busy" and v._current_sheet == "Jan"
+    assert _wait(_done(v))
 
 
 def test_the_tooltip_follows_a_save(win, tmp_path):

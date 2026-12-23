@@ -110,9 +110,10 @@ class ChangeNav:
         """이동(변경 · 충돌 · 찾기)의 출발 칸 — 현재 셀, 없으면 선택을 지울 때 서 있던 칸, 그것도 없으면
         A1 부터 보라는 (0, -1).
 
-        선택은 패널끼리 맞추지만 현재 셀은 누른 패널만 바뀐다 — 선택 안에 있는 현재 셀이 사용자가 있는 곳이다."""
-        cells = []
-        for t in self._nav_tables():
+        선택은 패널끼리 맞추지만 현재 셀은 누른 패널만 바뀐다 — 선택 안에 있는 현재 셀이 사용자가 있는 곳이다.
+        여러 칸을 골랐으면 다른 패널의 옛 현재 셀도 선택 안에 들 수 있으므로 포커스가 있는 표를 먼저 본다."""
+        cells, here = [], self.focusWidget()
+        for t in sorted(self._nav_tables(), key=lambda t: t is not here):
             idx = t.currentIndex()
             if idx.isValid():
                 if t.selectionModel().isSelected(idx):
@@ -196,6 +197,11 @@ class ChangeNav:
         name = self._current_sheet
         if name in self._sheet_names:
             self._sheet_counts[name] = self._count_changed()
+            self._sync_sheet_tips([self._sheet_names.index(name)])
+
+    def _drop_sheet_count(self, name):
+        """떠난 시트를 다시 열면 다르게 비교된다 — 옛 수를 적거나 그 수로 시트를 건너뛰지 않는다."""
+        if self._sheet_counts.pop(name, None) is not None and name in self._sheet_names:
             self._sync_sheet_tips([self._sheet_names.index(name)])
 
     def _sync_sheet_tips(self, indices=None):
