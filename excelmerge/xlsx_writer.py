@@ -904,9 +904,11 @@ def _write_patches_to_file(
     native_scope       : 네이티브 집계 단위(저장 하나, native.Scope). None 이면 이 호출이 만든다.
     allow_ref_breaks   : False 면 행 삭제로 수식이 **새로** #REF! 가 될 때 쓰지 않고
                          RefBreaksError 를 낸다(화면이 사용자에게 물은 뒤 True 로 다시 부른다).
-                         행 삭제에 맞춰 범위를 옮기지 못하는 차트 · 피벗 원본 · 스파크라인이 있을 때도 같다.
+                         행 삭제에 맞춰 범위를 옮기지 못하는 차트 · 피벗 원본 · 스파크라인이 있을 때와 새 행의 값이
+                         배열 수식의 재계산으로 사라질 때도 같다.
     info               : 주면 {"recalc": 통합문서에 수식이 있어 열 때 다시 계산하게 했나,
-                         "ref_breaks": [새 #REF! 수식], "unmoved": {옮기지 못한 범위}} 를 채운다(3파일은 시트마다 누적).
+                         "ref_breaks": [새 #REF! 수식], "unmoved": {옮기지 못한 범위}, "array_cells": [배열 수식이
+                         다시 계산할 자리에 붙은 새 행의 칸]} 를 채운다(3파일은 시트마다 누적).
                          "saved_stat" 은 바꾼 직후 대상의 (수정 시각, 크기).
     expect             : {경로: 비교할 때의 (수정 시각, 크기)}. 바꾸기 직전에 다르면 쓰지 않고
                          FileChangedError 를 낸다(replace_file).
@@ -951,6 +953,7 @@ def _write_patches_to_file(
                 target_1904=_workbook_is_1904(zin), source_cells=source_cells)
             tables = row_shift.read_tables(zin, sheet_path)
             totals = row_shift.total_refs(tables)
+            bodies = row_shift.body_rows(tables)
             for ref in (row_shift.header_refs(tables) | totals) & patches.keys():
                 # 표의 머리글과 요약 행은 글자여야 한다 — 숫자 칸이면 Excel 이 열지 못한다(Excel 도 요약 행에
                 # 입력한 숫자 · 날짜 · 참거짓을 글자로 저장한다. 실제 Excel 로 확인).
@@ -1001,13 +1004,15 @@ def _write_patches_to_file(
             table_refs, names = None, {}
             if tables:
                 parts, gone, new_sheet, refs, names = row_shift.edit_tables(
-                    zin, tables, replaced[sheet_path], deleted, added, tinfo.get("merges") or [],
+                    zin, tables, replaced[sheet_path], deleted, added, tinfo.get("blocks") or [],
                     patches, delete_col_letters or set(), tinfo.get("written"))
                 replaced.update(parts)
                 dropped |= gone
                 if new_sheet is not None:
                     replaced[sheet_path] = new_sheet
                 table_refs = row_shift.TableRefs(refs, sheets) if refs else None
+            if deleted and self_sheet:
+                row_shift.shift_table_formulas(zin, replaced, dropped, deleted, self_sheet, sheets, bodies)
             if shifted.get("filter_removed"):
                 names["_xlnm._FilterDatabase"] = None
             elif tinfo.get("filter_grew"):
@@ -1049,13 +1054,16 @@ def _write_patches_to_file(
                 if new is not None:
                     replaced[wb_part] = new
             manual = has_formula and wb_part in names_in_zip and _calc_mode_manual(zin.read(wb_part))
+            lost = [f"{self_sheet}!{_cell_ref(r, c)}" if self_sheet else _cell_ref(r, c)
+                    for r, c in tinfo.get("array_cells") or ()]
             if info is not None:
                 info["recalc"] = bool(info.get("recalc")) or has_formula
                 info["manual_calc"] = bool(info.get("manual_calc")) or manual
                 info.setdefault("ref_breaks", []).extend(breaks)
                 info.setdefault("unmoved", set()).update(unmoved)
-            if (breaks or unmoved) and not allow_ref_breaks:
-                raise RefBreaksError(SaveRisks(breaks, unmoved))
+                info.setdefault("array_cells", []).extend(lost)
+            if (breaks or unmoved or lost) and not allow_ref_breaks:
+                raise RefBreaksError(SaveRisks(breaks, unmoved, lost))
 
             for item in zin.infolist():
                 # calcChain.xml 항상 제거 — 수식 패치/삽입/삭제 모두 계산 체인을 무효화함
@@ -2777,15 +2785,40 @@ def _row_has_value(row_el) -> bool:
     return any(_cell_has_value(c_el) for c_el in row_el)
 
 
-def _append_slot(sheetdata) -> tuple:
-    """({행 번호: <row>}, 새 행이 붙을 첫 행 번호) — 값이 있는 마지막 행 다음."""
+def _array_areas(sheetdata) -> list:
+    """여러 칸을 채우는 배열 수식 · 데이터 표의 범위 [(열 문자, 첫 행, 열 문자, 끝 행)]."""
+    refs = [f.get("ref") for f in sheetdata.iter(_TAG_F) if f.get("t") in ("array", "dataTable")]
+    return [a for a in map(row_shift._parse_area, filter(None, refs)) if a and a[0] and a[:2] != a[2:]]
+
+
+def _array_cells(sheetdata, added) -> list:
+    """새 행에 쓴 칸 가운데 배열 수식 범위에 든 것 [(행, 열)] (0부터). 결과가 빈 글자인 칸은 비어 보여서 그 자리에
+    새 행이 붙는데, Excel 이 열 때 다시 계산해 쓴 값이 사라진다."""
+    if not added:
+        return []
+    boxes = [(r1, column_index_from_string(c1), r2, column_index_from_string(c2))
+             for c1, r1, c2, r2 in _array_areas(sheetdata)]
+    return [(row - 1, c - 1) for row, cols in added for c in cols
+            if any(r1 <= row <= r2 and c1 <= c <= c2 for r1, c1, r2, c2 in boxes)]
+
+
+def _append_slot(sheetdata, insert_rows) -> tuple:
+    """({행 번호: <row>}, 새 행이 붙을 첫 행 번호) — 값이 있는 마지막 행 다음.
+
+    마지막 행에서 아래로 병합한 칸(여러 줄로 합친 비고 등)에 새 값이 들어가면 병합에 가려 Excel 에 보이지 않는다.
+    그런 병합은 끝난 다음 행부터 붙인다. 병합 칸은 이미 행 삭제에 맞춰 당겨져 있어야 한다."""
     by_num = {}
     for row_el in sheetdata:
         try:
             by_num[int(row_el.get("r", 0))] = row_el
         except (TypeError, ValueError):
             continue
-    return by_num, max((n for n, el in by_num.items() if _row_has_value(el)), default=0) + 1
+    slot = max((n for n, el in by_num.items() if _row_has_value(el)), default=0) + 1
+    cols = {c[0] + 1 for cells in insert_rows for c in cells if c[1]}
+    for c1, r1, c2, r2 in sorted(row_shift.merges_from(sheetdata.getparent(), slot), key=lambda a: a[1]):
+        if r1 < slot <= r2 and any(column_index_from_string(c1) <= c <= column_index_from_string(c2) for c in cols):
+            slot = r2 + 1
+    return by_num, slot
 
 
 def _append_rows(sheetdata, insert_rows, insert_kinds=None) -> list:
@@ -2803,7 +2836,10 @@ def _append_rows(sheetdata, insert_rows, insert_kinds=None) -> list:
     if not insert_rows:
         return []
     added = []
-    by_num, next_row = _append_slot(sheetdata)
+    by_num, next_row = _append_slot(sheetdata, insert_rows)
+    if next_row + len(insert_rows) - 1 > row_shift.MAX_ROW:
+        raise ValueError(f"시트의 최대 행 수({row_shift.MAX_ROW:,}행)를 초과하여 새 행을 추가할 수 없습니다. "
+                         "원본 파일은 변경되지 않았습니다.")
     for i, cells in enumerate(insert_rows):
         kinds = insert_kinds[i] if (insert_kinds and i < len(insert_kinds)) else {}
         row_el = by_num.get(next_row)
@@ -2953,6 +2989,8 @@ def _patch_sheet_xml(
     # Data_MailBox_CS.xlsx, 엑셀이 거부). 가운데를 지울 때는 밀림이 모두 같아 우연히
     # 맞아떨어졌던 것이라 오래 드러나지 않았다.
     _renumber_after_delete(sheetdata, deleted)
+    if deleted:
+        row_shift._shift_merges(tree, row_shift.Deleted(deleted))  # 새 행의 자리가 병합 칸에 달렸다(_append_slot)
     if typer is not None and insert_rows:
         insert_rows, insert_kinds = typer.type_inserts(sheetdata, insert_rows, insert_kinds)
     added = _append_rows(sheetdata, insert_rows, insert_kinds) or []
@@ -2978,7 +3016,9 @@ def _patch_sheet_xml(
         out["deleted"] = set(deleted)
         out["added"] = added
         out["filter_grew"] = filter_grew
-        out["merges"] = row_shift.merges_from(tree, added[0][0]) if added else []
+        out["blocks"] = (row_shift.merges_from(tree, 1) + _array_areas(sheetdata)
+                         if (added or deleted) and tree.find(f"{{{_NS}}}tableParts") is not None else [])
+        out["array_cells"] = _array_cells(sheetdata, added)
         out["breaks"] = breaks
         out["written"] = written
         out["has_formula"] = next(sheetdata.iter(_TAG_F), None) is not None

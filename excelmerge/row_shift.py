@@ -536,6 +536,7 @@ def _shift_items(root, box_name, item_name, attr, dele) -> None:
 
 
 def _shift_merges(root, dele) -> None:
+    """새 행을 붙이기 **전에** 부른다 — 새 행의 자리가 병합 칸에 달렸다(xlsx_writer._append_slot)."""
     box = root.find(_q("mergeCells"))
     if box is None:
         return
@@ -668,7 +669,6 @@ def shift_sheet(root, sheetdata, deleted, self_sheet, sheets, heights, old_last)
     _shift_items(root, "protectedRanges", "protectedRange", "sqref", dele)
     filter_removed = _shift_filter(root, sheetdata, dele)
     _shift_sort(root, dele)
-    _shift_merges(root, dele)
     _rewrite_rules(root, dele, True, self_sheet, sheets)
     _shift_items(root, "hyperlinks", "hyperlink", "ref", dele)
     _shift_breaks(root, dele)
@@ -1106,7 +1106,7 @@ def grow_filter(root, added) -> int:
 
 
 def merges_from(root, row) -> list:
-    """row 행부터 아래에 걸친 병합 칸 범위들 — 병합 칸을 담은 표는 Excel 이 열지 못한다."""
+    """row 행부터 아래에 걸친 병합 칸 범위들."""
     box = root.find(_q("mergeCells"))
     areas = [_parse_area(el.get("ref") or "") for el in (box if box is not None else ())
              if isinstance(el.tag, str)]
@@ -1126,8 +1126,58 @@ def _filled(sheet_xml, area, added) -> bool:
     return False
 
 
-def _table_part(root, dele, added=(), merges=(), filled=lambda area: False):
+def body_rows(tables) -> dict:
+    """고치기 전 표마다 데이터의 첫 행 · 끝 행 {부품: (첫 행, 끝 행)}."""
+    out = {}
+    for _rid, part, root in tables:
+        _c1, r1, _c2, r2 = _parse_area(root.get("ref"))
+        out[part] = (r1 + int(root.get("headerRowCount") or 1), r2 - int(root.get("totalsRowCount") or 0))
+    return out
+
+
+def shift_table_formulas(zin, replaced, dropped, deleted, self_sheet, sheets, bodies) -> None:
+    """표에 저장된 계산 열 · 요약 행의 수식을 행 삭제에 맞춘다(replaced 를 채운다).
+
+    Excel 은 표에 행을 추가하거나 요약 행을 다시 켤 때 이 수식을 쓴다 — 두면 새 행만 다른 셀을 참조한다.
+    계산 열의 상대 참조는 첫 데이터 행 기준으로 적혀 있어, 그 행이 지워지면 남은 첫 행으로 옮겨 적은 뒤 고친다.
+    bodies = 고친 시트의 표들(body_rows). 다른 시트의 표는 이 시트를 이름으로 가리키는 참조만 고친다."""
+    from . import xlsx_writer as xw
+    dele = Deleted(deleted)
+    for part in sorted(n for n in set(zin.namelist()) - set(dropped) if n.startswith("xl/tables/")):
+        data = replaced[part] if part in replaced else zin.read(part)
+        if b"ColumnFormula" not in data and b"RowFormula" not in data:
+            continue
+        try:
+            root, changed = etree.fromstring(data), False
+        except etree.XMLSyntaxError:
+            log.warning("표를 읽지 못했습니다: %s", part, exc_info=True)
+            continue
+        for el in root.iter(_q("calculatedColumnFormula"), _q("totalsRowFormula")):
+            old = text = el.text or ""
+            if part in bodies and _local(el) == "calculatedColumnFormula":
+                first, last = bodies[part]
+                top = dele.up(first)
+                if top > last:
+                    continue                      # 옮겨 적을 데이터 행이 남지 않았다
+                text = xw._translate(text, f"A{first}", f"A{top}") if top != first else text
+            if text:
+                text = xw._rewrite_formula_rows(text, dele.rows, self_sheet, part in bodies, sheets)
+            if text and text != old:
+                el.text, changed = text, True
+        if changed:
+            replaced[part] = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
+
+
+def _blocked(blocks, c1, lo, c2, hi) -> bool:
+    """그 범위에 병합 칸이나 여러 칸 배열 수식이 있나 — 표에 들어가면 Excel 이 파일을 열지 못한다."""
+    a, b = column_index_from_string(c1), column_index_from_string(c2)
+    return any(r1 <= hi and lo <= r2 and column_index_from_string(m1) <= b and a <= column_index_from_string(m2)
+               for m1, r1, m2, r2 in blocks)
+
+
+def _table_part(root, dele, added=(), blocks=(), filled=lambda area: False):
     """표 하나를 행 삭제(dele, 없으면 None)와 붙인 새 행에 맞춘다 → (바뀌었나, 표를 풀어야 하나, 늘린 행 수).
+    blocks 는 고친 시트의 병합 칸과 배열 수식 범위들이다(표에 담을 수 없다).
     filled 는 고친 시트의 그 범위에 남은 내용이 있는지 알려 준다(드문 경우에만 부른다).
 
     머리글 행만 지워지면 **머리글 없는 표**로 둔다(Excel 은 이 조작 자체를 막는다). 옛 범위를 남기면 첫 행
@@ -1154,11 +1204,11 @@ def _table_part(root, dele, added=(), merges=(), filled=lambda area: False):
             _refuse(root, "의 데이터 행이 모두 삭제되어 저장할 수 없습니다.\n" + _KEEP_ONE)
         # 표에는 데이터 행이 하나는 있어야 한다(Excel 도 빈 행을 남긴다)
         end = hi if body is not None else lo + new_head + new_total
+        if body is None and _blocked(blocks, c1, end, c2, end):
+            _refuse(root, "의 데이터 행이 모두 삭제되어 저장할 수 없습니다.\n" + _KEEP_ONE)
     if added and not new_total:                   # 요약 행 아래에 붙은 행은 표가 아니다
         more = _grown(c1, c2, lo + new_head, end, added)
-        a, b = column_index_from_string(c1), column_index_from_string(c2)
-        if not any(m[1] <= more and column_index_from_string(m[0]) <= b
-                   and a <= column_index_from_string(m[2]) for m in merges):
+        if not _blocked(blocks, c1, added[0][0], c2, more):
             end = more
     if not cut and end == r2:
         return False, False, 0
@@ -1188,9 +1238,9 @@ def _table_part(root, dele, added=(), merges=(), filled=lambda area: False):
     return True, False, end - hi
 
 
-def edit_tables(zin, tables, sheet_xml: bytes, deleted, added, merges, patches, del_cols, totals=None):
+def edit_tables(zin, tables, sheet_xml: bytes, deleted, added, blocks, patches, del_cols, totals=None):
     """고친 시트의 표들을 이번 저장(행 삭제 · 새 행 · 머리글 · 요약 행 덮어쓰기 · 열 비우기)에 맞춘다.
-    totals 는 요약 행에 쓴 글자들이다(_sync_totals 의 written).
+    blocks 는 표에 담을 수 없는 범위들(_table_part), totals 는 요약 행에 쓴 글자들이다(_sync_totals 의 written).
 
     → ({부품: 새 바이트}, 뺄 부품 집합, 고친 시트 XML 또는 None, 표 이름 바꿀 거리, 이름 정의 바꿀 거리).
     표 이름 바꿀 거리는 {표 이름: None(표가 없어짐) 또는 {옛 열 이름: 새 이름}} — rename_table_refs 가 쓴다.
@@ -1204,7 +1254,7 @@ def edit_tables(zin, tables, sheet_xml: bytes, deleted, added, merges, patches, 
         summed = _sync_totals(root, totals or {}, del_cols, dele)
         labels = {n for n in (root.get("displayName"), root.get("name")) if n}
         try:
-            changed, gone, grew = _table_part(root, dele, added, merges,
+            changed, gone, grew = _table_part(root, dele, added, blocks,
                                               lambda area: _filled(sheet_xml, area, added))
         except TableEditError:
             raise
