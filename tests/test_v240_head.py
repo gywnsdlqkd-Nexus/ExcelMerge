@@ -465,7 +465,7 @@ def test_three_file_auto_merge_puts_values_under_their_headers(win, tmp_path, pa
     view._save()
     want = [list(r) for r in right] + [[""] * pad + ["1006", "Rossi", "9", "7700"]]    # 새 열은 넣지 않는다(예전 규칙)
     want = _rows(_xlsx(tmp_path / "want.xlsx", S=want))
-    assert _wait(lambda: _rows(path) == want), _rows(path)
+    assert _wait(lambda: not view._saving_now() and _rows(path) == want), _rows(path)
 
 
 def test_the_merge_mode_result_has_the_right_columns(win, tmp_path):
@@ -476,7 +476,7 @@ def test_the_merge_mode_result_has_the_right_columns(win, tmp_path):
     assert _wait(lambda: bool(view._staged)), "P4V 병합은 처음 열 때 자동 병합을 준비한다"
     view._save()
     want = _rows(_xlsx(tmp_path / "want.xlsx", S=right + [["1006", "Rossi", "9", "7700"]]))
-    assert _wait(lambda: os.path.exists(out) and _rows(out) == want), _rows(out)
+    assert _wait(lambda: not view._saving_now() and os.path.exists(out) and _rows(out) == want), _rows(out)
 
 
 def test_columns_that_cannot_be_matched_are_not_merged_automatically(win, tmp_path):
