@@ -60,7 +60,7 @@ from .xlsx_writer import _is_file_locked
 from . import save_guard
 from .diff_engine import name_text
 from .loaders import json_section_note, text_decode_note, uncached_formulas, with_extra_keys
-from .merge_notes import uncached_note
+from .merge_notes import order_notes, uncached_note
 
 _WRITABLE = (".xlsx", ".xlsm")
 _SRC_IDX = {SRC_LEFT: 0, SRC_RIGHT: 2}          # row_meta3 · col_meta3 자리
@@ -1243,28 +1243,24 @@ class Diff3View(QWidget):
         if mode == "load":
             first = self._current_sheet not in self._visited
             self._visited.add(self._current_sheet)
-            if self._auto_on_load and first:
-                if self._auto_risk:
-                    note += f"  | {self._auto_risk}(자동 병합 제외)"
-                else:
-                    plan = auto_merge_plan(matrix, row_meta, self._ambiguous)
-                    n, skipped = self._stage_plan(plan, undo=False)
-                    if n:
-                        note += (f"  | 충돌 없는 변경 셀 {n}개 자동 병합 준비됨"
-                                 + self._effects_note(ROLE_BASE, self._staged))
-                    if skipped:
-                        note += f"  | 병합할 수 없는 셀 {skipped}개"
+            if self._auto_on_load and first and not self._auto_risk:
+                plan = auto_merge_plan(matrix, row_meta, self._ambiguous)
+                n, skipped = self._stage_plan(plan, undo=False)
+                if n:
+                    note += (f"  | 충돌 없는 변경 셀 {n}개 자동 병합 준비됨"
+                             + self._effects_note(ROLE_BASE, self._staged))
+                if skipped:
+                    note += f"  | 병합할 수 없는 셀 {skipped}개"
             if self.diff_only_btn.isChecked():
                 self._apply_diff_filter()
             else:
                 self.diff_only_btn.setChecked(True)
         self._set_buttons_enabled(True)
-        warn = (f"  | ⚠ 키가 중복되거나 비어 있는 행 {dropped}개는 내용 기준으로 비교함"
-                "(자동 병합 제외, 확인 필요)" if dropped else "")
-        if self._auto_risk and not (mode == "load" and self._auto_on_load):
-            warn += f"  | ⚠ {self._auto_risk}(자동 병합 제외)"
-        self.status.showMessage(self._summary() + warn + note + self._decode_notes_label()
-                                + self._uncached_label())
+        warn = f"  | ⚠ {self._auto_risk}(자동 병합 제외)" if self._auto_risk else ""
+        if dropped:
+            warn += f"  | ⚠ 키가 중복되거나 비어 있는 행 {dropped}개는 내용 기준으로 비교함(자동 병합 제외)"
+        self.status.showMessage(self._summary() + order_notes(warn, self._uncached_label(), note,
+                                                                 self._decode_notes_label()))
         self._flush_sheet_diff()
         self._focus_grid()
 
@@ -1277,7 +1273,7 @@ class Diff3View(QWidget):
 
     def _uncached_label(self) -> str:
         """계산 결과가 저장되지 않은 수식 안내(2파일과 같다) — 읽을 때 세어 둔 것만 본다."""
-        return uncached_note([(f"{_ROLE_NAME[role]} 파일",
+        return uncached_note([(_ROLE_NAME[role],
                                len(uncached_formulas(p, self._current_sheet, scan=False)))
                               for role, p in zip(_ROLES, self._read_paths()) if p])
 

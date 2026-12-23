@@ -82,6 +82,7 @@ excelmerge/
   cell_scan.py             시트 XML 에서 오류 칸 · 결과가 없는 수식 찾기
   loaders.py               값 로딩(calamine → openpyxl 폴백) · 시트명 · 수식 플래그
   xlsx_writer.py           sheet XML 직접 패치 저장(수식/서식 보존)
+  value_types.py           .xls · .xlsb · CSV 등에서 가져온 값의 종류(날짜 · 참거짓 …) 결정
   folder_compare.py        폴더 비교 백엔드(바이트→내용 비교, 스레드풀)
   uasset_parser.py         UE5 DataTable .uasset 파서
   workers.py               QThread 워커(로드/비교/병합/스캔)

@@ -94,6 +94,10 @@ def _press(widget, key, modifier=None):
     _pump()
 
 
+# 비교 파일에 따라 정상적으로 뜨는 질문(제목) — 읽고 넘길 안내라 '예' 로 답한다. 나머지는 '아니요'.
+_ACCEPTED_QUESTIONS = ("계산 결과가 없는 수식", "포함되지 않는 변경 내용")
+
+
 @contextmanager
 def _recorded_dialogs(seen):
     """알림 창을 띄우는 대신 (종류, 제목, 본문)으로 받아 둔다.
@@ -107,13 +111,13 @@ def _recorded_dialogs(seen):
     def rec(kind, answer):
         def f(parent, title, text, *a, **k):
             seen.append((kind, str(title), str(text)))
-            return answer
+            return QMessageBox.Yes if kind == "question" and title in _ACCEPTED_QUESTIONS else answer
         return staticmethod(f)
 
     QMessageBox.information = rec("information", QMessageBox.Ok)
     QMessageBox.warning = rec("warning", QMessageBox.Ok)
     QMessageBox.critical = rec("critical", QMessageBox.Ok)
-    # 이 점검의 흐름에는 질문 창이 없다. 뜨면 '아니오' — 묻는 일을 대신 승낙하지 않는다.
+    # _ACCEPTED_QUESTIONS 밖의 질문은 이 점검의 흐름에 없다. 뜨면 '아니요' — 묻는 일을 대신 승낙하지 않는다.
     QMessageBox.question = rec("question", QMessageBox.No)
     try:
         yield
@@ -615,32 +619,20 @@ def _drive3(win, a_src, b_src, workdir, dialogs, ok, timeout):
         ok("3파일 저장(바뀐 곳 없음 — 건너뜀)", True)
         return
     n0 = len(dialogs)
-    # 실제 A/B 는 시트·열 구성이 다를 수 있다(B 에만 있는 시트·열) — 그때 뜨는 '결과에 빠지는
-    # 변경' 확인은 사용자가 읽고 넘길 안내라 '예'로 답한다. 그 밖의 질문은 기록기가 '아니오'로 답한다.
-    from PyQt5.QtWidgets import QMessageBox
-    prev_q = QMessageBox.__dict__["question"]
-
-    def question(parent, title, text, *a, **k):
-        ans = prev_q.__func__(parent, title, text, *a, **k)    # 기록은 그대로
-        return QMessageBox.Yes if title == "포함되지 않는 변경 내용" else ans
-
     from excelmerge.merge3_build import build_merge3_patches
     sheets = [s for s in view._sheets_to_write() if s[4]]
     decided = len(sheets)
     styles = sum(_expected_style_reads(*build_merge3_patches(matrix, rows, cols, choices))
                  for name, matrix, rows, cols, choices in sheets)
     s0, sheets_m = _scopes_now(), _worksheet_count(base)
-    QMessageBox.question = staticmethod(question)
-    try:
-        view._save()
-        # 저장이 끝나거나, 저장하지 않고 알림·질문을 띄우면 멈춘다 — 그 창이 곧 실패 사유다.
-        _wait(lambda: any(d[1] == "저장 완료" or d[0] in ("critical", "warning")
-                          or (d[0] == "question" and d[1] != "포함되지 않는 변경 내용")
-                          or d[1] == "저장 미지원" for d in dialogs[n0:])
-              or (not view._saving_now() and view.status.currentMessage().startswith("저장이 취소")),
-              timeout)
-    finally:
-        QMessageBox.question = prev_q
+    # 실제 A/B 는 시트·열 구성이 다를 수 있어(B 에만 있는 시트·열) '포함되지 않는 변경 내용' 을 묻기도 한다.
+    view._save()
+    # 저장이 끝나거나, 저장하지 않고 알림·질문을 띄우면 멈춘다 — 그 창이 곧 실패 사유다.
+    _wait(lambda: any(d[1] == "저장 완료" or d[0] in ("critical", "warning")
+                      or (d[0] == "question" and d[1] not in _ACCEPTED_QUESTIONS)
+                      or d[1] == "저장할 수 없는 형식" for d in dialogs[n0:])
+          or (not view._saving_now() and view.status.currentMessage().startswith("저장이 취소")),
+          timeout)
     if any(d[1] == "저장 완료" for d in dialogs[n0:]):
         _note_native_save("3파일 저장", s0, {"promote": decided, "order_scan": decided * sheets_m,
                                              "formula_scan": decided * sheets_m,

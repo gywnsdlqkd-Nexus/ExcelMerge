@@ -485,7 +485,7 @@ def test_three_way_status_and_question(win, ask, tmp_path, side):
     res = str(tmp_path / "res.xlsx")
     v = win.open_merge3(*ps, res)
     assert _wait(lambda: not v._computing and "비교 완료" in v.status.currentMessage())
-    assert f"계산 결과가 없는 수식: {'왼쪽' if side == 'left' else '오른쪽'} 파일 3개" in v.status.currentMessage()
+    assert f"계산 결과가 없는 수식: {'왼쪽' if side == 'left' else '오른쪽'} 3개" in v.status.currentMessage()
     v._clear_decisions()
     _select(v.panel_b.table, [(1, 2), (3, 0)])
     v._stage_selected("l>b" if side == "left" else "r>b")

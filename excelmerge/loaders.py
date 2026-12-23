@@ -594,8 +594,8 @@ def _json_extra_rows(node: dict, section: str) -> list[tuple[str, str]]:
     for k, v in node.items():
         if k != section:
             walk(v, f"{_JSON_ROOT}.{k}")
-    # 행의 키는 대소문자를 가리지 않고 겹치면 첫 행만 비교한다 — 겹친 경로('Rev' 와 'rev', 'a.b' 와 a 안의 b)는
-    # 번호를 붙여 구분한다. 그러지 않으면 둘째 값의 변경이 보이지 않는다.
+    # 키가 겹치는 행은 경로가 아니라 내용으로 짝지어진다 — 겹친 경로('Rev' 와 'rev', 'a.b' 와 a 안의 b)는
+    # 번호를 붙여 구분한다. 그러지 않으면 서로 다른 항목의 값끼리 비교될 수 있다.
     seen: dict = {}
     for i, (p, v) in enumerate(rows):
         n = seen[p.casefold()] = seen.get(p.casefold(), 0) + 1

@@ -147,7 +147,7 @@ def _col_name(col_meta, c: int) -> tuple:
 
 
 def _released_note(n: int) -> str:
-    return f"  | 대상을 찾을 수 없는 병합 준비 {n}개 해제됨" if n else ""
+    return f"  | ⚠ 대상을 찾을 수 없는 병합 준비 {n}개 해제됨" if n else ""
 
 
 def _carry_from_snap(name, snap, saved: dict) -> dict:
@@ -205,6 +205,7 @@ class DiffView(QWidget):
         self._pending_sheet_diff = None   # 첫 비교/미리보기 표시 후로 미룬 시트 diff (path_a,path_b,names)
         self._diff_worker: DiffWorker | None = None   # compute_diff 백그라운드
         self._diff_token: int = 0                     # 낡은 diff 결과 폐기용
+        self._shown_token: int = 0                    # 화면의 표를 만든 비교 — 다르면 새 비교를 기다리는 중
         self._formula_flags_requested: bool = False   # 이번 비교/미리보기에서 로드 시작 여부
         # 수식 셀 좌표 {(row0,col0)}. None = 아직 안 읽음 — '수식 없음'(빈 집합)과 구분한다.
         self._formula_flags: dict = {"a": None, "b": None}
@@ -220,6 +221,7 @@ class DiffView(QWidget):
         self._row_masks: list = []
         self._diff_row_meta: list = []   # [(orig_a_row, orig_b_row), ...]
         self._by_content: set = set()    # 키가 겹치거나 비어 내용으로 짝지은 화면 행
+        self._dropped = 0                # 키가 겹치거나 빈 행 수(상태바 안내)
         # 병합 완료(저장 확정) 셀. _staged 와 똑같이 populate 에서 두 모델에 **참조로**
         # 넘어가므로(set_diff_data) 리셋은 항상 .clear() — 새 객체로 갈아치우면 다음
         # populate 까지 뷰와 모델이 서로 다른 set 을 본다.
@@ -707,7 +709,7 @@ class DiffView(QWidget):
             "excluded": set(self._excluded_cols), "raw_col_match": self._raw_col_match,
             "col_meta": self._diff_col_meta, "matrix": self._diff_matrix,
             "row_meta": self._diff_row_meta, "row_masks": self._row_masks,
-            "by_content": self._by_content,
+            "by_content": self._by_content, "dropped": self._dropped,
             "staged": dict(self._staged), "merged": set(self._merged_cells),
             "undo": list(self._undo_stack),
             "display": (dict(self.panel_a._staged_display), dict(self.panel_b._staged_display)),
@@ -718,6 +720,7 @@ class DiffView(QWidget):
         """_stash_sheet 으로 둔 시트를 파일을 다시 읽지 않고 그대로 되살린다(3파일과 같다).
         그 사이 파일이 화면 밖에서 바뀌었으면 저장 가드(_changed_outside)가 막는다."""
         self._diff_token += 1            # 떠나기 전 시트의 늦은 결과는 버린다
+        self._shown_token = self._diff_token
         self._load_worker = None
         self._formula_flag_worker = None
         self._formula_flags = dict(snap["flags"])    # 못 읽고 떠났으면 None — 셀을 고르면 다시 읽는다
@@ -739,7 +742,7 @@ class DiffView(QWidget):
         self._diff_matrix = snap["matrix"]
         self._row_masks = snap["row_masks"]
         self._diff_row_meta = snap["row_meta"]
-        self._by_content = snap["by_content"]
+        self._by_content, self._dropped = snap["by_content"], snap["dropped"]
         self._diff_col_meta = snap["col_meta"]
         self.panel_a._row_meta = snap["row_meta"]
         self.panel_b._row_meta = snap["row_meta"]
@@ -761,9 +764,7 @@ class DiffView(QWidget):
         cols = len(self._diff_matrix[0]) if self._diff_matrix else 0
         self.status.showMessage(
             f"비교 완료: {rows}행 × {cols}열 | 변경된 셀: {self._count_changed()}개"
-            f"{self._matched_cols_label()}{self._excluded_cols_label()}"
-            f"  | 병합 준비 셀 {len(self._staged)}개 유지됨"
-            f"{self._decode_notes_label()}{self._uncached_label()}")
+            f"  | 병합 준비 셀 {len(self._staged)}개 유지됨{self._compare_notes()}")
         self._flush_sheet_diff()
         self._focus_grid()
 
@@ -1075,11 +1076,12 @@ class DiffView(QWidget):
         if token != self._diff_token:
             return
         self.status.end_progress(owner=self._read_owner)
+        self._shown_token = token
         self._diff_matrix = matrix
         self._row_masks = row_masks   # 매트릭스와 같은 시점의 파생 상태 — 항상 함께 갱신
         self._diff_row_meta = row_meta
         self._diff_col_meta = col_meta
-        self._by_content = by_content or set()
+        self._by_content, self._dropped = by_content or set(), dropped
         self.panel_a._row_meta = row_meta
         self.panel_b._row_meta = row_meta
         # 저장 뒤 다시 비교한 결과에만 건다. 어떤 결과든 도착하면 carry 는 소비한다 — 남겨 두면
@@ -1098,9 +1100,6 @@ class DiffView(QWidget):
         self._set_buttons_enabled(True)
         rows = len(matrix)
         cols = len(matrix[0]) if matrix else 0
-        # 키를 바꿔 다시 비교해도 알린다 — 내용으로 맞춘 짝은 틀릴 수 있다
-        warn = (f"  | ⚠ 키가 중복되거나 비어 있는 행 {dropped}개는 내용 기준으로 비교함(확인 필요)"
-                if dropped else "")
         if mode == "load":
             # 비교 완료 시 디폴트로 "변경 행만 보기" ON.
             # 이미 ON이면 toggled가 안 나오므로 _apply_diff_filter를 직접 호출.
@@ -1110,21 +1109,17 @@ class DiffView(QWidget):
                 self._apply_diff_filter()
             else:
                 self.diff_only_btn.setChecked(want)
-            # 기억해 둔 제외 열이 되살아나면 변경 셀 수가 줄어 보인다 — 왜 줄었는지
-            # 말해 주지 않으면 회색 열이 조용히 결과를 바꾼 꼴이 된다.
-            excl = self._excluded_cols_label()
-            matched = self._matched_cols_label()
             self.status.showMessage(
                 f"비교 완료: {rows}행 × {cols}열 | 변경된 셀: {changed}개"
-                f"{warn}{matched}{excl}{carry_note}{self._decode_notes_label()}{self._uncached_label()}  "
+                f"{self._compare_notes(carry_note)}  "
                 "| 셀 선택 후 우클릭 → 병합 준비 → 저장"
             )
             self._focus_grid()
         else:
             anchor = self._key_anchor_label()
             self.status.showMessage(
-                f"키: {anchor}  |  {rows}행 × {cols}열  |  변경된 셀: {changed}개{warn}{carry_note}"
-                f"{self._decode_notes_label()}{self._uncached_label()}  "
+                f"키: {anchor}  |  {rows}행 × {cols}열  |  변경된 셀: {changed}개"
+                f"{self._compare_notes(carry_note)}  "
                 "| 셀 선택 후 우클릭 → 병합 준비 → 저장"
             )
         # 첫 결과가 화면에 떴으니 미뤄둔 시트 탭 색칠을 이제 시작(임계 경로 밖).
@@ -1244,6 +1239,15 @@ class DiffView(QWidget):
             if a_col is not None:
                 return f"{row} {get_column_letter(a_col + 1)}열"
         return f"{row} {get_column_letter(self._key_col + 1)}열"
+
+    def _compare_notes(self, extra: str = "") -> str:
+        """비교 상태바에 붙일 안내 전부(extra 는 저장 뒤 다시 비교한 안내) — 처음 비교 · 키 변경 · 시트 복귀가
+        같이 쓴다. 내용으로 맞춘 짝은 틀릴 수 있고, 기억해 둔 제외 열이 되살아나면 변경 셀 수가 줄어 보인다."""
+        by_content = (f"  | ⚠ 키가 중복되거나 비어 있는 행 {self._dropped}개는 내용 기준으로 비교함(확인 필요)"
+                      if self._dropped else "")
+        return merge_notes.order_notes(extra, by_content, self._matched_cols_label(),
+                                       self._excluded_cols_label(), self._decode_notes_label(),
+                                       self._uncached_label())
 
     def _matched_cols_label(self) -> str:
         """열을 이름으로 맞췄을 때만 붙는 안내 — 화면 열 번호가 파일과 다르다는 뜻이다.
@@ -2003,6 +2007,11 @@ class DiffView(QWidget):
 
     def _stage_selected(self, direction: str):
         if not self._diff_matrix or self._refuse_if_saving():
+            return
+        if self._shown_token != self._diff_token:
+            # 키를 바꿔 다시 비교하는 동안 화면에는 옛 표가 남아 있다. 여기서 준비하면 새 표의 같은 좌표,
+            # 곧 다른 행에 준비가 붙는다. 이 문구는 비교가 끝나면 결과로 바뀐다.
+            self._read_message("비교 중입니다. 완료된 후 다시 시도하세요.")
             return
 
         cells = (

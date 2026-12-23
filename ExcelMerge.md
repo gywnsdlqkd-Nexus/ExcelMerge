@@ -7,7 +7,7 @@
 Excel(xlsx/xls/xlsm/xlsb)·CSV/TSV·JSON·uasset을 A/B로 비교하고 셀 단위로 병합하는 PyQt5 데스크톱 툴.
 (CSV/TSV·JSON·uasset은 **비교 전용** — 저장/병합은 Excel만 지원.)
 진입점 `excel_diff_merge.py` + `excelmerge/` 패키지(loaders·diff_engine·diff_model·widgets·panels·
-main_window·folder_compare·folder_view·workers·xlsx_writer·value_types·row_shift·merge_notes·save_guard·theme·uasset_parser).
+main_window·folder_compare·folder_view·workers·cell_scan·xlsx_writer·value_types·row_shift·merge_notes·save_guard·theme·uasset_parser).
 
 ## 탭/창
 - 상단 탭 스트립 컨테이너, 탭마다 비교 뷰(X 버튼 닫기). 우상단 `＋ 새 비교` 하나(파일/폴더 미구분).
@@ -15,7 +15,8 @@ main_window·folder_compare·folder_view·workers·xlsx_writer·value_types·row
 - 같은 (A,B) 경로는 중복 없이 기존 탭으로 전환. 타이틀바 `ExcelMerge v<버전>` 고정(파일/폴더명은 탭 라벨).
 - 탭 라벨 아이콘 — 형식별 PNG(엑셀·uasset=Excel.png, JSON=JSON.png), 폴더 탭은 📁.
 - 단축키 — Ctrl+Tab/Ctrl+Shift+Tab(다음/이전, 순환), Ctrl+PageDown/PageUp(동일), Ctrl+W(닫기).
-- 모든 탭이 하단 상태바 공유(활성 탭 갱신), 단축키는 활성 탭에만.
+- 모든 탭이 하단 상태바 공유(활성 탭 갱신), 단축키는 활성 탭에만. 비교 안내가 여럿이면 ⚠ 가 붙은 것을 앞에 두고
+  (`merge_notes.order_notes`), 창보다 길어 잘린 문구는 상태바 툴팁에서 항목마다 한 줄씩 모두 보인다.
 - **저장하지 않은 병합 준비를 버리기 전에 묻는다**(예/아니요, 기본 아니요) — 탭 닫기(Ctrl+W·✕),
   창 닫기(탭이 여럿이어도 한 번, 탭 수·칸 수), F5, 같은 탭 경로칸 Enter·끌어 놓기·찾아보기(폴더 비교로
   바뀌는 것 포함), 2파일 키 열·키 행 변경·키 해제. 아니요면 아무것도 하지 않고 경로칸도 되돌린다.
@@ -41,7 +42,7 @@ main_window·folder_compare·folder_view·workers·xlsx_writer·value_types·row
   오류 셀은 읽기 도구가 알려 주지 않아 빈 셀로 보인다. Excel 이 #SPILL! · #CALC! 를 호환용 #VALUE! 로 저장한
   파일은 #VALUE! 로 보인다.
 - 계산 결과가 저장되지 않은 수식(보고서 생성 도구가 쓴 파일 등) — 빈 셀로 보인다. 비교 완료 상태바에 '계산 결과가
-  없는 수식: A 파일 N개(빈 셀로 표시됨)' 와 Excel 에서 열어 저장하라는 안내를 붙인다(2파일 · 3파일). 결과가 빈
+  없는 수식: A 파일 N개(빈 셀로 표시됨)'(3파일은 '왼쪽 N개, …')과 Excel 에서 열어 저장하라는 안내를 붙인다. 결과가 빈
   글자인 수식(`t="str"`)은 정상적인 빈 셀이라 세지 않는다. 병합할 때는 아래 '병합' 의 확인을 거친다.
 - CSV/TSV·JSON 글자 인코딩 — BOM 이 있으면 그대로(UTF-8 · UTF-16 LE/BE), BOM 없는 UTF-16 은 앞부분의 NUL
   바이트 자리로 알아본다(UTF-32 BOM 도 알아본다). 그 밖에는 utf-8 → **추정**(PC 의 Windows ANSI 코드 페이지 →
@@ -129,6 +130,8 @@ main_window·folder_compare·folder_view·workers·xlsx_writer·value_types·row
   똑같은 행이면 구간이 달라도 짝짓는다. 정렬에 쓰는 계산량은 시트 전체로 한도를 두고, 넘으면 짝짓지 않고
   '한쪽에만 있는 행' 둘로 둔다. 짝이 틀릴 수 있어 상태바에 ⚠ 행 수를 알린다. 값이 하나도 없는 행만 빼고 세지 않는다.
   겹치거나 빈 키가 하나도 없으면 예전과 같은 경로·같은 결과다.
+- 키를 바꿔 다시 비교하는 동안에는 화면에 옛 표가 남아 있어 병합 준비를 받지 않고 상태바에 알린다(3파일도 받지 않는다)
+  — 옛 표의 좌표로 준비하면 새 표의 다른 행에 붙는다.
 - 키 헤더 앵커 = (키 행, 키 열). 키 행 = 헤더 행 — 그 위 행은 위치 기준 1:1(프리앰블), 아래부터 키 열로 매칭.
   기본 A1(전역 기본값, %APPDATA%/ExcelMerge/prefs.json). 사용자가 키 행/열을 바꾸면 그 위치를 **파일+시트별로**
   기억해(A·B 파일 각각, 헤더 이름 우선·없으면 열 번호) 다음에 그 시트를 열 때 적용한다. 전역 기본값은 바꾸지
@@ -290,7 +293,8 @@ main_window·folder_compare·folder_view·workers·xlsx_writer·value_types·row
 - 칸 판정 — 왼쪽만 바뀜 / 오른쪽만 바뀜 / 양쪽이 같게 바뀜(보라) / 충돌(빨강, 양쪽이 서로 다르게).
   한쪽이 지운 행을 다른 쪽이 고쳤으면 그 행 전체가 충돌('고쳤나'는 기준과 남긴 쪽 모두에 있는 열만
   본다 — 열을 더하거나 지운 것은 행을 고친 게 아니다). 행은 키 열로, 열은 헤더 이름으로 맞춘다
-  (2파일과 같은 규칙, 새 행·새 열은 그 파일에서의 제자리에).
+  (2파일과 같은 규칙, 새 행·새 열은 그 파일에서의 제자리에. 단 머리글 가운데의 빈 칸을 '몇 번째 빈 칸'으로 불러
+  맞추는 규칙은 2파일에만 쓴다 — 3파일은 위치로 맞추고, 머리글이 다르면 자동 병합을 막는다).
   · **비교에서 빠지는 곳이 없게 한다** — 저장이 원본에서 다시 만들기 때문에 안 보이는 곳의 수정은
     기준값으로 되돌아간다. 그래서 키가 겹치거나 빈 행도 버리지 않고 묶음(겹치는 키는 그 키끼리, 빈 키는
     세 파일 모두에 있는 직전 고유 키 구간끼리) 안에서 세 파일 공통 열의 **내용으로** 정렬해 짝짓는다
