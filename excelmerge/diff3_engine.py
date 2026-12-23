@@ -2124,7 +2124,8 @@ def unnamed_tail_differs(base, side, key_row: int) -> bool:
     old, new = ([*h, *[""] * (tb - len(h))] for h in (head(base, nb), head(side, ns)))
     diff = [c for c in range(tb) if old[c] != new[c]]
     if len(diff) != 1:
-        return bool(diff)
+        # 그 행도 작성자 줄처럼 같을 수 있다 — 한 열을 지우고 다른 열을 넣었으면 값이 옆 열과 뚜렷이 같다
+        return bool(diff) or (nb == ns and _names_contradicted(base, side, kr, [(i, i) for i in range(nb + tb)], placed=True))
     c = diff[0]
     if any(v != "" and v in other[:c] + other[c + 1:] for v, other in ((old[c], new), (new[c], old))):
         return True

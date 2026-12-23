@@ -8,7 +8,7 @@
 import re
 
 from .diff3_engine import match_columns3, usable_col_meta3
-from .diff_engine import (_column, _joined_rows, _last_value_col, match_columns, name_text, usable_col_meta)
+from .diff_engine import (_agreement, _column, _joined_rows, _last_value_col, match_columns, name_text, usable_col_meta)
 
 _SCAN_ROWS = 20             # 머리글을 찾는 앞쪽 행 수
 _BODY_ROWS = 200            # 머리글 아래에서 살펴보는 행 수
@@ -56,7 +56,8 @@ def _is_series(texts) -> bool:
         if _is_years(texts) and nums in (sorted(set(nums)), sorted(set(nums), reverse=True)):
             return True                       # 연도 — 중간 해가 빠질 수 있다
         steps = {b - a for a, b in zip(nums, nums[1:])}
-        return len(steps) == 1 and 0 not in steps
+        # 두 수는 언제나 '같은 간격' 이라 1 차이만 센다 — 첫 데이터 행의 번호와 수량일 수 있다
+        return len(steps) == 1 and 0 not in steps and (len(nums) > 2 or steps <= {1, -1})
     if all(_DATE_RE.fullmatch(t) for t in texts):
         width = max(map(len, texts))
         keys = [t.zfill(width) for t in texts]
@@ -124,6 +125,8 @@ class _Sheet:
                     return None
             elif not cells:
                 joined = False
+        if any(min(len(x), len(y)) > 2 and min(len(x), len(y)) >= len(named) for x, y in zip(above, above[1:])):
+            return None                       # 이 행만큼 넓은 줄이 위에 이어진다 — 제목이 아니라 다른 표다
         body = self.body(h)
         if not body:
             return False, 0, False
@@ -142,9 +145,16 @@ class _Sheet:
         # 자기 열의 값으로 되풀이되면 머리글이 아니라 데이터다(같은 머리글이 통째로 다시 나오는 것은 뺀다)
         others = [cells for cells in body if cells != head]
         repeated = sum(1 for c, t in head.items() if any(cells.get(c) == t for cells in others))
+        # 숫자는 이 행에 바로 이어진 줄에서 본다 — 제목과 표 사이의 두 칸짜리 범례는 아래 표의 숫자와 상관없다
+        block = []
+        for r in range(h + 1, min(len(self.data), h + 1 + _BODY_ROWS)):
+            if not self.row(r):
+                break
+            if 2 * len(self.row(r)) >= len(head):
+                block.append(self.row(r))
         contrast = False
         for c in head:
-            values = [cells[c] for cells in dense if c in cells] if kinds[c] == "t" else ()
+            values = [cells[c] for cells in block or dense if c in cells] if kinds[c] == "t" else ()
             if values and 5 * sum(1 for v in values if _kind(v) == "n") >= 4 * len(values):
                 contrast = True
                 break
@@ -163,9 +173,12 @@ class _Sheet:
 
     @staticmethod
     def _is_group(upper: dict, head: dict) -> bool:
-        """upper 가 head 의 묶음 줄인가 — 묶음 이름 오른쪽이 비어 있고 그 아래에는 이름이 있다."""
+        """upper 가 head 의 묶음 줄인가 — 묶음 이름 오른쪽이 비어 있고 그 아래에는 이름이 있다. 칸마다 바로 아래에 값이 하나씩
+        있는 줄이 더 많으면 묶음이 아니라 진짜 머리글과 첫 행이다."""
+        spans = {c for c in upper if c + 1 not in upper and c + 1 in head}
+        single = sum(1 for c in upper if c in head and c not in spans)
         return (len(upper) < len(head) + sum(1 for c in upper if c not in head)
-                and any(c + 1 not in upper and c + 1 in head for c in upper))
+                and len(spans) >= max(1, single))
 
 
 def find_header_row(*datas) -> int:
@@ -259,6 +272,59 @@ def _same_places(a_data, b_data, h: int, pairs):
         xs, ys = (_column(rows, c) for rows in joined)
         if 2 * sum(1 for x, y in zip(xs, ys) if x == y) < len(xs):
             return None
+    return _places(a_data, b_data)
+
+
+def _moved(pairs) -> bool:
+    """이름 짝이 자리와 다른 열이 있나 — 없으면 키 행이 1행이어도 열은 같은 자리끼리 맞는다."""
+    return any(a != b for a, b in pairs or () if a is not None and b is not None)
+
+
+def _above_shifted(a_data, b_data, h: int) -> bool:
+    """머리글 위의 같은 줄이 두 파일에서 다른 자리에 있나 — 키 행 위는 자리끼리 견주므로, 제목이 아니라 행이 끼거나
+    빠지는 목록이면 1행을 키 행으로 두어 행을 맞추는 편이 낫다. 줄은 첫 값으로 가린다."""
+    ups = [[next(iter(_cells(d[r]).items()), None) for r in range(h)] for d in (a_data, b_data)]
+    return any(x and x != y and x in ups[1] for x, y in zip(*ups))
+
+
+def _moved_namesakes(a_data, b_data, h: int, pairs) -> list:
+    """같은 이름이 여럿인 열 가운데 다른 자리와 짝지은 것 — 'n번째 같은 이름' 이라 옆 열로 밀렸을 수 있다."""
+    names = [[name_text(v) for v in d[h]] for d in (a_data, b_data)]
+    return [t for t in pairs if None not in t and t[0] != t[1]
+            and any(c < len(n) and n.count(n[c]) > 1 for c, n in zip(t, names))]
+
+
+def _namesakes_differ(base, side, h: int, pairs) -> bool:
+    """3파일용 — 자리를 옮겨 짝지은 같은 이름의 열이 값으로는 같은 열로 보이지 않나. 자동 병합이 다른 열에 쓰게 된다."""
+    moved = _moved_namesakes(base, side, h, pairs)
+    if not moved:
+        return False
+    joined = _joined_rows(base[h + 1:], side[h + 1:], [t for t in pairs if None not in t and t not in moved] or moved, 300)
+    if joined is None:
+        return True
+    fits = [_agreement(*(_column(rows, c) for rows, c in zip(joined, t))) for t in moved]
+    return any(f is not None and f < 0.5 for f in fits)
+
+
+def _placed_better(a_data, b_data, h: int, pairs) -> bool:
+    """같은 이름이 여럿이라 'n번째 같은 이름' 짝이 옆 열로 밀렸나 — 그런 열이 있고, 맞춘 행의 다른 칸 수가 자리끼리일
+    때 더 적으면 참이다(열 하나의 이름만 바꾼 두 줄 머리글)."""
+    if not _moved_namesakes(a_data, b_data, h, pairs):
+        return False
+    joined = _joined_rows(a_data[h + 1:], b_data[h + 1:], [t for t in pairs if t[0] == t[1]] or [(0, 0)], 300)
+    if joined is None:
+        return False
+    empty = [""] * len(joined[0])
+
+    def cost(cols):
+        xs, ys = ([empty if c is None else _column(rows, c) for c in side] for rows, side in zip(joined, zip(*cols)))
+        return sum(1 for x, y in zip(xs, ys) for p, q in zip(x, y) if p != q)
+    return cost(_places(a_data, b_data)) < cost(pairs)
+
+
+def _places(a_data, b_data) -> list:
+    """자리끼리 맞춘 열 짝."""
+    wa, wb = (_last_value_col(d, 0) + 1 for d in (a_data, b_data))
     return [(c if c < wa else None, c if c < wb else None) for c in range(max(wa, wb))]
 
 
@@ -269,12 +335,15 @@ def auto_key(a_data, b_data):
         pairs = match_columns(a_data, b_data, h)
         if pairs and _one_sided(pairs):
             pairs = _same_places(a_data, b_data, h, pairs) or pairs
+        if pairs and _placed_better(a_data, b_data, h, pairs):
+            pairs = _places(a_data, b_data)
         firsts = _Sheet(a_data).first_col(h), _Sheet(b_data).first_col(h)
         if pairs:
             c = _key_pair(pairs, firsts)
         else:
             c = firsts[0] if firsts[0] == firsts[1] else None
-        if c is not None and (not pairs or usable_col_meta(pairs, c)):
+        if (c is not None and (not pairs or usable_col_meta(pairs, c))
+                and (_moved(pairs) or not _above_shifted(a_data, b_data, h))):
             return h, c, pairs
     elif len(a_data) > 1 and len(b_data) > 1:
         found = _pairs_by_own_headers(a_data, b_data)
@@ -290,11 +359,17 @@ def auto_key3(left, base, right):
     if not h:
         return 0, 0
     first = _Sheet(base).first_col(h)
+    pairs = match_columns3(left, base, right, h) if len(here) == 3 else None
+    if (not any(_moved([(t[1], t[i]) for t in pairs or ()]) for i in (0, 2))
+            and any(_above_shifted(base, d, h) for d in here)):
+        return 0, 0
     if len(here) == 3:
-        pairs = match_columns3(left, base, right, h)
         if pairs:
-            if any(_one_sided([(t[1], t[i]) for t in pairs if (t[1], t[i]) != (None, None)]) for i in (0, 2)):
-                return 0, 0                   # 이름이 바뀐 열일 수 있다 — 예전 그대로 위치로 맞추고 자동 병합을 막는다
+            for i, d in ((0, left), (2, right)):
+                two = [(t[1], t[i]) for t in pairs if (t[1], t[i]) != (None, None)]
+                # 이름이 바뀐 열이거나 같은 이름끼리 밀린 열일 수 있다 — 예전 그대로 위치로 맞추고 자동 병합을 막는다
+                if _one_sided(two) or _namesakes_differ(base, d, h, two):
+                    return 0, 0
             c = _key_pair([(b, l, r) for l, b, r in pairs],
                           [_Sheet(d).first_col(h) for d in (base, left, right)])
             return (h, pairs[c][1]) if c is not None and usable_col_meta3(pairs, c) else (0, 0)

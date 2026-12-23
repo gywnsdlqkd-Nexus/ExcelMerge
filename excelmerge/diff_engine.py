@@ -1,5 +1,6 @@
 """diff 엔진 — 키 열 기반/행 순서 기반 비교 (excel_diff_merge.py에서 분리)."""
 from collections import Counter
+from itertools import zip_longest
 
 from .constants import STATUS_SAME, STATUS_ADDED, STATUS_MODIFIED, ErrorText
 
@@ -185,7 +186,8 @@ def match_columns(a_data: list, b_data: list, key_row: int = 0,
     이름으로 맞추지 않는 경우(그대로 위치 기준):
       · 한쪽 파일이 비었거나 key_row 가 그 파일의 행 범위를 벗어난다.
       · 헤더에 빈 칸이 있다 — 이름이 없으면 맞출 수가 없다(꼬리의 빈 칸은 떼고 본다). 단 두 파일의
-        열 수가 다르면 아래 '병합된 머리글' 규칙으로 맞춘다.
+        열 수가 다르면 아래 '병합된 머리글' 규칙으로 맞추고, 2행 아래의 키 행에서 왼쪽만 똑같이 비었으면
+        (B열에서 시작하는 표) 그 열을 떼고 맞춘다(_pairs_past_blank_columns).
     이 판정은 **보수적**이다. 애매하면 지금 동작(위치 기준)을 유지한다.
 
     **병합된 머리글.** 두 단 머리글에서 '2024' 를 두 칸 병합하면 둘째 칸은 빈 칸으로 읽힌다. 위치로 맞추면
@@ -218,7 +220,8 @@ def match_columns(a_data: list, b_data: list, key_row: int = 0,
     found = _match_columns(a_data, b_data, key_row, unnamed_tail)
     pairs = found[0] if found else None
     if unnamed_tail:
-        return _shifted_by_content(a_data, b_data, key_row, pairs) or pairs
+        return (_shifted_by_content(a_data, b_data, key_row, pairs) or pairs
+                or _pairs_past_blank_columns(a_data, b_data, key_row))
     return pairs
 
 
@@ -338,6 +341,25 @@ def _match_columns(a_data, b_data, key_row, unnamed_tail, blanks3=False):
     return col_meta, fits is not False
 
 
+def _pairs_past_blank_columns(a_data, b_data, kr: int):
+    """제목 줄 아래의 두 표가 모두 같은 열(B열 · C열)에서 시작해 머리글 왼쪽만 빈 칸일 때 — 빈 열과 제목 줄을 떼고 이름으로
+    맞춘 열 짝. 밀린 열이 없으면 None(위치 그대로)."""
+    if not kr or kr < 0 or kr >= len(a_data) or kr >= len(b_data) or a_data[kr] == b_data[kr]:
+        return None
+    lead = [next((c for c, v in enumerate(d[kr]) if name_text(v)), 0) for d in (a_data, b_data)]
+    if not lead[0] or lead[0] != lead[1]:
+        return None
+    n = lead[0]
+    pairs = match_columns(*([r[n:] for r in d[kr - 1:]] for d in (a_data, b_data)), 1)
+    if not pairs or all(a == b for a, b in pairs if a is not None and b is not None):
+        return None
+    # 뗀 열과, 제목 줄에만 값이 있는 오른쪽 열도 화면에 남긴다
+    pairs = [(c, c) for c in range(n)] + [tuple(None if c is None else c + n for c in t) for t in pairs]
+    rest = (range(max(t[i] for t in pairs if t[i] is not None) + 1, _last_value_col(d, 0) + 1)
+            for i, d in enumerate((a_data, b_data)))
+    return pairs + list(zip_longest(*rest))
+
+
 class ContentPairs(list):
     """이름이 아니라 내용으로 맞춘 열 짝(_shifted_by_content) — 상태바 안내가 구분한다."""
 
@@ -411,6 +433,8 @@ def _shifted_by_content(a_data, b_data, key_row, pairs):
         return None                           # 맨 끝에 더한 것뿐이다
     at = {c + s: c for c, s in enumerate(shift)}
     out = ContentPairs((at.get(c), c) if wa < wb else (c, at.get(c)) for c in range(n + more))
+    if trusted and any(None not in t and (t[0] < na) != (t[1] < nb) for t in out):
+        return None                           # 이름 있는 열을 이름 없는 열과 짝지었다 — 머리글을 믿는다
     return None if any(t not in out for t in trusted) else out
 
 

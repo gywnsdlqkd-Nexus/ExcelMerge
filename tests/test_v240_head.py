@@ -126,6 +126,100 @@ def test_two_line_headers_keep_each_group_together():
     assert [t[:2] for t in match_columns3(b, a, a, 3) if t[1] is not None] == [(0, 0), (2, 1), (3, 2), (4, 3), (5, 4)]
 
 
+# ── 검토에서 찾은 표 ─────────────────────────────────────────────────────────
+
+LEGEND = [["Übersicht"], ["rot", "gesperrt"], ["grün", "fertig"], ["blau", "neu"], []]
+
+
+def test_a_list_above_a_second_table_is_still_matched_by_key():
+    """한 열짜리 목록 아래에 다른 표가 있다 — 그 표의 머리글을 키 행으로 쓰면 목록의 행이 자리끼리 맞춰졌다."""
+    below = [[], ["Table 2"], ["Code", "Label", "Factor"], ["1", "a", "0.5"], ["2", "b", "0.7"], ["3", "c", "0.9"]]
+    parts = [["P-72016"], ["P-9492"], ["P-54647"], ["P-90919"], ["P-1254"]]
+    a, b = parts + below, [parts[0], ["P-11111"], *parts[1:4]] + below
+    assert _key(a, b)[:2] == (0, 0) and _key3(b, a, a) == (0, 0)
+    assert _key(a, a[:4] + [["P-1255"]] + a[5:])[0] == 7                         # 행이 밀리지 않으면 찾는다
+
+
+def test_a_wide_table_without_a_header_is_not_taken_for_title_lines():
+    a = [["Stock"], ["1", "Seoul", "x", "4", "K1"], ["2", "Busan", "y", "5", "K2"], ["3", "Jeju", "z", "6", "K3"], [],
+         ["Table 2"], ["Code", "Label", "Factor"], ["1", "a", "0.5"], ["2", "b", "0.7"]]
+    assert _key(a, a)[:2] == (0, 0)
+
+
+def test_a_legend_between_the_title_and_the_table_is_not_the_header():
+    table = [["Nr.", "Menge"]] + [[str(i), str(i * 7 % 11)] for i in range(1, 25)]
+    assert _key(LEGEND + table, LEGEND + table)[0] == 5
+    assert _key(LEGEND + table[1:], LEGEND + table[1:])[0] == 0
+
+
+def test_the_first_row_below_a_header_with_a_side_block_is_not_the_header():
+    """머리글 오른쪽에 번호 매긴 값 목록이 붙어 머리글로 정하지 못하는 표 — 그다음 행을 머리글로 골랐다."""
+    a = [["", "Item level"], [], ["", "Name", "Info", "Desc", "Type", "Range", "", "1", "ItemType"],
+         ["", "UniqueID", "Serial", "", "", "", "", "No.", "List", "Note"],
+         ["", "ItemType", "Kind", "Kind of item (1 = blade)", "int", "0~9", "", "101", "Blade", "-"],
+         ["", "Level", "Step", "Step of the item", "int", "0~5", "", "102", "Shield", "-"]]
+    assert _key(a, a)[0] == 0
+
+
+def test_a_named_column_is_not_matched_by_content_with_an_unnamed_one():
+    """1행이 머리글이고 아래의 다른 표가 이름 없는 열까지 쓴다 — 삭제된 열이 그 이름 없는 열과 짝지어졌다."""
+    small = [["Code", "Date"]] + [[f"P-{i * 37}", f"2026-01-{i + 1:02d}"] for i in range(20)]
+    wide = [[r[0], x, r[1], y] for r, x, y in zip(small, ["Unit", *["USD"] * 20], ["Owner", *["Kim", "Lee", "Kim", "Oh"] * 5])]
+    below = [[], ["T2"], ["Key", "Label", "Factor"], ["a", "x", "0.5"], ["b", "y", "0.7"], ["c", "z", "0.9"]]
+    a, b = wide + below, small + below
+    named = [(0, 0), (1, None), (2, 1), (3, None)]
+    assert match_columns(a, b, 0)[:4] == named and _key(a, b) == (0, 0, match_columns(a, b, 0))
+
+
+def test_a_renamed_column_among_namesakes_keeps_its_place():
+    """두 줄 머리글에서 열 하나의 이름만 바꾸면 '2번째 같은 이름' 이 옆 묶음의 열로 밀렸다."""
+    a = [["売上"], [], ["", "2025", "", "2026", "", "2027"], ["品目", "数量", "区分", "数量", "区分", "数量"]]
+    a += [[f"品{i}", "0", "A", str(i * 3 + 20), str(i * 250 + 11), "0"] for i in range(8)]
+    b = [list(r) for r in a]
+    b[3][1] = "個数"
+    b[5][1] = b[9][1] = "4"
+    for x, y in ((a, b), (b, a)):
+        row, col, pairs = _key(x, y)
+        assert (row, col) == (3, 0) and all(m == n for m, n in pairs)
+
+
+@pytest.mark.parametrize("above", [[["", "Orders"], []], [["", "Orders"], ["", "Author", "Kim", "Date", "2026-01-02", "Rev", "3"], []]],
+                         ids=["title", "wide-author-line"])
+def test_a_table_at_column_b_is_matched_by_name_even_with_the_same_width(above):
+    """B열에서 시작하는 표 — 한 열을 넣고 다른 열을 지워 폭이 같거나 작성자 줄이 표보다 넓으면 위치로 맞춰졌다."""
+    h = len(above)
+    table = [[*r, x] for r, x in zip(ORDERS, ["Memo", "a", "b", "c", "d", "e"])]
+    a = above + _pad(table)
+    b = above + _pad([[r[0], x, *r[1:4]] for r, x in zip(table, ["Region", "EU", "AS", "EU", "SA", "EU"])])
+    row, col, pairs = _key(a, b)
+    assert (row, col) == (h, 1)
+    want = {(n, n) for n in ORDERS[0]}
+    named = [t for t in pairs if None not in t and max(t) < 6]
+    assert _named(a, h, a, b, named) >= want and all(a[h][x] == b[h][y] for x, y in named)
+    assert match_columns(a, b, h) == pairs                                       # 사용자가 고른 키 행도 같다
+    used = {c for r in a for c, v in enumerate(r) if v}
+    assert used <= {x for x, _y in pairs} and len(pairs) == len(set(pairs)), "제목 줄에만 값이 있는 열도 비교에 남는다"
+    renamed = [list(r) for r in a]
+    renamed[h][3] = "Pieces"
+    assert _key(a, renamed)[2] is None                                           # 밀린 열이 없으면 위치 그대로
+
+
+def test_three_files_do_not_trust_a_deleted_column_among_namesakes():
+    """같은 이름의 열 가운데 하나를 지우면 남은 열이 옆 열과 짝지어져 자동 병합이 다른 열에 썼다."""
+    base = [["", "Report"], ["", "", "2024", "", "2025", "", "2026"], ["", "ID", "Qty", "Cost", "Qty", "Cost", "Qty"]]
+    base += [["", str(i), str(i * 7), str(i * 90), f"note {i}", "0", "0"] for i in range(1, 9)]
+    side = [[v for c, v in enumerate(r) if c != 4] for r in base]
+    assert _key3(base, base, side) == (0, 0)
+    assert _key3(base, base, base) == (2, 1)
+
+
+def test_a_swapped_column_below_an_equal_author_line_is_not_merged_automatically():
+    from excelmerge.diff3_engine import unnamed_tail_differs
+    base = [["Report"], ["Author", "Kim", "Date", "2026-01-01"], []] + ORDERS
+    side = base[:3] + [[r[0], r[2], x, r[3]] for r, x in zip(ORDERS, ["Region", "EU", "AS", "EU", "SA", "EU"])]
+    assert unnamed_tail_differs(base, side, 0) and not unnamed_tail_differs(base, base, 0)
+
+
 # ── 머리글을 알아볼 수 없는 표 ────────────────────────────────────────────────
 
 LIST = [["Stock list"]] + [[f"P{i}", f"Item {i}", str(i * 7 % 13), str(1000 + i * 37)] for i in range(12)]
