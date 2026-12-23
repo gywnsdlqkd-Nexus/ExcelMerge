@@ -1149,8 +1149,14 @@ class FreezeController(QObject):
         sel = self.host.selectionModel().selection()
         if not len(sel):
             return
-        inside = all(rng.bottom() < self._n_rows for rng in sel)
-        self._shown_row = min(rng.top() for rng in sel) if inside else None
+        if all(rng.bottom() < self._n_rows for rng in sel):
+            row = min(rng.top() for rng in sel)
+            y = self.top.rowViewportPosition(row)
+            if 0 <= y and y + self.top.rowHeight(row) <= self.top.viewport().height():
+                return                   # 이미 보인다 — 클릭한 줄이 마우스 밑에서 움직이면 옆 줄까지 선택된다
+            self._shown_row = row
+        else:
+            self._shown_row = None
         self.frozen_px()
         self._sync_scroll()
 

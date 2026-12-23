@@ -159,7 +159,11 @@ def test_a_change_in_a_folded_title_row_is_shown(win, tmp_path, files):
         assert _band_rows(v) == folded
     v.find_edit.setText("Note 3")
     v._goto_find(+1)
-    assert all(3 in rows for rows in _band_rows(v))
+    shown = _band_rows(v)
+    assert all(3 in rows for rows in shown)
+    for r in shown[0]:
+        _pick(v._nav_tables()[0], [(r, 0)])
+        assert _band_rows(v) == shown, "보이는 줄을 클릭하면 띠는 움직이지 않는다"
     QTest.keyClick(v._nav_tables()[0], Qt.Key_Down, Qt.ControlModifier)
     assert _band_rows(v) == folded, "한 패널에서 방향키로 나가도 두 패널이 함께 돌아온다"
 
