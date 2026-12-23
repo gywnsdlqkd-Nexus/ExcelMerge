@@ -2757,7 +2757,8 @@ class DiffView(QWidget, ChangeNav):
         병합 준비/저장/취소 후 해당 셀이 여전히 선택된 것처럼 보이던 문제 방지.
         서 있던 칸은 기억해 다음/이전 변경이 거기서 이어 간다."""
         self._keep_nav_pos()
-        for tbl in (self.panel_a.table, self.panel_b.table):
+        for p in (self.panel_a, self.panel_b):
+            tbl = p.table
             tbl._populating = True
             try:
                 tbl.clearSelection()
@@ -2766,6 +2767,7 @@ class DiffView(QWidget, ChangeNav):
                     sm.clearCurrentIndex()
             finally:
                 tbl._populating = False
+            p._refresh_cell_edit_from_selection()     # 고른 셀이 없으면 셀값란도 비운다(3파일과 같다)
 
     def _on_columns_exclude_set(self, cols: list, exclude: bool):
         """헤더 우클릭 → cols 일괄 제외/해제.

@@ -305,6 +305,24 @@ def test_the_first_step_after_comparing_is_the_first_change(win, tmp_path, three
     assert _key(v, "Alt+Down").startswith("변경 1/2") and _at(v) == (1, 1)
 
 
+@pytest.mark.parametrize("three", [False, True])
+def test_no_selected_cell_means_an_empty_value_box(win, tmp_path, three):
+    """새로고침 · 시트 전환 · 키 변경 · 열 제외 뒤에는 고른 셀이 없다 — 앞 표의 값이 셀값란에 남지 않는다."""
+    a = {"Enero": _lager(), "Febrero": _lager()}
+    b = {n: _with_edits(r, SPOTS) for n, r in a.items()}
+    v = _open3(win, tmp_path, b, a, a) if three else _open(win, tmp_path, a, b)
+    t = _tables(v)[0]
+    for act in (v._run_refresh, lambda: v.sheet_tabs.setCurrentIndex(1), lambda: v._on_key_col_changed(-1),
+                lambda: t.columns_exclude_set.emit([3], True)):
+        _key(v, "Alt+Down")
+        assert all(p.cell_edit.toPlainText() for p in v.panels.values())
+        v.status.clearMessage()
+        act()
+        assert _wait(lambda: v.status.currentMessage().startswith(("비교 완료", "키: ", "비교 제외 열")))
+        assert not any(x.selectionModel().hasSelection() for x in _tables(v))
+        assert [p.cell_edit.toPlainText() for p in v.panels.values()] == [""] * len(v.panels)
+
+
 def test_arrow_keys_start_at_a_visible_cell(win, tmp_path):
     a = _lager()
     v = _open(win, tmp_path, a, _with_edits(a, SPOTS))
