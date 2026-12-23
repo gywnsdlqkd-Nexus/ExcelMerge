@@ -10,6 +10,7 @@ xlsx_writer 는 <c> 좌표와 수식 본문만 당겼다. 그래서 7행을 지�
   · 고칠 것이 없는 부품은 다시 쓰지 않는다(None). 모르는 모양은 건드리지 않는다.
 """
 import bisect
+import html
 import io
 import posixpath
 import re
@@ -989,6 +990,52 @@ def header_refs(tables) -> set:
     return {ref for _rid, _part, root in tables for ref, _letter, _col in _header_cells(root)}
 
 
+def _total_cells(root) -> list:
+    """표의 요약 행 칸 → [(좌표, 열 문자, tableColumn)]. 요약 행이 없는 표면 [](꺼 둔 요약 행의 속성은 그대로 둔다)."""
+    if not int(root.get("totalsRowCount") or 0):
+        return []
+    c1, _r1, _c2, r2 = _parse_area(root.get("ref"))
+    first = column_index_from_string(c1)
+    letters = ((get_column_letter(first + i), col) for i, col in enumerate(root.iter(_q("tableColumn"))))
+    return [(f"{letter}{r2}", letter, col) for letter, col in letters]
+
+
+def total_refs(tables) -> set:
+    """표 요약 행 칸의 좌표들 — 쓴 글자를 표의 속성과 맞춰야 한다(_sync_totals)."""
+    return {ref for _rid, _part, root in tables for ref, _letter, _col in _total_cells(root)}
+
+
+def _sync_totals(root, written, del_cols, dele) -> bool:
+    """덮어쓴 요약 행 칸에 맞춰 표의 요약 속성을 고친다 → 바뀌었나.
+
+    totalsRowLabel 이 칸 글자와 다르면 Excel 이 파일 복구를 요구한다. 글자를 쓴 칸은 같은 글자로 두고, 비우거나
+    숫자 · 날짜 등을 쓴 칸은 속성을 지운다. 값으로 바뀐 칸에는 요약 함수와 수식도 남기지 않는다.
+    written = {쓴 좌표: 글자, 비웠으면 "", 글자가 아니면 None}.
+    """
+    cells = _total_cells(root)
+    if dele and cells and _parse_area(root.get("ref"))[3] in dele:
+        return False                              # 요약 행이 지워진다 — _table_part 가 속성을 모두 지운다
+    changed = False
+    for ref, letter, col in cells:
+        if ref not in written and letter not in del_cols:
+            continue
+        before = etree.tostring(col)
+        for k in ("totalsRowLabel", "totalsRowFunction"):
+            col.attrib.pop(k, None)
+        for el in col.findall(_q("totalsRowFormula")):
+            col.remove(el)
+        text = None if letter in del_cols else written[ref]
+        if text:
+            col.set("totalsRowLabel", _xstring(text))
+        changed |= etree.tostring(col) != before
+    return changed
+
+
+def _xstring(text) -> str:
+    """속성에 적을 글자 — 줄바꿈 · 탭은 _x000a_ 꼴로(그대로 쓰면 읽을 때 빈칸이 된다)."""
+    return re.sub(r"[\x00-\x1f]", lambda m: f"_x{ord(m.group(0)):04x}_", text)
+
+
 def _col_name(text) -> str:
     """tableColumn 의 name 속성 → 보이는 글자(_x000a_ 는 줄바꿈)."""
     return re.sub(r"_x([0-9A-Fa-f]{4})_", lambda m: chr(int(m.group(1), 16)), text or "")
@@ -1028,7 +1075,7 @@ def _rename_headers(root, patches, del_cols, dele) -> dict:
         if why:
             _refuse(root, f"의 머리글 셀 {ref}('{old}')을(를) {why}\n"
                           "해당 셀을 병합 준비에서 제외한 후 다시 저장하세요.")
-        col.set("name", re.sub(r"[\x00-\x1f]", lambda m: f"_x{ord(m.group(0)):04x}_", new))
+        col.set("name", _xstring(new))
         renamed[old] = new
     return renamed
 
@@ -1140,8 +1187,9 @@ def _table_part(root, dele, added=(), merges=(), filled=lambda area: False):
     return True, False, end - hi
 
 
-def edit_tables(zin, tables, sheet_xml: bytes, deleted, added, merges, patches, del_cols):
-    """고친 시트의 표들을 이번 저장(행 삭제 · 새 행 · 머리글 덮어쓰기 · 열 비우기)에 맞춘다.
+def edit_tables(zin, tables, sheet_xml: bytes, deleted, added, merges, patches, del_cols, totals=None):
+    """고친 시트의 표들을 이번 저장(행 삭제 · 새 행 · 머리글 · 요약 행 덮어쓰기 · 열 비우기)에 맞춘다.
+    totals 는 요약 행에 쓴 글자들이다(_sync_totals 의 written).
 
     → ({부품: 새 바이트}, 뺄 부품 집합, 고친 시트 XML 또는 None, 표 이름 바꿀 거리, 이름 정의 바꿀 거리).
     표 이름 바꿀 거리는 {표 이름: None(표가 없어짐) 또는 {옛 열 이름: 새 이름}} — rename_table_refs 가 쓴다.
@@ -1152,6 +1200,7 @@ def edit_tables(zin, tables, sheet_xml: bytes, deleted, added, merges, patches, 
     replaced, dropped, dead, refs, defined, areas = {}, set(), set(), {}, {}, []
     for rid, part, root in tables:
         cols = _rename_headers(root, patches, del_cols, dele)
+        summed = _sync_totals(root, totals or {}, del_cols, dele)
         labels = {n for n in (root.get("displayName"), root.get("name")) if n}
         try:
             changed, gone, grew = _table_part(root, dele, added, merges,
@@ -1172,7 +1221,7 @@ def edit_tables(zin, tables, sheet_xml: bytes, deleted, added, merges, patches, 
         if gone:
             dead.add(rid)
             refs.update((n, None) for n in labels)
-        elif changed or cols:
+        elif changed or cols or summed:
             replaced[part] = etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True)
         if not gone and not grew:
             continue
@@ -1282,6 +1331,86 @@ class TableRefs:
                 el.text = new
                 changed = True
         return etree.tostring(root, xml_declaration=True, encoding="UTF-8", standalone=True) if changed else None
+
+
+# ── 옮기지 못하는 범위 ───────────────────────────────────────────────────────
+
+_RANGE_TEXT = re.compile(rb"<(?:[\w.-]+:)?(f|sqref)(?:\s[^<>]*)?>([^<]+)</")
+_SPARK_GROUP = re.compile(rb"<((?:[\w.-]+:)?)sparklineGroup[\s>].*?</\1sparklineGroup\s*>", re.S)
+_SPARK = re.compile(rb"<((?:[\w.-]+:)?)sparkline[\s>].*?</\1sparkline\s*>", re.S)
+
+
+def _moves(data: bytes, deleted, self_sheet, sheets) -> bool:
+    """조각 안의 범위(c:f · xm:f …) 가운데 self_sheet 의 행 삭제로 달라져야 하는 것이 있나."""
+    from . import xlsx_writer as xw
+    for tag, raw in _RANGE_TEXT.findall(data):
+        text = html.unescape(raw.decode("utf-8", "replace"))
+        if tag == b"f" and xw._rewrite_formula_rows(text, deleted, self_sheet, False, sheets) != text:
+            return True
+    return False
+
+
+def unmoved_sparklines(data: bytes, part, deleted, self_sheet, sheets, own: bool) -> set:
+    """시트 하나의 스파크라인 중 행 삭제에 맞춰 옮겨지지 않는 것 {("sparkline", 부품, 자리)}.
+    own=True 면 행을 지운 그 시트라 스파크라인이 놓인 칸도 본다."""
+    out, dele = set(), Deleted(deleted)
+    for group in _SPARK_GROUP.finditer(data, max(data.find(b"sparklineGroups"), 0)):
+        items = list(_SPARK.finditer(group.group(0)))
+        head = group.group(0)[:items[0].start()] if items else b""
+        axis = _moves(head, deleted, self_sheet, sheets)          # 날짜 축의 범위
+        for m in items:
+            at = next((raw.decode("utf-8", "replace") for tag, raw in _RANGE_TEXT.findall(m.group(0))
+                       if tag == b"sqref"), "")
+            if axis or _moves(m.group(0), deleted, self_sheet, sheets) \
+                    or (own and shift_sqref(at, dele) != " ".join(at.split())):
+                out.add(("sparkline", part, at))
+    return out
+
+
+def unmoved_ranges(zin, replaced, dropped, deleted, self_sheet, sheets) -> set:
+    """행 삭제에 맞춰 범위가 옮겨지지 않는 차트와 피벗 테이블 원본 {("chart" | "pivot", 부품)}.
+
+    차트는 어느 시트(차트 시트 포함)에 있든 본다. 이름이나 표를 원본으로 쓰는 것은 그 이름 · 표가 함께
+    옮겨지므로 넣지 않는다. 이번 삭제로 도형째 없어지는 차트도 뺀다."""
+    names, dele, out = set(zin.namelist()), Deleted(deleted), set()
+    for rels in sorted(n for n in names if n.endswith(".rels")):
+        folder, _s, base = rels.rpartition("_rels/")
+        owner = folder + base[:-5]
+        if owner not in names or owner in dropped:
+            continue
+        for rid, kind, part in _rels_of(zin, owner, names)[1]:
+            if part in dropped:
+                continue
+            try:
+                if kind in ("chart", "chartEx"):
+                    if owner in replaced and f'"{rid}"'.encode() not in replaced[owner]:
+                        continue
+                    hit = _moves(zin.read(part), deleted, self_sheet, sheets)
+                elif kind == "pivotCacheDefinition":
+                    hit = _pivot_source_moves(zin.read(part), dele, self_sheet)
+                else:
+                    continue
+            except Exception:
+                log.warning("참조 범위를 읽지 못했습니다: %s", part, exc_info=True)
+                continue
+            if hit:
+                out.add(("chart" if kind != "pivotCacheDefinition" else "pivot", part))
+    return out
+
+
+def _pivot_source_moves(data: bytes, dele, self_sheet) -> bool:
+    """피벗 캐시의 원본이 이 시트의 범위이고 행 삭제로 달라져야 하나. 원본은 맨 앞에 있어 거기까지만 읽는다."""
+    for _ev, el in etree.iterparse(io.BytesIO(data), events=("end",)):
+        name = _local(el)
+        if name in ("worksheetSource", "rangeSet"):
+            ref = el.get("ref")
+            if (ref and not el.get("name") and el.get(f"{{{_REL}}}id") is None
+                    and (el.get("sheet") or "").casefold() == self_sheet.casefold()
+                    and shift_sqref(ref, dele) != ref):
+                return True
+        elif name == "cacheSource":
+            break
+    return False
 
 
 # ── 시트에 딸린 부품 전부 ────────────────────────────────────────────────────

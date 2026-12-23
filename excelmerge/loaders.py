@@ -1168,38 +1168,58 @@ def load_formula_flags_any(path: str, sheet_name=None) -> set:
                 return set()
     except Exception:
         return set()
+    # 행 경계로 끊어 읽고 <f 가 없는 토막은 건너뛴다. 시트 전체를 한 번에 훑으면 수식이 없는 큰 시트에서 정규식이
+    # 0.2초 넘게 실행권을 쥐어 화면이 멈춘다(3파일은 자동 병합을 준비하자마자 뒤 스레드에서 읽는다).
     flags = set()
-    for m in _FORMULA_CELL_RE.finditer(data):
-        row0 = int(m.group(2)) - 1
-        col0 = _col_letters_to_idx(m.group(1))
-        if row0 >= 0 and col0 >= 0:
-            flags.add((row0, col0))
+    pos, size = 0, len(data)
+    while pos < size:
+        end = data.find(b"</row>", pos + (1 << 19))
+        end = size if end < 0 else end
+        if data.find(b"<f", pos, end) >= 0:
+            for m in _FORMULA_CELL_RE.finditer(data, pos, end):
+                row0 = int(m.group(2)) - 1
+                col0 = _col_letters_to_idx(m.group(1))
+                if row0 >= 0 and col0 >= 0:
+                    flags.add((row0, col0))
+        pos = end
     return flags
 
 
-# 결과가 저장되지 않은 수식 — 비교를 읽을 때(백그라운드) 채우고 화면 · 저장 확인이 다시 쓴다.
+# 결과가 저장되지 않은 수식과 배열 수식의 범위 — 비교를 읽을 때(백그라운드) 채우고 화면 · 저장 확인이 다시 쓴다.
 _UNCACHED_MAX = 32
-_uncached_cache: "OrderedDict[tuple, dict]" = OrderedDict()
+_uncached_cache: "OrderedDict[tuple, tuple]" = OrderedDict()
 
 
 def uncached_formulas(path: str, sheet_name=None, *, scan: bool = True) -> dict:
     """계산 결과가 저장되지 않은 수식 칸 {(행0, 열0): 수식} (cell_scan.uncached_formulas). 없거나 못 읽으면 {}.
     값으로는 빈 셀로 보인다. scan=False 면 이미 읽어 둔 것만 본다(화면 스레드용)."""
+    return _scanned_formulas(path, sheet_name, scan)[0]
+
+
+def array_ranges(path: str, sheet_name=None, *, scan: bool = True) -> list:
+    """여러 칸을 채우는 배열 수식의 범위(cell_scan.array_ranges). 없거나 못 읽으면 []. scan 은 위와 같다."""
+    return _scanned_formulas(path, sheet_name, scan)[1]
+
+
+def _scanned_formulas(path: str, sheet_name, scan: bool) -> tuple:
+    """(결과가 저장되지 않은 수식, 배열 수식의 범위) — 시트 XML 은 한 번만 푼다."""
     if not path or os.path.splitext(path)[1].lower() not in _EXCEL_EXTS:
-        return {}
+        return {}, []
     key = _values_cache_key(path, sheet_name)
     with _values_cache_lock:
         if key in _uncached_cache:
             _uncached_cache.move_to_end(key)
             return _uncached_cache[key]
     if not scan:
-        return {}
+        return {}, []
+    uncached, arrays = {}, []
     try:
-        data = _sheet_xml(path, sheet_name)
-        found = cell_scan.uncached_formulas(data) if data else {}
+        data = _sheet_xml(path, sheet_name) or b""
+        arrays = cell_scan.array_ranges(data)
+        uncached = cell_scan.uncached_formulas(data)
     except Exception:
         log.warning("결과가 없는 수식을 찾지 못했습니다: %s", path, exc_info=True)
-        found = {}
+    found = (uncached, arrays)
     with _values_cache_lock:
         _uncached_cache[key] = found
         while len(_uncached_cache) > _UNCACHED_MAX:

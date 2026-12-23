@@ -5,6 +5,8 @@
   여기서 사용자에게 묻고, '예' 면 같은 저장을 allow_ref_breaks=True 로 다시 시작한다.
   (워커 스레드는 창을 띄울 수 없다 — 그래서 '멈추고 묻고 다시' 의 순서다. 파일은 그 사이
   한 번도 바뀌지 않는다: 임시 파일에서 멈춘다.)
+· 행 삭제에 맞춰 범위를 옮기지 못하는 차트 · 피벗 테이블 원본 · 스파크라인, 배열 수식이 다시 계산해 사라질
+  병합 값도 같은 신호(SaveRisks)로 와서 **한 창에** 모아 묻는다.
 · 통합문서에 수식이 있으면 저장 완료 안내에 '열 때 다시 계산된다' 를 붙인다(저장이
   workbook.xml 에 fullCalcOnLoad 를 둔다 — 그 전까지 파일의 수식 결과 캐시는 옛 값이다). Excel 이 이미
   수동 계산이면 따르지 않으므로 F9 도 함께 알린다.
@@ -47,19 +49,59 @@ def _example(b) -> str:
     return f"{where} {b.get('formula') or ''}".strip()
 
 
+def _examples(names) -> str:
+    return ", ".join(names[:_EXAMPLES]) + (" …" if len(names) > _EXAMPLES else "")
+
+
+def _unmoved_names(unmoved) -> str:
+    """'차트 1개, 피벗 테이블 원본 2개' — unmoved = {(종류, 부품, …)}."""
+    kinds = [u[0] for u in unmoved]
+    return ", ".join(f"{name} {kinds.count(kind):,}개" for kind, name in (
+        ("chart", "차트"), ("pivot", "피벗 테이블 원본"), ("sparkline", "스파크라인")) if kind in kinds)
+
+
 def ref_breaks_text(breaks) -> str:
-    ex = ", ".join(_example(b) for b in breaks[:_EXAMPLES])
-    more = " …" if len(breaks) > _EXAMPLES else ""
-    return (f"삭제되는 행을 참조하는 수식 {len(breaks)}개에 #REF! 오류가 발생합니다.\n"
-            f"예: {ex}{more}\n\n"
-            "위 수식을 참조하는 다른 수식에도 오류가 발생할 수 있습니다.\n"
-            "계속 저장하시겠습니까?")
+    """저장 전 질문의 본문 — 해당하는 것만 한 문단씩(breaks = xlsx_writer.SaveRisks)."""
+    parts = []
+    if breaks:
+        parts.append(f"삭제되는 행을 참조하는 수식 {len(breaks)}개에 #REF! 오류가 발생합니다.\n"
+                     f"예: {_examples([_example(b) for b in breaks])}\n"
+                     "위 수식을 참조하는 다른 수식에도 오류가 발생할 수 있습니다.")
+    unmoved, lost = getattr(breaks, "unmoved", ()), getattr(breaks, "lost", ())
+    if unmoved:
+        parts.append(f"삭제되는 행의 영향을 받는 {_unmoved_names(unmoved)}의 범위는 자동으로 조정되지 않습니다.\n"
+                     "저장한 파일에 다른 행의 데이터가 표시될 수 있으므로 Excel에서 범위를 확인하세요.")
+    if lost:
+        parts.append(f"배열 수식의 결과 셀 {len(lost):,}개는 Excel에서 다시 계산되어 병합한 값이 유지되지 않습니다.\n"
+                     f"예: {_examples(lost)}\n"
+                     "값을 유지하려면 배열 수식의 모든 셀을 함께 병합하세요.")
+    if getattr(breaks, "rest", 0):
+        parts.append(f"배열 수식 {breaks.heads:,}개는 첫 셀이 값으로 대체되어 "
+                     f"나머지 셀 {breaks.rest:,}개도 더 이상 계산되지 않습니다.")
+    if getattr(breaks, "formulas", 0):
+        parts.append(formulas_text(breaks.formulas))
+    return "\n\n".join([*parts, "계속 저장하시겠습니까?"])
+
+
+def formulas_text(n: int) -> str:
+    return f"수식 {n:,}개가 값으로 대체됩니다."
 
 
 def ask_ref_breaks(parent, breaks) -> bool:
-    ans = QMessageBox.question(parent, "수식 참조 오류", ref_breaks_text(breaks),
+    title = "저장 전 확인" if getattr(breaks, "unmoved", ()) or getattr(breaks, "lost", ()) else "수식 참조 오류"
+    ans = QMessageBox.question(parent, title, ref_breaks_text(breaks),
                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
     return ans == QMessageBox.Yes
+
+
+def unmoved_note(worker) -> str:
+    """저장 완료 안내에 붙일 문단 — 범위를 옮기지 못한 차트 등이 있었으면 다시 알린다."""
+    try:
+        unmoved = getattr(worker, "unmoved", None)
+    except RuntimeError:
+        unmoved = None
+    return (f"\n\n{_unmoved_names(unmoved)}의 범위는 조정되지 않았습니다. Excel에서 범위를 확인하세요."
+            if unmoved else "")
 
 
 def _wait(worker):
@@ -83,11 +125,12 @@ def uncached_text(cells) -> str:
             "빈 셀로 저장하시겠습니까?")
 
 
-def confirm_uncached(view, cells) -> bool:
-    """결과가 없는 수식이 빈 셀로 저장되기 전에 묻는다. 가져올 것 중에 없으면 묻지 않고 True."""
+def confirm_uncached(view, cells, note: str = "") -> bool:
+    """결과가 없는 수식이 빈 셀로 저장되기 전에 묻는다. 가져올 것 중에 없으면 묻지 않고 True.
+    note 는 같은 창에 함께 알릴 문장이다."""
     if not cells:
         return True
-    ans = QMessageBox.question(view, "계산 결과가 없는 수식", uncached_text(cells),
+    ans = QMessageBox.question(view, "계산 결과가 없는 수식", (note and note + "\n\n") + uncached_text(cells),
                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
     if ans == QMessageBox.Yes:
         return True
@@ -110,11 +153,15 @@ def uncached_sources(sheets, layout, paths: dict) -> list:
     return out
 
 
-_DECLINED = "저장이 취소되었습니다. 수식 참조 오류가 발생하는 행 삭제가 포함되어 있습니다."
+def _declined(breaks) -> str:
+    return "저장이 취소되었습니다. " + (
+        "수식 참조 오류가 발생하는 행 삭제가 포함되어 있습니다." if breaks else
+        "행 삭제에 맞춰 조정되지 않는 범위가 있습니다." if getattr(breaks, "unmoved", ()) else
+        "배열 수식의 결과 셀이 포함되어 있습니다.")
 
 
 def on_two_way_ref_breaks(view, side, worker, breaks):
-    """2파일 저장이 #REF! 때문에 멈췄다 — 저장 상태를 풀고 묻는다."""
+    """2파일 저장이 물을 것(SaveRisks) 때문에 멈췄다 — 저장 상태를 풀고 묻는다."""
     _wait(worker)
     view._save_in_flight = False
     view._saving_staged = view._saving_ctx = view._saving_gen = None
@@ -125,30 +172,30 @@ def on_two_way_ref_breaks(view, side, worker, breaks):
     view._set_buttons_enabled(True)
     if view._closing:                        # 닫는 중 — 물을 화면이 없다. 쓰지 않는다.
         QMessageBox.warning(view, "저장 중단",
-                            _DECLINED + "\n\n" + ref_breaks_text(breaks).splitlines()[0])
+                            _declined(breaks) + "\n\n" + ref_breaks_text(breaks).splitlines()[0])
         return
     if ask_ref_breaks(view, breaks):
         view._save_staged(side, allow_ref_breaks=True)
         return
-    view.status.showMessage(_DECLINED)
+    view.status.showMessage(_declined(breaks))
     if getattr(view, "_compare_after_save", False):
         view._run_compare()                  # 저장 중에 미뤄 둔 비교
 
 
 def on_three_way_ref_breaks(view, role, worker, breaks):
-    """3파일 저장이 #REF! 때문에 멈췄다 — 저장 상태를 풀고 묻는다."""
+    """3파일 저장이 물을 것(SaveRisks) 때문에 멈췄다 — 저장 상태를 풀고 묻는다."""
     _wait(worker)
     view._save_in_flight = False
     view.status.end_progress(owner=view._save_owner)
     view._set_buttons_enabled(True)
     if view._closing:
         QMessageBox.warning(view, "저장 중단",
-                            _DECLINED + "\n\n" + ref_breaks_text(breaks).splitlines()[0])
+                            _declined(breaks) + "\n\n" + ref_breaks_text(breaks).splitlines()[0])
         return
     if ask_ref_breaks(view, breaks):
         # P4V '결과에 빠지는 변경' 질문은 이미 답했다 — 다시 묻지 않는다.
         view._save(role, allow_ref_breaks=True)
         return
-    view.status.showMessage(_DECLINED)
+    view.status.showMessage(_declined(breaks))
     if getattr(view, "_session_after_save", False):
         view._start_session()                # 저장 중에 미뤄 둔 다시 열기

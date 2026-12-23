@@ -7,15 +7,15 @@ import time
 from PyQt5.QtCore import QThread, pyqtSignal
 
 from .loaders import (
-    align_json_tables, load_values_any, load_formula_flags_any, uncached_formulas,
+    align_json_tables, array_ranges, load_values_any, load_formula_flags_any, uncached_formulas,
 )
 from .diff_engine import (
     compute_diff, count_changed_masked, count_dropped_key_rows, keep_mask,
     row_change_masks,
 )
 from .folder_compare import compare_folders, refine_modified
-from . import native_read
-from .xlsx_writer import (RefBreaksError, _is_file_locked, _promote_empty_cols_to_delete,
+from . import merge_notes, native_read
+from .xlsx_writer import (RefBreaksError, SaveRisks, _is_file_locked, _promote_empty_cols_to_delete,
                           _write_patches_to_file, replace_file)
 from . import native
 from .logutil import log
@@ -365,7 +365,8 @@ class FolderMergeWorker(QThread):
 class StagedMergeWorker(QThread):
     """staged(병합 준비) 셀을 파일에 기록.
 
-    행 삭제로 수식이 새로 #REF! 가 되면 쓰지 않고 ref_breaks([...]) 를 낸다(done·error 대신).
+    행 삭제로 수식이 새로 #REF! 가 되거나, 범위를 옮기지 못하는 차트 등이 있거나, 병합한 값이 배열 수식의 재계산으로
+    사라지면 쓰지 않고 ref_breaks(SaveRisks) 를 낸다(done·error 대신).
     화면이 사용자에게 물은 뒤 allow_ref_breaks=True 로 다시 저장한다. 끝나면 recalc 에
     '통합문서에 수식이 있어 Excel 이 열 때 다시 계산한다' 가 남는다.
 
@@ -400,6 +401,7 @@ class StagedMergeWorker(QThread):
         self.allow_ref_breaks = allow_ref_breaks
         self.recalc = False
         self.manual_calc = False     # 수식이 있는 그 통합문서가 수동 계산(calcMode="manual")이다
+        self.unmoved: set = set()    # 행 삭제에 맞춰 옮기지 못한 범위(SaveRisks.unmoved)
 
     def run(self):
         try:
@@ -412,12 +414,17 @@ class StagedMergeWorker(QThread):
                 for job in jobs:
                     plans += self._plan_sheet(*job)
                 allow = self.allow_ref_breaks
-                if not allow and len(jobs) > 1:
-                    breaks = self._collect_ref_breaks(plans)
-                    if breaks:
-                        raise RefBreaksError(breaks)
+                risks = SaveRisks() if allow else self._array_risks(jobs)
+                if not allow and (len(jobs) > 1 or risks.lost):
+                    self._collect_ref_breaks(plans, risks)
+                    if risks.must_ask():
+                        raise RefBreaksError(risks)
                     allow = True         # 모두 확인했다 — 쓰는 도중에 멈추지 않는다
-                total = self._write_plans(plans, allow)
+                try:
+                    total = self._write_plans(plans, allow)
+                except RefBreaksError as e:
+                    e.breaks.heads, e.breaks.rest = risks.heads, risks.rest
+                    raise
             finally:
                 for plan in plans:       # 쓰지 못한 계획의 집계도 닫는다(finish 는 한 번만 남는다)
                     if not plan[-1].finished:
@@ -475,10 +482,23 @@ class StagedMergeWorker(QThread):
         # 서식 소스 시트 — 다른 시트를 쓸 땐 그 시트(같은 이름)에서 가져온다
         return self.src_sheet_name if sheet_name == self.sheet_name else sheet_name
 
-    def _collect_ref_breaks(self, plans) -> list:
-        """행을 지우는 시트를 임시 파일에 미리 써 보고 새 #REF! 를 모은다(원본은 읽기만)."""
+    def _array_risks(self, jobs) -> SaveRisks:
+        """여러 칸을 채우는 배열 수식의 범위에 쓰는 칸 — 비교할 때 읽어 둔 범위를 쓴다(없으면 여기서 읽는다)."""
+        risks = SaveRisks()
+        for matrix, row_meta, staged, sheet, col_meta in jobs:
+            for direction, path in ((DIR_A2B, self.path_b), (DIR_B2A, self.path_a)):
+                arrays = array_ranges(path, sheet) if path else ()
+                if arrays:
+                    eff = merge_notes.array_effects(matrix, row_meta, col_meta, staged,
+                                                    merge_notes.layout2(direction), arrays)
+                    risks.lost += [merge_notes.cell_name(sheet, r, c) for r, c in eff.lost]
+                    risks.heads += eff.heads
+                    risks.rest += eff.rest
+        return risks
+
+    def _collect_ref_breaks(self, plans, risks) -> None:
+        """행을 지우는 시트를 임시 파일에 미리 써 보고 물을 것을 risks 에 모은다(원본은 읽기만)."""
         import tempfile
-        breaks: list = []
         for path, sheet, patches, inserts, deletes, del_cols, style_src, _n, scope in plans:
             if not deletes:
                 continue                 # #REF! 는 행 삭제에서만 생긴다
@@ -489,8 +509,8 @@ class StagedMergeWorker(QThread):
                     self.src_path, self._src_sheet(sheet), style_src,
                     out_path=os.path.join(td, os.path.basename(path)),
                     native_scope=scope, allow_ref_breaks=True, info=info)
-                breaks.extend(info.get("ref_breaks") or [])
-        return breaks
+                risks.extend(info.get("ref_breaks") or [])
+                risks.unmoved |= info.get("unmoved") or set()
 
     def _write_plans(self, plans, allow_ref_breaks) -> int:
         """계획들을 파일에 쓴다 → 준비한 칸 수 합.
@@ -536,6 +556,7 @@ class StagedMergeWorker(QThread):
             log.info(scope.finish())
         self.recalc = self.recalc or bool(winfo.get("recalc"))
         self.manual_calc = self.manual_calc or bool(winfo.get("manual_calc"))
+        self.unmoved |= winfo.get("unmoved") or set()
         # 저장 완료 안내는 **준비한 칸 수** — 화면의 '○개 셀 대기 중' 과
         # 같은 단위다. 예전엔 새 행·지운 행을 1 로 세서, 칸 40개를 준비한
         # 새 행 2개가 '2개 셀이 저장됐습니다' 로 나왔다.

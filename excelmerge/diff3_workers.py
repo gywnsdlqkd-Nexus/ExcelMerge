@@ -13,10 +13,11 @@ from PyQt5.QtCore import QThread, pyqtSignal
 from .colref import column_index_from_string
 from .diff3_engine import compute_diff3, conflict_masks, count_dropped3, renumbered_keys
 from .diff_engine import count_changed_masked, keep_mask, row_change_masks
-from .loaders import align_json_tables, load_formula_flags_any, load_values_any, uncached_formulas
+from .loaders import (align_json_tables, array_ranges, load_formula_flags_any, load_values_any,
+                      uncached_formulas)
 from .merge3_build import build_merge3_patches, deleted_rows3
-from .merge_notes import layout3, merge_effects, misplaced_new_rows
-from .xlsx_writer import (RefBreaksError, _is_file_locked, _promote_empty_cols_to_delete,
+from .merge_notes import array_effects, cell_name, layout3, merge_effects, misplaced_new_rows
+from .xlsx_writer import (RefBreaksError, SaveRisks, _is_file_locked, _promote_empty_cols_to_delete,
                           _write_patches_to_file, replace_file)
 from . import native, native_read
 from .logutil import log
@@ -160,8 +161,13 @@ class Formula3Worker(QThread):
         self.sheet_name = sheet_name
 
     def run(self):
-        self.done.emit({role: load_formula_flags_any(p, self.sheet_name)
-                        for role, p in self.paths.items()})
+        out = {role: set() for role in self.paths}
+        try:
+            for role, p in self.paths.items():
+                out[role] = load_formula_flags_any(p, self.sheet_name)
+        except Exception:                    # 저장이 이 결과를 기다릴 수 있다 — 읽지 못해도 꼭 알린다
+            log.warning("수식 위치를 읽지 못했습니다: %s", self.sheet_name, exc_info=True)
+        self.done.emit(out)
 
 
 def _count_filled(letters, matrix, col_meta) -> int:
@@ -187,13 +193,15 @@ def write_merge3(template: str, out_path: str, sheets: list, sources: dict, *,
     결과 파일과 바꾼다 — 중간에 실패하면 결과 파일은 그대로다.
 
     allow_ref_breaks=False 면 모든 시트를 쓴 뒤 행 삭제로 새로 #REF! 가 된 수식을 모아
-    RefBreaksError 로 알리고 결과 파일은 바꾸지 않는다(한 번에 묻도록 시트마다 멈추지 않는다).
-    info 를 주면 {"recalc", "manual_calc", "ref_breaks"} 를 채운다(_write_patches_to_file). "counts" 는 결과가
+    RefBreaksError 로 알리고 결과 파일은 바꾸지 않는다(한 번에 묻도록 시트마다 멈추지 않는다). 범위를 옮기지 못하는
+    차트 등과 배열 수식이 다시 계산할 칸도 같다(SaveRisks).
+    info 를 주면 {"recalc", "manual_calc", "ref_breaks", "unmoved"} 를 채운다(_write_patches_to_file). "counts" 는 결과가
     원본과 달라진 것의 합계(모든 시트) — 저장 완료 창이 이 숫자를 그대로 보인다.
     """
     info = {} if info is None else info
     counts = dict.fromkeys(("cells", "new_rows", "del_rows", "del_cols",
-                            "formulas", "blanks", "errors", "tail"), 0)
+                            "formulas", "blanks", "errors", "tail", "array_lost", "array_rest"), 0)
+    risks = SaveRisks()
     target = out_path
     if _is_file_locked(target):
         raise PermissionError(f"파일을 저장할 수 없습니다.\n{target}")
@@ -228,15 +236,22 @@ def write_merge3(template: str, out_path: str, sheets: list, sources: dict, *,
                                 load_formula_flags_any(template, name) if patches or insert_list else None,
                                 {tag: load_formula_flags_any(p, name) for tag, p in sources.items() if p}
                                 if insert_list else None)
+            arrays = array_effects(matrix, row_meta, col_meta, decisions, layout3(), array_ranges(template, name))
+            risks.lost += [cell_name(name, r, c) for r, c in arrays.lost]
+            risks.heads += arrays.heads
             for key, n in (("cells", len(patches)), ("new_rows", len(insert_list)),
                            ("del_rows", len(delete_rows)), ("del_cols", _count_filled(del_cols, matrix, col_meta)),
                            ("formulas", eff.formulas or 0), ("blanks", eff.blanks), ("errors", eff.errors),
+                           ("array_lost", len(arrays.lost)), ("array_rest", arrays.rest),
                            ("tail", misplaced_new_rows(
                                row_meta, {k: d for k, d in decisions.items() if k[0] in inserts},
                                layout3()))):
                 counts[key] += n
-        if info.get("ref_breaks") and not allow_ref_breaks:
-            raise RefBreaksError(info["ref_breaks"])
+        risks.extend(info.get("ref_breaks") or [])
+        risks.unmoved |= info.get("unmoved") or set()
+        risks.rest, risks.formulas = counts["array_rest"], counts["formulas"]
+        if risks.must_ask() and not allow_ref_breaks:
+            raise RefBreaksError(risks)
         replace_file(stage, target)
         info["counts"] = counts
     except Exception:
@@ -261,6 +276,7 @@ class Merge3Worker(QThread):
         self.allow_ref_breaks = allow_ref_breaks
         self.recalc = False
         self.manual_calc = False
+        self.unmoved = set()             # 행 삭제에 맞춰 옮기지 못한 범위(SaveRisks.unmoved)
         self.counts = None               # 결과에 실제로 들어간 것(write_merge3 의 counts)
 
     def run(self):
@@ -269,6 +285,7 @@ class Merge3Worker(QThread):
             n = write_merge3(*self.args, allow_ref_breaks=self.allow_ref_breaks, info=info)
             self.recalc = bool(info.get("recalc"))
             self.manual_calc = bool(info.get("manual_calc"))
+            self.unmoved = info.get("unmoved") or set()
             self.counts = info.get("counts")
             self.done.emit(n)
         except RefBreaksError as e:

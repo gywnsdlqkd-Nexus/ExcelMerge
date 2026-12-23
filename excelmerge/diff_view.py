@@ -23,7 +23,7 @@ from .diff_engine import (column_tags, count_changed_masked, keep_mask, match_co
                           match_key, name_text, usable_col_meta,
                           row_change_masks)
 from .loaders import (
-    SAVABLE_EXTS, list_sheet_names, clear_values_cache, json_section_note, text_decode_note,
+    SAVABLE_EXTS, array_ranges, list_sheet_names, clear_values_cache, json_section_note, text_decode_note,
     uncached_formulas, with_extra_keys,
 )
 from .panels import FilePanel
@@ -1968,10 +1968,11 @@ class DiffView(QWidget):
 
     def _notes_of(self, jobs) -> str:
         """이대로 저장하면 덮이는 수식·빈칸, 시트 끝에 붙는 새 행 — jobs = [(매트릭스, 행 메타, 열 메타,
-        준비, 수식 플래그)]. 방향마다 받는 파일이 달라 따로 세어 합친다. 플래그를 아직 못 읽은 파일의
-        수식은 세지 않는다(0 이라고 말하지도 않는다)."""
+        준비, 수식 플래그, 시트)]. 방향마다 받는 파일이 달라 따로 세어 합친다. 플래그를 아직 못 읽은 파일의
+        수식은 세지 않는다(0 이라고 말하지도 않는다). 배열 수식의 범위는 비교할 때 읽어 둔 것을 쓴다."""
         formulas, blanks, errors, tail = None, 0, 0, 0
-        for matrix, row_meta, col_meta, staged, flags in jobs:
+        lost, heads, rest = (), 0, 0
+        for matrix, row_meta, col_meta, staged, flags, sheet in jobs:
             dirs = set(staged.values())
             for side, direction in (("a", DIR_B2A), ("b", DIR_A2B)):
                 if direction not in dirs:
@@ -1984,14 +1985,18 @@ class DiffView(QWidget):
                 blanks += eff.blanks
                 errors += eff.errors
                 tail += merge_notes.misplaced_new_rows(row_meta, staged, layout)
+                arr = merge_notes.array_effects(matrix, row_meta, col_meta, staged, layout, array_ranges(
+                    self.panels[side].get_path(), sheet, scan=False))
+                lost, heads, rest = lost + arr.lost, heads + arr.heads, rest + arr.rest
         return " · ".join(t for t in (
             merge_notes.effects_text(merge_notes.Effects(formulas, blanks, errors)),
+            merge_notes.array_text(merge_notes.ArrayEffects(lost, heads, rest)),
             merge_notes.tail_rows_text(tail)) if t)
 
     def _show_staged(self, head: str, tail: str = ""):
         """준비 칸 수를 말하는 상태바 문구 — 지금 준비 전체가 덮는 것을 함께 적는다."""
         notes = self._notes_of([(self._diff_matrix, self._diff_row_meta, self._diff_col_meta,
-                                 self._staged, self._formula_flags)])
+                                 self._staged, self._formula_flags, self._current_sheet)])
         text = head + (f"  | ⚠ {notes}" if notes else "") + tail
         self._staged_msg = (head, tail, text)
         self.status.showMessage(text)
@@ -2322,9 +2327,9 @@ class DiffView(QWidget):
         # 저장 완료 창에 적을 숫자 — 끝난 뒤에는 화면 값이 이미 바뀌어 셀 수 없다
         self._saving_notes = self._notes_of(
             [(self._diff_matrix, self._diff_row_meta, self._diff_col_meta, staged_for_side,
-              self._formula_flags)]
-            + [(snap["matrix"], snap["row_meta"], snap["col_meta"], st, snap["flags"])
-               for _name, snap, st in jobs])
+              self._formula_flags, self._current_sheet)]
+            + [(snap["matrix"], snap["row_meta"], snap["col_meta"], st, snap["flags"], name)
+               for name, snap, st in jobs])
         self._set_buttons_enabled(False)
         self.status.showMessage("저장 중...", owner=self._save_owner)
         self.status.begin_busy(owner=self._save_owner)
@@ -2426,6 +2431,7 @@ class DiffView(QWidget):
     def _on_staged_saved(self, count: int):
         notes, self._saving_notes = self._saving_notes, ""
         done_msg = (f"셀 {count}개를 저장했습니다." + (f"\n{notes}" if notes else "")
+                    + save_guard.unmoved_note(self._staged_merge_worker)
                     + save_guard.recalc_note(self._staged_merge_worker))
         self._save_in_flight = False
         self.status.discard_progress(self._save_owner)

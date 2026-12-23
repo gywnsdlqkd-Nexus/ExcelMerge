@@ -144,6 +144,7 @@ def test_p4v_question_mentions_misplaced_new_rows_and_lost_order(win, tmp_path):
     view = win.open_merge3(l, b, r, str(tmp_path / "res.xlsx"))
     assert _wait(lambda: _compared(view))
     view._save()
+    _wait(lambda: any(q[0] == "question" for q in win.shown))     # 수식 위치를 뒤에서 읽은 다음 묻는다
     asked = [q for q in win.shown if q[0] == "question"]
     assert asked, "결과에 빠지는 것을 묻지 않았다"
     assert "시트 끝에 추가" in asked[0][2] and "행 순서" in asked[0][2], asked[0][2]

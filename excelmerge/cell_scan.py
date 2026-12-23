@@ -3,6 +3,7 @@
 · error_cells       : 오류 칸(t="e")의 글자 — calamine 은 빈 글자로 준다.
 · uncached_formulas : 계산 결과가 저장되지 않은 수식(<f> 만 있고 <v> 가 비어 있음) — 보고서 생성 도구가 쓴 파일에
                       흔하다. 값 읽기로는 빈 셀과 구분되지 않는다. 결과가 빈 글자인 수식(t="str")은 넣지 않는다.
+· array_ranges      : 여러 칸을 채우는 배열 수식의 범위. 첫 칸에만 <f> 가 있어 나머지는 일반 값처럼 보인다.
 
 큰 시트에서도 싸야 한다(비교마다 돈다). 칸을 모두 풀지 않고 해당 칸의 자리만 찾아 앞뒤를 읽는다. 셀에 좌표(r)가
 없는 등 그 방법으로 확신할 수 없는 시트만 XML 로 다시 읽는다. 좌표는 모두 0부터 센다.
@@ -17,6 +18,8 @@ _REF = re.compile(rb"""\sr\s*=\s*["']([A-Za-z]{1,3})(\d+)["']""")
 _IS_STR = re.compile(rb"""\st\s*=\s*["']str["']""")
 _SHARED = re.compile(rb"""\st\s*=\s*["']shared["']""")
 _SI = re.compile(rb"""\ssi\s*=\s*["'](\d+)["']""")
+_ARRAY = re.compile(rb"""\st\s*=\s*["'](?:array|dataTable)["']""")
+_SPAN = re.compile(rb"""\sref\s*=\s*["']([A-Za-z]{1,3})(\d+):([A-Za-z]{1,3})(\d+)["']""")
 _V = re.compile(rb"<(?:[A-Za-z_][\w.-]*:)?v(?:\s[^<>]*)?>([^<]*)<")
 _SHEET_DATA = re.compile(rb"<((?:[A-Za-z_][\w.-]*:)?)sheetData[\s>/]")
 
@@ -127,6 +130,23 @@ def _scan_uncached(data, p, begin, end) -> dict:
         for pos, si in followers.items():
             body, r, c = masters.get(si, ("", *pos))
             out[pos] = (body, pos[0] - r, pos[1] - c)
+    return out
+
+
+def array_ranges(data: bytes) -> list:
+    """여러 칸을 채우는 배열 수식 [(첫 행, 첫 열, 끝 행, 끝 열)] — 예전 배열 수식 · 동적 배열 · 데이터 표(TABLE).
+
+    Excel 은 파일을 열 때 이 범위를 첫 칸의 수식으로 다시 채운다. 한 칸짜리는 보통 수식과 같아 넣지 않는다."""
+    if b"array" not in data and b"dataTable" not in data:
+        return []
+    out = []
+    for m in _TAG_F.finditer(data):
+        at = _SPAN.search(m.group(1)) if _ARRAY.search(m.group(1)) else None
+        if at is not None:
+            c1, c2 = sorted((_col(at.group(1)), _col(at.group(3))))
+            r1, r2 = sorted((int(at.group(2)) - 1, int(at.group(4)) - 1))
+            if (r1, c1) != (r2, c2):
+                out.append((r1, c1, r2, c2))
     return out
 
 
