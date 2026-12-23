@@ -1034,7 +1034,7 @@ def _sync_totals(root, written, del_cols, dele) -> bool:
 def _xstring(text) -> str:
     """속성에 적을 글자 — 줄바꿈 · 탭은 _x000a_ 꼴로(그대로 쓰면 읽을 때 빈칸이 된다). 글자 그대로의 '_x0041_' 은
     칸 글자처럼 _x005f_x0041_ 로 적는다."""
-    return re.sub(r"_(?=x[0-9A-Fa-f]{4}_)|[\x00-\x1f]", lambda m: f"_x{ord(m.group(0)):04x}_", text)
+    return re.sub(r"_(?=x[0-9A-Fa-f]{4}[_\x00-\x1f])|[\x00-\x1f]", lambda m: f"_x{ord(m.group(0)):04x}_", text)
 
 
 def _col_name(text) -> str:

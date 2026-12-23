@@ -2011,7 +2011,9 @@ def _needs_space_preserve(text: str) -> bool:
 
 
 _MAX_TEXT = 32767                        # Excel 한 칸의 글자 수 한도
-_XSTRING_RE = re.compile("_(?=x[0-9A-Fa-f]{4}_)|[\x00-\x08\x0b-\x1f\ufffe\uffff]")
+_CONTROL = "[\x00-\x08\x0b-\x1f\ufffe\uffff]"
+# 뒤 제어 문자의 '_x000D_' 가 '_' 로 시작하므로 '_x0041' + CR 도 '_x0041_' 로 읽힌다
+_XSTRING_RE = re.compile(f"_(?=x[0-9A-Fa-f]{{4}}(?:_|{_CONTROL}))|{_CONTROL}")
 
 
 def _xstring(text: str) -> str:
