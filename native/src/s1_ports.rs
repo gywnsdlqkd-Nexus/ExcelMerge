@@ -139,7 +139,8 @@ impl Sink for PromoteSink<'_> {
 
     fn cell(&mut self, c: &CellInfo) -> G<()> {
         let disp = c.v_nonempty || (c.is_present && c.is_t_nonempty);
-        let val = c.f.as_ref().map(|f| f.text_nonempty).unwrap_or(false) || disp;
+        // a member of a shared formula has no text of its own but is still a formula
+        let val = c.f.is_some() || disp;
         let shown = match (disp, c.v_at) {
             (false, _) => Shown::No,
             (true, Some((v0, v1))) if c.t_s && c.f.is_none() && c.v_nonempty => {

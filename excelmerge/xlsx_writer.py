@@ -183,7 +183,8 @@ def _promote_empty_cols_to_delete_py(
                         disp = _inline_text(is_el)
                     else:
                         disp = ""
-                    val = ("=" + f_el.text) if (f_el is not None and f_el.text) else disp
+                    # 채워 내린 수식(공유 수식)은 첫 칸에만 원문이 있다 — 원문이 없어도 수식 칸이다
+                    val = "=" + (f_el.text or "") if f_el is not None else disp
                     file_cells[ref] = val
                     file_disp[ref] = disp if shown is None else shown
                     file_row_refs[rn].add(ref)
@@ -953,7 +954,8 @@ def _write_patches_to_file(
             if loose is not None:
                 styles_xml = new_styles_bytes or (
                     zin.read("xl/styles.xml") if "xl/styles.xml" in zin.namelist() else None)
-                typer = value_types.LooseTyper(loose, styles_xml, _workbook_is_1904(zin))
+                typer = value_types.LooseTyper(loose, styles_xml, _workbook_is_1904(zin),
+                                               lambda: _shared_strings_of(path_base))
 
             # 뺄 부품을 **먼저** 정한다 — 참조를 걷어내려면 쓰기 전에 알아야 한다.
             # ([Content_Types].xml 은 보통 zip 맨 앞이라 calcChain 보다 먼저 지나간다.)

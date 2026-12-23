@@ -462,3 +462,58 @@ def test_dates_outside_the_date_system_are_kept_as_text():
     typer = LooseTyper(({}, []), None, True)                # 표 서식이 없는 통합문서
     assert typer._decide("1903-12-31", dt.date(1903, 12, 31), None, "A", 1) == (("s", None), None)
     assert set(_parse_shown("10:30:00")) == {"time", "span"} and set(_parse_shown("1 day, 2:00:00")) == {"span"}
+
+
+# ── 열의 종류를 찾을 때 낱말과 오류값은 건너뛴다 ──────────────────────────────
+
+def test_words_in_a_date_column_do_not_hide_its_type(tmp_path):
+    """'TBD' · 'Total' · 오류값이 끝에 있거나 받는 칸에 있어도 날짜 열은 날짜 열이다."""
+    def edit(wb, ws):
+        ws["B5"].value, ws["B5"].data_type = "#N/A", "e"
+    src = _csv(tmp_path / "s.csv", "Load,ETA,Signed,Memo\nL1,2026-01-02,true,ok\nL2,2026-01-05,false,2026-01-05\n"
+                                   "L3,2026-01-06,true,true\nTotal,,,\nL4,2026-01-07,false,2026-01-07\n")
+    dst = _xlsx(tmp_path / "t.xlsx", [["Load", "ETA", "Signed", "Memo"], ["L1", dt.date(2026, 1, 2), True, "ok"],
+                                      ["L2", "TBD", "?", "late"], ["L3", None, None, None],
+                                      ["Total", "n/a", "2 of 3", "end"]], edit)
+    _merge(src, dst, {(r, c) for r in range(1, 9) for c in range(4) if r != 4})
+    got = {r[0]: r[1:] for r in _ws(dst).iter_rows(min_row=2, values_only=True)}
+    assert got["L2"] == (dt.datetime(2026, 1, 5), False, "2026-01-05")
+    assert got["L3"] == (dt.datetime(2026, 1, 6), True, "true")
+    assert got["L4"] == (dt.datetime(2026, 1, 7), False, "2026-01-07")      # 글자 열은 글자다
+
+
+def test_dates_stored_as_text_and_text_format_cells_stay_text(tmp_path):
+    def edit(wb, ws):
+        ws["C2"].number_format = "@"                         # 비어 있지만 '텍스트' 로 정해 둔 칸
+    src = _csv(tmp_path / "s.csv", "Id,Day,Code\na,2026-05-01,2026-05-01\nb,2026-05-02,2026-05-02\nc,2026-05-03,x\n")
+    dst = _xlsx(tmp_path / "t.xlsx", [["Id", "Day", "Code"], ["a", dt.date(2026, 5, 1), None],
+                                      ["b", "2026-05-02", dt.date(2026, 5, 2)]], edit)
+    _merge(src, dst)
+    ws = _ws(dst)
+    assert ws["C2"].value == "2026-05-01" and ws["C2"].number_format == "@"
+    assert ws["B4"].value == "2026-05-03"                    # 가장 가까운 값이 글자로 적은 날짜다
+
+
+# ── 결과가 비어 보이는 수식 열 ────────────────────────────────────────────────
+
+@pytest.mark.parametrize("mode", ["", "0", "1"])
+def test_deleting_the_first_row_of_a_filled_down_formula_keeps_the_column(tmp_path, monkeypatch, mode):
+    """채워 내린(공유) 수식은 첫 칸에만 원문이 있다. 결과가 모두 빈 글자일 때 첫 행을 지우면 남은 칸을 빈 칸으로
+    보고 열의 수식을 모두 지웠다."""
+    monkeypatch.setenv("EXCELMERGE_NATIVE", mode)
+    a = _xlsx(tmp_path / "a.xlsx", [["Order", "State"], ["O2", "ok"], ["O3", "ok"]])
+    b = _xlsx(tmp_path / "b.xlsx", [["Order", "State"], ["O1", "ok"], ["O2", "ok"], ["O3", "ok"]])
+    xml = _part(b)
+    for r in (2, 3, 4):
+        f = ('<f t="shared" ref="C2:C4" si="0">IF(B2="late","!","")</f>' if r == 2 else '<f t="shared" si="0"/>')
+        at = xml.index("</row>", xml.index(f'r="B{r}"'))
+        xml = xml[:at] + f'<c r="C{r}" t="str">{f}<v></v></c>' + xml[at:]
+    with zipfile.ZipFile(b) as z:
+        parts = [(i, z.read(i.filename)) for i in z.infolist()]
+    with zipfile.ZipFile(b, "w") as z:
+        for i, data in parts:
+            z.writestr(i, xml.encode() if i.filename.endswith("sheet1.xml") else data)
+    _merge(a, b)
+    ws = _ws(b)
+    assert [ws.cell(r, 1).value for r in range(1, 4)] == ["Order", "O2", "O3"]
+    assert ws["C2"].value == '=IF(B2="late","!","")' and str(ws["C3"].value).startswith("=")

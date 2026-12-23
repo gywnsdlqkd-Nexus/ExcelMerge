@@ -17,8 +17,8 @@ from lxml import etree
 from .colref import column_index_from_string, get_column_letter
 from .loaders import EXCEL_EXTS, _cell_to_str, load_typed_rows
 from .logutil import log
-from .xlsx_writer import (_COL_RE, _DATE1904_DELTA, _NS, _append_slot, _cell_has_value,
-                          _format_has_date_part, _is_numeric, _style_no, _StyleMerger)
+from .xlsx_writer import (_COL_RE, _DATE1904_DELTA, _NS, _append_slot, _cell_has_value, _cell_parts,
+                          _format_has_date_part, _inline_text, _is_numeric, _style_no, _StyleMerger)
 
 _NO_TYPE = object()          # 소스에 셀 종류가 없다(글자만 있다)
 # 로더가 날짜 · 시각 · 기간을 보여 주는 모양(파이썬 str 그대로)
@@ -27,6 +27,7 @@ _SHOWN_DATE_RE = re.compile(r"\d{4}-\d\d-\d\d(?: \d\d:\d\d:\d\d(?:\.\d{6})?)?"
 # 날짜 서식이 없는 칸에 날짜를 쓸 때의 내장 표시 형식 — 날짜 · 시각 · 기간, 날짜시각은 22
 _DEFAULT_FORMATS = {"date": 14, "time": 21, "span": 46}
 _DATETIME_FORMAT = 22
+_TEXT_FORMAT = 49            # '@' — 받는 파일이 글자로 정해 둔 칸
 
 
 def _is_ooxml_workbook(path) -> bool:
@@ -168,13 +169,16 @@ class LooseTyper:
 
     · .xls · .xlsb — 소스 값의 종류 그대로. 날짜를 받는 칸에 맞는 날짜 서식이 없으면 표시 형식만 바꾼다
       (없으면 일련번호가 보인다). 숫자를 받는 칸이 날짜 서식이면 '일반' 으로 바꾼다.
-    · CSV · JSON 등 — 받는 칸이 날짜 서식이거나 논리값이면 그 종류로. 받는 칸이 비었거나 새 행이면 그 열에서
-      가장 가까운 값 있는 칸을 본다. 로더가 보여 주는 모양 그대로인 글자만 바꾸고 나머지는 글자로 둔다.
+    · CSV · JSON 등 — 받는 칸이 날짜 서식이거나 논리값이면 그 종류로. 받는 칸이 비었거나 낱말('미정')이거나
+      새 행이면 그 열에서 가장 가까운 값 있는 칸을 본다(낱말과 오류값은 열의 종류를 말해 주지 않아 건너뛴다).
+      '텍스트' 표시 형식의 칸은 늘 글자다. 로더가 보여 주는 모양 그대로인 글자만 바꾸고 나머지는 글자로 둔다.
     로더로 되읽어 같은 글자가 나오는 날짜만 날짜로 쓴다 — 아니면 저장 검증이 저장 전체를 막는다.
     """
 
-    def __init__(self, values, styles_xml, is_1904: bool):
+    def __init__(self, values, styles_xml, is_1904: bool, shared_strings=lambda: None):
+        """shared_strings: 받는 파일의 공유 문자열 목록(또는 None)을 읽는 함수 — 필요할 때 한 번만 부른다."""
         self._patch_values, self._insert_values = values
+        self._shared_strings, self._sst = shared_strings, None
         self._is_1904 = is_1904
         self._merger = self._xfs = None
         self._formats: list = []         # 서식 번호 → (표시 형식 번호, 갈래)
@@ -226,7 +230,7 @@ class LooseTyper:
         return self._styled[(s, fid)]
 
     def _column(self, letters: str) -> list:
-        """그 열에서 값이 있는 칸들 [(행, 논리값인가, 서식 번호)] — 시트를 고치기 전에 읽어 둔 것."""
+        """그 열의 종류를 말해 주는 칸들 [(행, 논리값인가, 서식 번호)] — 시트를 고치기 전에 읽어 둔 것."""
         cells = self._cells.get(letters)
         if cells is None:
             col = column_index_from_string(letters)
@@ -240,12 +244,31 @@ class LooseTyper:
                         mid = (lo + hi) // 2
                         lo, hi = (mid + 1, hi) if _column_of(row_el[mid]) < col else (lo, mid)
                     c_el = row_el[lo] if lo < len(row_el) and _column_of(row_el[lo]) == col else None
-                if c_el is not None and _cell_has_value(c_el):
-                    cells.append((int(row_el.get("r", 0)), c_el.get("t") == "b", _style_no(c_el.get("s")) or 0))
+                if c_el is None or not _cell_has_value(c_el):
+                    continue
+                s = _style_no(c_el.get("s")) or 0
+                if self._format(s)[1] or not self._is_plain_word(c_el):
+                    cells.append((int(row_el.get("r", 0)), c_el.get("t") == "b", s))
         return cells
 
+    def _is_plain_word(self, c_el) -> bool:
+        """날짜 · 참거짓으로도 숫자로도 읽히지 않는 글자(머리글 · '미정' · '합계')나 오류값인가."""
+        t = c_el.get("t")
+        if t not in ("s", "str", "inlineStr", "e"):
+            return False
+        v_el, _f, is_el = _cell_parts(c_el)
+        text = _inline_text(is_el) if is_el is not None else (v_el.text or "") if v_el is not None else ""
+        if t == "s":
+            if self._sst is None:
+                self._sst = self._shared_strings() or []
+            try:
+                text = self._sst[int(text)]
+            except (ValueError, IndexError):
+                return False
+        return t == "e" or not (_looks_typed(text) or _is_numeric(text))
+
     def _near(self, letters: str, row) -> list:
-        """그 열에서 row 바로 위 · 아래의 값 있는 칸(논리값인가, 서식 번호). row=None 이면 마지막 칸."""
+        """그 열에서 row 바로 위 · 아래의 칸(논리값인가, 서식 번호). row=None 이면 마지막 칸."""
         cells = self._column(letters)
         if row is None:
             return [c[1:] for c in cells[-1:]]
@@ -279,7 +302,9 @@ class LooseTyper:
                     fid = _DATETIME_FORMAT if isinstance(value, datetime.datetime) else _DEFAULT_FORMATS[look]
                 style = self._with_format(base, fid)
             return self._dated(value, style)
-        near = [] if c_el is not None and _cell_has_value(c_el) else self._near(letters, row)
+        settled = self._format(base)[0] == _TEXT_FORMAT or (
+            c_el is not None and _cell_has_value(c_el) and not self._is_plain_word(c_el))
+        near = [] if settled else self._near(letters, row)
         if text in ("true", "false"):
             is_bool = (c_el is not None and c_el.get("t") == "b") or any(b for b, _s in near)
             return (("b", "1" if text == "true" else "0") if is_bool else None), None
