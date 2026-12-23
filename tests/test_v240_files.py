@@ -640,7 +640,8 @@ def test_three_file_save_stops_when_the_result_changes_behind_a_question(win, tm
     assert pending
     dialogs.on_question = lambda: _book(out, {"Texte": [["written elsewhere"]]})
     view._save()
-    assert [d for d in dialogs if d[0] == "question"], "빠지는 변경을 묻는 창이 떠야 한다"
+    # 값으로 바뀌는 수식 수를 함께 적으려고 수식 위치를 읽은 뒤에 묻는다
+    assert _wait(lambda: any(d[0] == "question" for d in dialogs)), "빠지는 변경을 묻는 창이 떠야 한다"
     assert _wait(lambda: not view._save_in_flight and len(dialogs) > 1)
     assert _values(out) == [["written elsewhere"]], "질문하는 동안 외부에서 저장한 내용을 덮어썼다"
     assert _stopped(dialogs, out), dialogs
