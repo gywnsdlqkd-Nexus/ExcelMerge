@@ -81,7 +81,7 @@ def ask(monkeypatch):
 
 
 @pytest.fixture
-def win(qapp, ask):
+def win(qapp, no_leftover_windows, ask):
     w = MainWindow()
     w.resize(1100, 700)
     w.show()

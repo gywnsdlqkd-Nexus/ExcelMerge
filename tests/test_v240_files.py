@@ -449,7 +449,7 @@ def dialogs(monkeypatch):
 
 
 @pytest.fixture
-def win(qapp, dialogs, discard_answer):
+def win(qapp, no_leftover_windows, dialogs, discard_answer):
     from excelmerge.main_window import MainWindow
     w = MainWindow()
     w.show()

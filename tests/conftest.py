@@ -133,3 +133,13 @@ def discard_answer(monkeypatch):
 
     monkeypatch.setattr(confirm, "ask_discard", _ask)
     return ans
+
+
+@pytest.fixture
+def no_leftover_windows(qapp):
+    """앞 시험이 닫지 않은 메인 창을 숨긴다 — 업데이트 설치는 같은 프로세스에 보이는 메인 창마다 묻는다."""
+    from PyQt5.QtWidgets import QApplication
+    from excelmerge.main_window import MainWindow
+    for w in QApplication.topLevelWidgets():
+        if isinstance(w, MainWindow):
+            w.hide()
