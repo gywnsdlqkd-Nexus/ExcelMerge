@@ -26,6 +26,7 @@ from excelmerge.diff_engine import compute_diff, match_columns, usable_col_meta
 from excelmerge.loaders import clear_values_cache, load_values_any
 from excelmerge.statusbar import StatusBar
 from excelmerge.workers import StagedMergeWorker
+from native_s1_support import need_native
 
 H = ["ID", "V", "W"]
 NA, REF, DIV = "#N/A", "#REF!", "#DIV/0!"
@@ -66,6 +67,8 @@ def _wait(pred, timeout=20.0):
 
 @pytest.fixture(params=MODES)
 def mode(request, monkeypatch):
+    if request.param != "0":
+        need_native()          # 모듈이 없는 환경(CI)에서는 건너뛴다
     monkeypatch.setenv("EXCELMERGE_NATIVE", request.param)
     return request.param
 
