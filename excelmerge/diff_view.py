@@ -42,6 +42,7 @@ from . import confirm
 from . import merge_notes
 from .constants import STATUS_SAME, DIR_A2B, DIR_B2A, ErrorText
 from .change_nav import ChangeNav
+from .file_replace import file_stat as _file_stat
 from .compare_toolbar import build_find_box, add_legend, make_find_matcher
 from .widgets import (
     ExcelTableView, MinimapScrollBar, SheetTabBar, FreezeController,
@@ -52,23 +53,6 @@ from .workers import (
     DiffWorker,
 )
 from .xlsx_writer import _is_file_locked
-
-
-def _file_stat(path: str):
-    """(수정 시각 ns, 크기) — 비교 뒤 화면 밖에서 파일이 바뀌었는지 볼 때 쓴다. 없으면 None."""
-    if not path:
-        return None
-    try:
-        st = os.stat(path)
-        return (st.st_mtime_ns, st.st_size)
-    except OSError:
-        return None
-
-
-_CHANGED_OUTSIDE = ("저장할 파일이 외부에서 변경되어 저장을 중단했습니다.\n"
-                    "새로고침(F5)한 후 다시 병합하세요.\n\n")
-_SRC_CHANGED_OUTSIDE = ("원본 값을 가져올 파일이 외부에서 변경되어 저장을 중단했습니다.\n"
-                        "새로고침(F5)한 후 다시 병합하세요.\n\n")
 
 
 class _RowNames:
@@ -2332,8 +2316,7 @@ class DiffView(QWidget, ChangeNav):
             # 비교 뒤 화면 밖에서 바뀐 파일(P4 sync·다른 사람 편집·폴더 병합)에 비교 때의 행 번호로
             # 쓰면 다른 행을 덮는다(검수 실측: ID 3 을 준비했는데 행이 밀려 ID 2 가 덮임). 3파일과 같은 가드.
             # 함께 쓸 다른 시트도 그 시트를 읽을 때의 상태와 같아야 한다.
-            self.status.showMessage("파일이 외부에서 변경되었습니다. 새로고침(F5)하세요.")
-            QMessageBox.warning(self, "저장 중단", _CHANGED_OUTSIDE + path)
+            save_guard.warn_changed_outside(self, path)
             return
         # 값을 가져올 쪽(소스)도 — 쓰기는 소스 파일을 비교 때의 행 번호로 다시 열어 값의 종류·서식을 가져온다.
         # 소스에 행이 끼면 다른 행의 종류가 붙어 숫자 30 이 글자 '30' 으로 조용히 저장되거나, 원인을 알 수 없는
@@ -2344,8 +2327,7 @@ class DiffView(QWidget, ChangeNav):
         if self._changed_outside(src_side) or any(
                 snap["stats"] is not None and snap["stats"][1 - i_side] != src_stat
                 for _n, snap, _st in jobs):
-            self.status.showMessage("파일이 외부에서 변경되었습니다. 새로고침(F5)하세요.")
-            QMessageBox.warning(self, "저장 중단", _SRC_CHANGED_OUTSIDE + src_file)
+            save_guard.warn_changed_outside(self, src_file, source=True)
             return
 
         # 결과가 없는 수식은 빈 셀로 저장된다 — 쓰기 전에 묻는다(#REF! 를 묻고 다시 온 저장은 이미 물었다)
@@ -2478,10 +2460,7 @@ class DiffView(QWidget, ChangeNav):
             # 저장하는 동안 외부에서 바뀌었다 — 파일은 쓰지 않았고 준비는 그대로다
             self.status.end_progress(owner=self._save_owner)
             self._set_buttons_enabled(True)
-            self.status.showMessage("파일이 외부에서 변경되었습니다. 새로고침(F5)하세요.")
-            QMessageBox.warning(self, "저장 중단",
-                                (_CHANGED_OUTSIDE if changed == self._saving_path else _SRC_CHANGED_OUTSIDE)
-                                + changed)
+            save_guard.warn_changed_outside(self, changed, source=changed != self._saving_path)
         else:
             self._on_error(msg, saving=True)
         if getattr(self, "_compare_after_save", False) and not self._closing:

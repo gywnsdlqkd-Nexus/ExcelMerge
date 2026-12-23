@@ -7,7 +7,7 @@
 Excel(xlsx/xls/xlsm/xlsb)·CSV/TSV·JSON·uasset을 A/B로 비교하고 셀 단위로 병합하는 PyQt5 데스크톱 툴.
 (CSV/TSV·JSON·uasset은 **비교 전용** — 저장/병합은 Excel만 지원.)
 진입점 `excel_diff_merge.py` + `excelmerge/` 패키지(loaders·diff_engine·diff_model·widgets·panels·
-main_window·folder_compare·folder_view·workers·cell_scan·xlsx_writer·value_types·row_shift·merge_notes·save_guard·theme·uasset_parser).
+main_window·header_row·change_nav·folder_compare·folder_view·workers·cell_scan·xlsx_writer·file_replace·value_types·row_shift·merge_notes·save_guard·theme·uasset_parser).
 
 ## 탭/창
 - 상단 탭 스트립 컨테이너, 탭마다 비교 뷰(X 버튼 닫기). 우상단 `＋ 새 비교` 하나(파일/폴더 미구분).
@@ -191,7 +191,8 @@ main_window·folder_compare·folder_view·workers·cell_scan·xlsx_writer·value
 - **틀 고정(엑셀식, 항상 켜짐)** — 앵커까지의 행/열(0..키행 상단, 0..키열 좌측)을 스크롤해도 고정 표시.
   본체가 고정 행/열을 숨겨 스크롤 영역만 렌더(가림 없음), 좌상단 corner 뷰가 고정 눈금('2'/'B')을 정확히 표시.
   고정 행이 많아 본문이 다섯 행도 남지 않으면 위쪽 행(제목 줄)부터 접는다(창을 키우면 다시 보인다) — 예전엔 창이
-  낮으면 고정 띠를 감춘 채 자리만 비워 표가 빈 화면이었다.
+  낮으면 고정 띠를 감춘 채 자리만 비워 표가 빈 화면이었다. 접힌 줄의 칸으로 이동하거나 찾으면 그 줄까지 띠를
+  올려 보이고, 다른 곳으로 가면 되돌린다.
   구현: `FreezeController`(widgets.py) + `ExcelTableView.updateGeometries()` 여백 예약 + `ScrollPerItem`(정렬용).
 - 셀 색 — 🟢신규(값 있는 쪽 패널만 초록, 반대쪽 해치) / 🟡변경 / 🟠준비 / 🔵병합(저장 후에도 유지).
 - "변경점만 보기"(Ctrl+D, 기본 ON), 새로고침(F5), 이전/다음 변경(Alt+Up/Down).
@@ -303,6 +304,13 @@ main_window·folder_compare·folder_view·workers·cell_scan·xlsx_writer·value
   빈칸이거나 같은 표의 다른 열과 이름이 겹치면(대소문자 무시), 또는 열 삭제로 표의 열이 비면 저장하지 않고
   표 이름 · 칸 · 이유를 알린다 — 그대로 쓰면 Excel 이 파일을 열지 못한다. 외부 데이터 표는 어긋나도
   열리므로 막지 않는다.
+- Excel 이 열지 못하거나 결과가 틀리는 저장은 쓰기 전에 이유를 알리고 막는다: 한 칸 32,767자 초과(이모지는 두 글자로
+  센다) · 1,048,576행 초과 · 표의 데이터 행을 모두 지우는데 바로 아래에 병합 셀이나 배열 수식이 있음 · 데이터 표(가상
+  분석)의 수식 행만 지움(표 전체를 함께 지우면 된다). 데이터 표의 입력 셀과 표의 계산 열 · 요약 행 수식은 행 삭제에
+  맞춰 옮긴다. 제어 문자와 `_x0041_` 꼴의 글자는 Excel 규칙(_xHHHH_)으로 적는다.
+- 새 행은 마지막 값 행 다음에 붙인다. 값을 쓸 열이 그 행부터 아래로 병합돼 있으면 병합이 끝난 다음 행부터 붙인다.
+  새 행의 값이 배열 수식 범위에 들어가면 배열 수식 질문으로 알린다.
+- 칸을 덮어쓰면 옛 오류의 세부 정보(`vm` 속성)를 뗀다 — 남기면 Excel 이 새 값 대신 #CALC! 등을 보인다.
 - 표의 요약 행 칸을 덮어쓰면 표의 요약 속성도 맞춘다 — 숫자 · 날짜도 Excel 처럼 글자로
   쓰고 요약 글자(totalsRowLabel)에 같은 글자를 적는다(숫자 칸으로 두면 Excel 이 열지 못한다). 빈칸은 속성
   없음으로, 값이 된 수식 칸은 요약 함수와 수식을 지운다. 어긋나면 Excel 이 파일 복구를 요구한다. 꺼 둔 요약
@@ -341,7 +349,7 @@ main_window·folder_compare·folder_view·workers·cell_scan·xlsx_writer·value
   저장을 시작할 때뿐 아니라 파일을 **바꾸기 직전에도** 다시 확인한다(2파일 · 3파일) — 질문 창이 떠 있거나 쓰는 동안
   바뀌었으면 쓰지 않고 같은 문구로 알리며, 병합 준비는 그대로 둔다.
   이 도구가 저장한 뒤에는 다시 읽어 기준을 새로 뜨므로 연달아 저장해도 막히지 않는다. 값을 가져올 쪽(소스)
-  파일이 바뀌어도 막는다('값을 가져올 파일이 이 화면 밖에서 바뀌었습니다') — 쓰기는 소스 칸의 종류·서식을
+  파일이 바뀌어도 막는다('원본 값을 가져올 파일이 외부에서 변경되어 저장을 중단했습니다.') — 쓰기는 소스 칸의 종류·서식을
   비교 때의 행 번호로 읽는다.
 - 2파일에서 시트 여럿을 함께 저장하면 사본에 차례로 쓰고 모두 성공했을 때 원본을 한 번에 바꾼다(하나라도
   실패하면 파일은 그대로). 앞 저장으로 파일이 바뀐 시트에 남은 반대 방향 준비도 저장 버튼·Ctrl+S 가 센다 —
@@ -455,7 +463,7 @@ main_window·folder_compare·folder_view·workers·cell_scan·xlsx_writer·value
     생긴 것도 바뀐 것으로 본다.
   · 결과 파일 모드에서 바뀐 곳이 있는데 열어 보지 않은 시트가 있으면 저장하지 않고 알린다 —
     결과는 원본에서 새로 만드므로 그 시트의 양쪽 변경이 빠지기 때문이다. 그다음 **결과에 들어가지
-    않는 것**을 한 창에 모아 묻는다(기본 '아니오') — 시트 추가·삭제, 고르지 않은 충돌, 고르지 않은 변경
+    않는 것**을 한 창에 모아 묻는다(기본 '아니요') — 시트 추가·삭제, 고르지 않은 충돌, 고르지 않은 변경
     (그중 병합할 수 없는 칸 수), 들어가지 않는 열의 이름 · 어느 쪽 열인지 · 칸 수(앞 5개 + 외 N개). 열어 본 모든 시트가 대상이다.
   · 결과 파일을 받은 병합은 바꿀 칸이 0 이어도 저장할 수 있다 — 위의 확인을 모두 거친 뒤 가운데 원본을
     결과로 쓴다. 저장을 마친 뒤 바뀐 것이 없으면 '저장할 변경 내용이 없습니다.'.

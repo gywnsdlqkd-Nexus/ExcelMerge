@@ -104,6 +104,16 @@ def unmoved_note(worker) -> str:
             if unmoved else "")
 
 
+def warn_changed_outside(view, path: str, *, source: bool = False):
+    """비교한 뒤 외부에서 바뀐 파일이라 저장하지 않았다 — 2파일 · 3파일이 저장을 시작할 때와 쓰는 도중에 같이 쓴다.
+    source=True 면 저장할 파일이 아니라 값을 가져올 파일이 바뀌었다."""
+    view.status.showMessage("파일이 외부에서 변경되었습니다. 새로고침(F5)하세요.")
+    QMessageBox.warning(view, "저장 중단",
+                        ("원본 값을 가져올" if source else "저장할")
+                        + " 파일이 외부에서 변경되어 저장을 중단했습니다.\n"
+                          "새로고침(F5)한 후 다시 병합하세요.\n\n" + path)
+
+
 def _wait(worker):
     """ref_breaks 는 run() 끝에서 나온다 — 다시 저장하기 전에 그 스레드가 끝나길 기다린다
     (안 기다리면 '저장 중' 으로 보여 다시 저장이 막힌다)."""

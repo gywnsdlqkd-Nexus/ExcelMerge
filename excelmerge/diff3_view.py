@@ -47,6 +47,7 @@ from .worker_delivery import connect_read, finish_workers
 from .diff3_workers import (Diff3Worker, Formula3Worker, Load3Worker, Merge3Worker,
                             Sheet3DiffWorker)
 from .diff_engine import column_doubt, count_changed_masked, keep_mask
+from .file_replace import file_stat as _stat
 from .header_row import auto_key3
 from .loaders import clear_values_cache, list_sheet_names
 from .merge3_build import plan_stage
@@ -269,18 +270,6 @@ def _rm_readonly(func, path, _exc):
         func(path)
     except OSError:
         pass
-
-
-_CHANGED_OUTSIDE = ("저장할 파일이 외부에서 변경되어 저장을 중단했습니다.\n"
-                    "새로고침(F5)한 후 다시 병합하세요.\n\n")
-
-
-def _stat(path: str):
-    try:
-        st = os.stat(path)
-        return (st.st_mtime_ns, st.st_size)
-    except OSError:
-        return None
 
 
 class Diff3View(QWidget, ChangeNav):
@@ -1877,7 +1866,7 @@ class Diff3View(QWidget, ChangeNav):
             self._goto_stop(self._open_conflicts(), direction, "미해결 충돌", "미해결 충돌",
                             "미해결 충돌이 없습니다.")
         else:
-            self._goto_stop(self._change_stops(), direction, "변경된 셀", "변경",
+            self._goto_stop(self._change_stops(), direction, "변경 셀", "변경",
                             "변경된 셀이 없습니다.")
 
     # ── 병합 준비 ──────────────────────────────────────────────────────────
@@ -2334,8 +2323,7 @@ class Diff3View(QWidget, ChangeNav):
             self.refresh_read_only()
             return
         if _stat(out) != self._out_stats.get(role):
-            self.status.showMessage("파일이 외부에서 변경되었습니다. 새로고침(F5)하세요.")
-            QMessageBox.warning(self, "저장 중단", _CHANGED_OUTSIDE + out)
+            save_guard.warn_changed_outside(self, out)
             return
         left_out = None
         if role == ROLE_BASE and self._result_path:
@@ -2416,8 +2404,7 @@ class Diff3View(QWidget, ChangeNav):
             # 저장하는 동안 외부에서 바뀌었다 — 파일은 쓰지 않았고 준비는 그대로다
             self.status.end_progress(owner=self._save_owner)
             self._set_buttons_enabled(True)
-            self.status.showMessage("파일이 외부에서 변경되었습니다. 새로고침(F5)하세요.")
-            QMessageBox.warning(self, "저장 중단", _CHANGED_OUTSIDE + changed)
+            save_guard.warn_changed_outside(self, changed)
         else:
             self._on_error(msg, saving=True)
         if self._session_after_save and not self._closing:
