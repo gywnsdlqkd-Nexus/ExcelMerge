@@ -40,6 +40,7 @@ from . import save_guard
 from . import confirm
 from . import merge_notes
 from .constants import STATUS_SAME, DIR_A2B, DIR_B2A, ErrorText
+from .change_nav import ChangeNav
 from .compare_toolbar import build_find_box, add_legend, make_find_matcher
 from .widgets import (
     ExcelTableView, MinimapScrollBar, SheetTabBar, FreezeController,
@@ -146,8 +147,32 @@ def _col_name(col_meta, c: int) -> tuple:
     return tuple(col_meta[c]) if (col_meta and 0 <= c < len(col_meta)) else ("pos", c)
 
 
+_NAV_BACK = 200      # 저장으로 지워진 행 앞에서 남은 행을 찾아볼 범위
+
+
 def _released_note(n: int) -> str:
     return f"  | ⚠ 대상을 찾을 수 없는 병합 준비 {n}개 해제됨" if n else ""
+
+
+def _nav_idents(rows: _RowNames, col_meta, pos) -> dict | None:
+    """저장한 뒤 이어 갈 자리 — 서 있던 칸의 이름. 그 행이 저장으로 지워지면 바로 앞에 남은 행 다음부터 잇는다."""
+    if pos is None:
+        return None
+    r, c = pos
+    return {"pos": pos, "col": _col_name(col_meta, c),
+            "rows": [rows.name(k) for k in range(r, max(-1, r - _NAV_BACK), -1)]}
+
+
+def _find_nav_pos(nav, rows: _RowNames, cols: dict):
+    if nav is None:
+        return None
+    if rows.kc < 0:
+        return nav["pos"]                # 행 순서로 맞춘 표는 저장해도 자리가 그대로다(한쪽 행은 끝에만 있다)
+    for back, name in enumerate(nav["rows"]):
+        r = rows.find(name)
+        if r is not None:
+            return (r, len(cols) if back else cols.get(nav["col"], nav["pos"][1]))
+    return None
 
 
 def _carry_from_snap(name, snap, saved: dict) -> dict:
@@ -178,11 +203,12 @@ def _carry_from_snap(name, snap, saved: dict) -> dict:
         "merged": {i for i in merged if i is not None},
         "staged": [(i, d) for i, d in rest if i is not None],
         "lost": sum(1 for i, _d in rest if i is None),
+        "nav": _nav_idents(rows, cm, snap["nav_pos"]),
         "diff_only": snap["diff_only"],
     }
 
 
-class DiffView(QWidget):
+class DiffView(QWidget, ChangeNav):
     # 패널에 폴더가 드롭/선택됨 → MainWindow가 이 탭을 폴더 비교로 전환 (side, path)
     folder_requested = pyqtSignal(str, str)
     # 저장을 마쳤다(쓴 파일 경로) — MainWindow 가 그 파일이 든 폴더 비교 탭에 알린다
@@ -268,6 +294,7 @@ class DiffView(QWidget):
         # 다시 찾는다(_post_save_carry 와 같은 모양 + "key").
         self._sheet_carry: dict = {}
         self._saving_jobs: list = []            # 이번 저장이 함께 쓰는 다른 시트 [(이름, snap, 준비)]
+        self._init_nav()
 
         self._build_ui()
         for _panel in (self.panel_a, self.panel_b):
@@ -296,6 +323,11 @@ class DiffView(QWidget):
         next_diff_sc = QShortcut(QKeySequence("Alt+Down"), self)
         next_diff_sc.setContext(Qt.WidgetWithChildrenShortcut)
         next_diff_sc.activated.connect(self._on_next_diff_shortcut)
+        # Alt+PgDn / Alt+PgUp — 다음/이전 변경 시트(탭 전환은 Ctrl+PgDn/PgUp — MainWindow)
+        for seq, step in (("Alt+PgDown", +1), ("Alt+PgUp", -1)):
+            sheet_sc = QShortcut(QKeySequence(seq), self)
+            sheet_sc.setContext(Qt.WidgetWithChildrenShortcut)
+            sheet_sc.activated.connect(lambda s=step: self._goto_changed_sheet(s))
         # Ctrl+F — 찾기 입력란으로 포커스 이동
         find_sc = QShortcut(QKeySequence("Ctrl+F"), self)
         find_sc.setContext(Qt.WidgetWithChildrenShortcut)
@@ -517,6 +549,7 @@ class DiffView(QWidget):
         self._row_masks = []
         self._diff_row_meta = []
         self._diff_col_meta = None
+        self._nav_pos = None
         self._merged_cells.clear()   # 제자리 비우기 — 선언부 주석 참조
         self._staged.clear()         # 〃
         self._undo_stack.clear()     # 매트릭스가 사라지면 좌표가 무의미
@@ -582,6 +615,8 @@ class DiffView(QWidget):
         # 잡는다. 첫 비교/미리보기 로드와 동시에 돌리면 그 로드를 2배 가까이 늦춘다(실측).
         # → 색칠은 첫 결과가 화면에 뜬 뒤로 미룬다(_flush_sheet_diff). 색은 부가 정보라 무해.
         self.sheet_tabs.clear_changed()
+        self._sheet_counts.clear()
+        self._set_sheet_check("busy" if path_a and path_b and len(names) > 1 else "")
         self._pending_sheet_diff = (path_a, path_b, names)
 
     def _flush_sheet_diff(self):
@@ -630,8 +665,10 @@ class DiffView(QWidget):
         w = SheetDiffWorker(path_a, path_b, names)
         names = list(names)
         connect_read(self, w, lambda: self._sheet_diff_token == token,
-                     lambda changed: self._on_sheet_diff_done(changed, token, ctx, names))
+                     lambda changed: self._on_sheet_diff_done(changed, token, ctx, names),
+                     error=lambda _msg: self._set_sheet_check("failed"))
         self._sheet_diff_worker = w
+        self._set_sheet_check("busy")
         w.start(QThread.LowestPriority)
 
     def _on_sheet_diff_done(self, changed_names, token, ctx, names):
@@ -639,9 +676,11 @@ class DiffView(QWidget):
         if token != self._sheet_diff_token:
             return
         if ctx != (self.panel_a.get_path(), self.panel_b.get_path()):
+            self._set_sheet_check("failed")
             return
         idx = [i for i, n in enumerate(names) if n in changed_names]
         self.sheet_tabs.set_changed_indices(idx)
+        self._set_sheet_check("done")
 
     def _on_sheet_tab_changed(self, index: int):
         """시트 탭 클릭 — 선택 시트로 비교/미리보기를 재실행한다."""
@@ -699,6 +738,7 @@ class DiffView(QWidget):
             return
         if not self._staged or not self._diff_matrix:
             return
+        self._keep_nav_pos()
         # 키는 지금 매트릭스를 만든 키다 — 키를 바꾸면 준비가 비므로(_recompute_diff) 준비가 있는
         # 동안 둘은 어긋나지 않는다.
         self._sheet_cache[name] = {
@@ -714,6 +754,7 @@ class DiffView(QWidget):
             "undo": list(self._undo_stack),
             "display": (dict(self.panel_a._staged_display), dict(self.panel_b._staged_display)),
             "diff_only": self.diff_only_btn.isChecked(), "flags": dict(self._formula_flags),
+            "nav_pos": self._nav_pos,
         }
 
     def _restore_sheet(self, snap):
@@ -744,6 +785,7 @@ class DiffView(QWidget):
         self._diff_row_meta = snap["row_meta"]
         self._by_content, self._dropped = snap["by_content"], snap["dropped"]
         self._diff_col_meta = snap["col_meta"]
+        self._nav_pos = snap["nav_pos"]  # 매트릭스가 그대로라 자리도 그대로
         self.panel_a._row_meta = snap["row_meta"]
         self.panel_b._row_meta = snap["row_meta"]
         self._merged_cells.clear()       # 제자리 — 모델이 참조로 든다
@@ -970,6 +1012,7 @@ class DiffView(QWidget):
         self._row_masks = []
         self._diff_row_meta = []   # 미리보기 잠금 해제
         self._diff_col_meta = None
+        self._nav_pos = None
         self._excluded_cols.clear()
         self.panel_a.table.set_excluded_cols(self._excluded_cols)
         self.panel_b.table.set_excluded_cols(self._excluded_cols)
@@ -1529,8 +1572,9 @@ class DiffView(QWidget):
     def _recompute_diff(self):
         self._merged_cells.clear()   # 제자리 비우기 — 선언부 주석 참조
         self._staged.clear()         # 〃
-        # 키가 바뀌면 같은 (r, c) 가 다른 셀을 뜻한다 — 취소 스택도 무효.
+        # 키가 바뀌면 같은 (r, c) 가 다른 셀을 뜻한다 — 취소 스택 · 이동 위치도 무효.
         self._undo_stack.clear()
+        self._nav_pos = None
         # 키 열이 바뀌면 동일 인덱스가 다른 의미가 될 수 있으므로 제외 상태도 리셋.
         self._excluded_cols.clear()
         self.panel_a.table.set_excluded_cols(self._excluded_cols)
@@ -1553,10 +1597,12 @@ class DiffView(QWidget):
     def _apply_diff_filter(self):
         # 숨김 행이 바뀌면 찾기 결과 목록도 달라진다 — 캐시를 버린다.
         self._invalidate_find_cache()
+        self._drop_stops()
         if not self._diff_matrix:
             self._update_minimap()
             self._refresh_freeze()
             return
+        self._note_sheet_count()
         # 목표 숨김 집합(desired)을 계산하고, 각 행의 '실제' 뷰 숨김 상태와 다를 때만
         # setRowHidden을 호출한다. 캐시(과거 _hidden_rows) 대신 isRowHidden으로 실제
         # 상태를 조회하므로, 모델 리셋이 숨김 상태를 초기화하는 플랫폼(실 Windows)에서도
@@ -1654,64 +1700,18 @@ class DiffView(QWidget):
         if self.next_diff_btn.isEnabled():
             self._goto_changed(+1)
 
-    def _iter_changed_cells(self):
-        """변경된 (r, c) 셀을 행 우선 순서로 yield. 숨겨진 행/제외 열은 제외."""
-        if not self._diff_matrix:
-            return
-        # 마스크로 '변경 없는 행'을 통째로 건너뛴 뒤, 켜진 비트만 훑는다.
-        masks = self._row_masks_checked()
-        keep = self._keep_mask()
-        is_hidden = self.panel_a.table.isRowHidden
-        for r in range(len(self._diff_matrix)):
-            m = masks[r] & keep
-            if not m or is_hidden(r):
-                continue
-            c = 0
-            while m:
-                if m & 1:
-                    yield (r, c)
-                m >>= 1
-                c += 1
+    def _nav_tables(self) -> tuple:
+        return (self.panel_a.table, self.panel_b.table)
 
-    def _current_anchor(self):
-        """현재 선택 셀(우선순위: panel_a → panel_b).
-        없으면 (0, -1) 반환 — A1부터 검사하기 위한 sentinel."""
-        for tbl in (self.panel_a.table, self.panel_b.table):
-            r, c = tbl._current_cell()
-            if r >= 0 and c >= 0:
-                return (r, c)
-        return (0, -1)
+    def _nav_data(self) -> tuple:
+        return (self._diff_matrix, self._row_masks_checked(), None, self._diff_row_meta or [],
+                self._diff_col_meta, (self._raw_data["a"], self._raw_data["b"]))
 
     def _goto_changed(self, direction: int):
         """direction=+1: 다음 변경 셀, -1: 이전 변경 셀."""
-        if not self._diff_matrix:
-            return
-        cells = list(self._iter_changed_cells())
-        if not cells:
-            self.status.showMessage("변경된 셀이 없습니다.")
-            return
-        anchor = self._current_anchor()
-        if direction > 0:
-            target = next((p for p in cells if p > anchor), None)
-            if target is None:
-                self.status.showMessage("마지막 변경 셀입니다.")
-                return
-        else:
-            target = next((p for p in reversed(cells) if p < anchor), None)
-            if target is None:
-                self.status.showMessage("첫 변경 셀입니다.")
-                return
-        r, c = target
-        # 양쪽 패널 동기 선택 + 화면 중앙으로 스크롤.
-        # 프로그램적 이동(변경점/찾기)은 주변 선택·수정자 상태와 무관하게 항상 깨끗한
-        # 단일 선택으로 착지해야 한다 → ClearAndSelect. setCurrentIndex는 호출 시점의
-        # 키보드 수정자에 따라 선택을 확장/토글해 이동 결과가 비결정적이 될 수 있다.
-        for tbl in (self.panel_a.table, self.panel_b.table):
-            tbl._move_current_cell(r, c)
-            if tbl.model().is_data_cell(r, c):
-                tbl.scrollTo(tbl.model().index(r, c), QAbstractItemView.PositionAtCenter)
-        # 이동 후 테이블에 키보드 포커스를 줘 방향키로 이어서 탐색 가능하게 한다
-        self.panel_a.table.setFocus()
+        if self._diff_matrix:
+            self._goto_stop(self._change_stops(), direction, "변경 셀", "변경",
+                            "변경된 셀이 없습니다.")
 
     def _focus_grid(self):
         """비교가 끝나면 키보드 포커스를 A 표로 넘긴다.
@@ -1744,7 +1744,7 @@ class DiffView(QWidget):
 
     def _iter_find_matches(self, match):
         """검색어와 일치하는 (r, c) 셀을 행 우선 순서로 yield.
-        diff 모드: 숨겨진 행/제외 열 제외, A/B 표시 텍스트 중 한쪽이라도 일치하면 매치.
+        diff 모드: 숨겨진 행/제외 열 제외(고정 행은 띠에 보이므로 포함), A/B 표시 텍스트 중 한쪽이라도 일치하면 매치.
         미리보기 모드(파일 1개만 로드)에서도 로드된 패널의 데이터를 검색한다.
 
         diff 모드는 _diff_matrix 튜플을 직접 읽는다(_iter_find_matches_diff) —
@@ -1776,10 +1776,10 @@ class DiffView(QWidget):
         dm = self._diff_matrix
         excl = self._excluded_cols
         staged = self._staged
-        is_hidden = self.panel_a.table.isRowHidden
+        hidden, frozen = self.panel_a.table.isRowHidden, self.panel_a.table.frozen_rows()
         cols = len(dm[0])
         for r in range(len(dm)):
-            if is_hidden(r):
+            if r >= frozen and hidden(r):
                 continue
             row = dm[r]
             for c in range(cols):
@@ -1849,15 +1849,7 @@ class DiffView(QWidget):
             if target is None:
                 target = cells[-1]
                 wrapped = "  | 끝에서부터 다시 검색함"
-        r, c = target
-        # 양쪽 패널 동기 선택 + 화면 중앙으로 스크롤.
-        # 프로그램적 이동(변경점/찾기)은 주변 선택·수정자 상태와 무관하게 항상 깨끗한
-        # 단일 선택으로 착지해야 한다 → ClearAndSelect. setCurrentIndex는 호출 시점의
-        # 키보드 수정자에 따라 선택을 확장/토글해 이동 결과가 비결정적이 될 수 있다.
-        for tbl in (self.panel_a.table, self.panel_b.table):
-            tbl._move_current_cell(r, c)
-            if tbl.model().is_data_cell(r, c):
-                tbl.scrollTo(tbl.model().index(r, c), QAbstractItemView.PositionAtCenter)
+        self._land_on(*target)
         idx = cells.index(target) + 1
         self.status.showMessage(f'찾기: "{term}" {idx}/{len(cells)}개 일치{wrapped}')
 
@@ -2527,9 +2519,11 @@ class DiffView(QWidget):
         names = []
         for name, snap, saved in jobs:
             names.append(name)
+            self._sheet_counts.pop(name, None)       # 저장으로 바뀌었다 — 다시 열 때 센다
             if self._sheet_cache.get(name) is snap:
                 del self._sheet_cache[name]
                 self._sheet_carry[name] = _carry_from_snap(name, snap, saved)
+        self._sync_sheet_tips()
         note = f" (다른 시트 {len(names)}개 포함: {', '.join(names)})" if names else ""
         carried, self._saving_carried = getattr(self, "_saving_carried", []), []
         if carried:
@@ -2573,6 +2567,7 @@ class DiffView(QWidget):
 
         def ident(r, c):
             return None if names[r] is None else (names[r], _col_name(self._diff_col_meta, c))
+        self._keep_nav_pos()
         merged = {ident(r, c) for (r, c) in self._merged_cells}
         staged = [(ident(r, c), d) for (r, c), d in self._staged.items()]
         self._post_save_carry = {
@@ -2588,6 +2583,7 @@ class DiffView(QWidget):
             "merged": {i for i in merged if i is not None},
             "staged": [(i, d) for i, d in staged if i is not None],
             "lost": sum(1 for i, _d in staged if i is None),
+            "nav": _nav_idents(rows, self._diff_col_meta, self._nav_pos),
             "diff_only": self.diff_only_btn.isChecked(),
         }
         clear_values_cache()
@@ -2613,6 +2609,7 @@ class DiffView(QWidget):
             rc = where(ident)
             if rc is not None:
                 self._merged_cells.add(rc)
+        self._nav_pos = _find_nav_pos(carry.get("nav"), rows, cols)
         if "excluded" in carry:
             self._excluded_cols.clear()
             self._excluded_cols.update(cols[i] for i in carry["excluded"]
@@ -2637,6 +2634,8 @@ class DiffView(QWidget):
 
     def _on_error(self, msg: str, *, saving=False):
         self._post_save_carry = None   # 다시 읽기가 실패했다 — 다음 비교에 옛 결정을 걸지 않는다
+        if self._pending_sheet_diff and self._sheet_check == "busy":
+            self._set_sheet_check("failed")      # 첫 비교가 끝나야 시작하는 판정 — 아직 돌지 않았다
         self.status.end_progress(owner=self._save_owner if saving else self._read_owner)
         self._set_buttons_enabled(True)
         self.status.showMessage(f"오류: {msg}")
@@ -2735,7 +2734,9 @@ class DiffView(QWidget):
         """기존 populate가 선택을 조용히 초기화하던 동작 재현.
         _populating 플래그로 selectionChanged 핸들러(자동 편집 적용)를 차단한다.
         선택 범위뿐 아니라 현재 인덱스(포커스 셀 테두리)까지 지워 완전 초기화한다 —
-        병합 준비/저장/취소 후 해당 셀이 여전히 선택된 것처럼 보이던 문제 방지."""
+        병합 준비/저장/취소 후 해당 셀이 여전히 선택된 것처럼 보이던 문제 방지.
+        서 있던 칸은 기억해 다음/이전 변경이 거기서 이어 간다."""
+        self._keep_nav_pos()
         for tbl in (self.panel_a.table, self.panel_b.table):
             tbl._populating = True
             try:
@@ -2844,6 +2845,7 @@ class DiffView(QWidget):
         보기'가 잘못된 행을 숨기거나 상태바 변경 셀 수가 어긋난다.
         """
         masks = self._row_masks_checked()
+        self._drop_stops()
         self._diff_matrix[r][c] = cell
         bit = 1 << c
         if cell[0] != STATUS_SAME:
