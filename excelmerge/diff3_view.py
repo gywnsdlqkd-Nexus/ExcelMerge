@@ -1122,7 +1122,7 @@ class Diff3View(QWidget):
         kr, kb = self._key_row, self._key_base
         name = ""
         if self._key_col >= 0 and kr < len(base) and 0 <= kb < len(base[kr]):
-            name = str(base[kr][kb]).strip()
+            name = name_text(base[kr][kb])
         l, b, r = self.paths()
         for p in {self._result_path, b} - {""}:
             save_sheet_key(p, self._current_sheet, kr, kb if self._key_col >= 0 else -1, name)

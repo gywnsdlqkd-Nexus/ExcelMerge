@@ -7,6 +7,7 @@
   묻지 않고 빈 셀이 저장됐다.
 """
 import os
+import re
 import time
 import zipfile
 
@@ -523,14 +524,14 @@ def test_three_way_notice_counts_formulas_of_a_new_row(win, ask, tmp_path):
 def test_reading_the_sheet_xml_does_not_hold_the_file(tmp_path, monkeypatch):
     """Windows 는 읽는 중인 파일을 바꾸지 못한다 — 압축을 푸는 동안 파일을 열어 두지 않는다."""
     p, new = _book(tmp_path / "a.xlsx", REPORT), _book(tmp_path / "new.xlsx", ORDERS)
-    real, done = cell_scan.uncached_formulas, []
+    real, done = loaders.zlib.decompress, []
 
-    def swap(z, name=None):
+    def swap(*args):
         os.replace(new, p)
         done.append(1)
-        return "xl/worksheets/sheet1.xml"
-    monkeypatch.setattr(loaders.ooxml, "readable_sheet_path", swap)
-    assert len(real(loaders._sheet_xml(p, "Data"))) == 3 and done == [1]
+        return real(*args)
+    monkeypatch.setattr(loaders.zlib, "decompress", swap)
+    assert len(cell_scan.uncached_formulas(loaders._sheet_xml(p, "Data"))) == 3 and done == [1]
 
 
 def test_save_waits_for_a_short_read(tmp_path):
@@ -555,3 +556,62 @@ def test_save_reports_a_file_that_stays_open(tmp_path):
         with pytest.raises(PermissionError):
             replace_file(str(src), str(dst), timeout=0.2)
     assert dst.read_bytes() == b"old"
+
+
+# ── 8) 시트가 많은 파일 · 통합문서 모양 ──────────────────────────────────────
+
+def test_many_sheets_do_not_reread_the_workbook_for_each_sheet(tmp_path, mode, monkeypatch):
+    """시트마다 통합문서 목록을 다시 읽어 시트 250개 파일의 폴더 비교가 4배 느려졌다."""
+    rows = {f"Store {i}": [["SKU", "Stock"], ["A-1", i], ["A-2", E("#N/A")]] for i in range(40)}
+    a = _book(tmp_path / "a.xlsx", rows)
+    b = write_book(str(tmp_path / "b.xlsx"), [
+        (n, [*(_cell(r, c, v) for r, row in enumerate(x) for c, v in enumerate(row)), raw(5, 0, '<c r="A6"/>')])
+        for n, x in rows.items()])
+    opened, real = [], zipfile.ZipFile
+
+    class Counted(real):
+        def __init__(self, *args, **kw):
+            opened.append(1)
+            super().__init__(*args, **kw)
+    monkeypatch.setattr(loaders.zipfile, "ZipFile", Counted)
+    assert folder_compare.content_equal(a, b)
+    assert len(opened) <= 6
+
+
+@pytest.mark.parametrize("change", ["prefix", "strict", "absolute", "case", "stored"])
+def test_sheets_are_found_in_unusual_packages(tmp_path, monkeypatch, change):
+    monkeypatch.setenv("EXCELMERGE_NATIVE", "0")
+    src = _book(tmp_path / "src.xlsx", {"First": [["x"]], "Größe & Co": [["ID", "V"], [1, E("#REF!")], [2, F("A1*2")]]})
+    out = str(tmp_path / "out.xlsx")
+    ns = b"http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    strict = {ns: b"http://purl.oclc.org/ooxml/spreadsheetml/main",
+              b"http://schemas.openxmlformats.org/officeDocument/2006/relationships":
+              b"http://purl.oclc.org/ooxml/officeDocument/relationships"}
+    with zipfile.ZipFile(src) as zi, zipfile.ZipFile(
+            out, "w", zipfile.ZIP_STORED if change == "stored" else zipfile.ZIP_DEFLATED) as zo:
+        for n in zi.namelist():
+            d = zi.read(n)
+            if change == "prefix" and n == "xl/workbook.xml":
+                d = re.sub(rb"<(/?)(workbook|sheets|sheet)\b", rb"<\1x:\2", d).replace(b"xmlns=", b"xmlns:x=")
+            elif change == "strict":
+                for old, new in strict.items():
+                    d = d.replace(old, new)
+            elif change == "absolute" and n.endswith("workbook.xml.rels"):
+                d = d.replace(b'Target="worksheets/', b'Target="/xl/worksheets/')
+            elif change == "case" and n.startswith("xl/worksheets/"):
+                n = n.replace("sheet2", "Sheet2")
+            zo.writestr(n, d)
+    assert cell_scan.error_cells(loaders._sheet_xml(out, "Größe & Co")) == [(1, 1, "#REF!")]
+    assert set(uncached_formulas(out, "Größe & Co")) == {(2, 1)}
+    assert loaders._sheet_xml(out, "nowhere") is None
+    assert cell_scan.error_cells(loaders._sheet_xml(out)) == []
+
+
+def test_a_file_replaced_between_reads_is_found_again(tmp_path, monkeypatch):
+    """찾아 둔 시트 위치가 지금 파일과 맞지 않으면 다시 찾는다."""
+    p = _book(tmp_path / "a.xlsx", {"Pad": [["x" * 500]], "Data": REPORT})
+    old = loaders._sheet_info(p, "Data")
+    _book(tmp_path / "a.xlsx", {"Data": REPORT})
+    real = loaders._sheet_info
+    monkeypatch.setattr(loaders, "_sheet_info", lambda *a, fresh=False: real(*a, fresh=True) if fresh else old)
+    assert len(uncached_formulas(p, "Data")) == 3

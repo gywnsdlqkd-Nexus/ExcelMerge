@@ -9,6 +9,7 @@ import re
 import csv
 import json
 import html
+import zlib
 import zipfile
 import threading
 import contextlib
@@ -143,6 +144,7 @@ def clear_values_cache() -> None:
     with _values_cache_lock:
         _values_cache.clear()
         _uncached_cache.clear()
+        _sheet_info_cache.clear()
 
 
 # 파이썬 전용 읽기 문맥(읽기 설계 v2 6.3·7.4) — 스레드마다 따로. 이 안의 load_values_any 는
@@ -329,24 +331,64 @@ def _fill_errors(rows: list, path: str, sheet_name=None) -> list:
     return rows
 
 
+# 통합문서의 시트 위치 — 시트마다 통합문서 목록을 다시 읽으면 시트가 수백 개인 파일의 폴더 비교가 몇 배 느려진다.
+_SHEET_INFO_MAX = 64          # 폴더 비교는 여러 파일쌍을 동시에 읽는다
+_sheet_info_cache: "OrderedDict[tuple, list]" = OrderedDict()
+
+
+def _sheet_info(path: str, sheet_name=None, *, fresh: bool = False):
+    """시트 XML 의 ZipInfo(sheet_name None 이면 첫 시트). xlsx/xlsm 모양이 아니거나 그 시트가 없으면 None."""
+    st = os.stat(path)
+    key = (os.path.abspath(path), st.st_mtime_ns, st.st_size)
+    with _values_cache_lock:
+        sheets = None if fresh else _sheet_info_cache.get(key)
+        if sheets is not None:
+            _sheet_info_cache.move_to_end(key)
+    if sheets is None:
+        try:
+            with zipfile.ZipFile(path) as z:
+                sheets = [(name, z.getinfo(part) if part else None) for name, part in ooxml.readable_sheets(z)]
+        except (zipfile.BadZipFile, KeyError, ooxml.ET.ParseError):     # .xls · .xlsb 등
+            sheets = []
+        with _values_cache_lock:
+            _sheet_info_cache[key] = sheets
+            while len(_sheet_info_cache) > _SHEET_INFO_MAX:
+                _sheet_info_cache.popitem(last=False)
+    return next((info for name, info in sheets if sheet_name is None or name == sheet_name), None)
+
+
 def _sheet_xml(path: str, sheet_name=None):
     """시트 XML 바이트. xlsx/xlsm 모양이 아니거나 그 시트가 없으면 None.
 
-    파일을 통째로 읽고 바로 닫는다 — 압축을 푸는 동안 열어 두면 그 사이의 저장이 파일을 바꿔 넣지 못한다."""
-    try:
-        with open(path, "rb") as f:
-            head = f.read(2)
-            raw = head + f.read() if head == b"PK" else b""
-        if not raw:
+    그 시트의 압축된 바이트만 읽고 바로 닫는다 — 압축을 푸는 동안 열어 두면 그 사이의 저장이 파일을 바꿔 넣지
+    못한다. 찾아 둔 위치가 파일과 맞지 않으면(그 사이에 바뀜) 한 번만 다시 찾는다."""
+    for fresh in (False, True):
+        try:
+            info = _sheet_info(path, sheet_name, fresh=fresh)
+            return _zip_member(path, info) if info is not None else None
+        except OSError:
             return None
-        with zipfile.ZipFile(io.BytesIO(raw)) as z:
-            part = ooxml.readable_sheet_path(z, sheet_name)
-            return z.read(part) if part else None
-    except (OSError, zipfile.BadZipFile, KeyError):
-        return None
-    except Exception:                       # 지원하지 않는 압축 등 — 값은 calamine 이 읽었다
-        log.warning("시트 XML 을 읽지 못했습니다: %s", path, exc_info=True)
-        return None
+        except Exception:                   # 지원하지 않는 압축 등 — 값은 calamine 이 읽었다
+            if fresh:
+                log.warning("시트 XML 을 읽지 못했습니다: %s", path, exc_info=True)
+    return None
+
+
+def _zip_member(path: str, info: zipfile.ZipInfo) -> bytes:
+    with open(path, "rb") as f:
+        f.seek(info.header_offset)
+        head = f.read(30)
+        if head[:4] != b"PK\x03\x04":
+            raise zipfile.BadZipFile("local header")
+        f.seek(int.from_bytes(head[26:28], "little") + int.from_bytes(head[28:30], "little"), os.SEEK_CUR)
+        data = f.read(info.compress_size)
+    if info.compress_type == zipfile.ZIP_DEFLATED:
+        data = zlib.decompress(data, -15, max(info.file_size, 1))
+    elif info.compress_type != zipfile.ZIP_STORED:
+        raise NotImplementedError("zip compression %d" % info.compress_type)
+    if zlib.crc32(data) != info.CRC:
+        raise zipfile.BadZipFile("CRC")
+    return data
 
 
 def _without_new_errors(path: str):
@@ -926,17 +968,6 @@ def uncached_formulas(path: str, sheet_name=None, *, scan: bool = True) -> dict:
     return found
 
 
-def _same_sheet_xml(path_a: str, path_b: str, sheet_name) -> bool:
-    """두 파일의 시트 XML 이 바이트까지 같은가 — zip 의 크기 · CRC 만 본다(압축을 풀지 않는다)."""
-    seen = []
-    for p in (path_a, path_b):
-        with zipfile.ZipFile(p) as z:
-            part = ooxml.readable_sheet_path(z, sheet_name)
-            info = z.getinfo(part) if part else None
-            seen.append((info.file_size, info.CRC) if info else None)
-    return seen[0] == seen[1]
-
-
 def same_uncached_formulas(path_a: str, path_b: str, sheet_name=None) -> bool:
     """**값이 모두 같은** 두 시트에서 결과가 저장되지 않은 수식의 본문도 같은가.
 
@@ -945,16 +976,21 @@ def same_uncached_formulas(path_a: str, path_b: str, sheet_name=None) -> bool:
     if not path_a or not path_b:
         return True
     try:
-        if _same_sheet_xml(path_a, path_b, sheet_name):
+        # 시트 XML 이 바이트까지 같으면(zip 의 크기 · CRC) 압축을 풀지 않는다. .xls 등은 둘 다 None 이다.
+        a, b = (_sheet_info(p, sheet_name) for p in (path_a, path_b))
+        if (a and (a.file_size, a.CRC)) == (b and (b.file_size, b.CRC)):
             return True
-    except Exception:                       # .xls 등 zip 이 아닌 파일 — 결과가 없는 수식을 알 수 없다
+        # 시트가 수백 개인 파일도 도므로 캐시(uncached_formulas)를 거치지 않고 시트마다 파일을 한 번만 연다
+        xml = [_zip_member(p, info) if info else b"<x/>" for p, info in ((path_a, a), (path_b, b))]
+        a, b = (cell_scan.uncached_formulas(x) for x in xml)
+        if a == b:
+            return True
+        where = {pos for pos in a.keys() | b.keys() if a.get(pos) != b.get(pos)}
+        fa, fb = (cell_scan.formulas_at(x, where) for x in xml)
+        return all(fa.get(pos) == fb.get(pos) for pos in where)
+    except Exception:                       # 읽을 수 없는 모양 — 값 비교의 답을 따른다
+        log.debug("결과가 없는 수식을 비교하지 못했습니다: %s · %s", path_a, path_b, exc_info=True)
         return True
-    a, b = uncached_formulas(path_a, sheet_name), uncached_formulas(path_b, sheet_name)
-    if a == b:
-        return True
-    where = {pos for pos in a.keys() | b.keys() if a.get(pos) != b.get(pos)}
-    fa, fb = (cell_scan.formulas_at(_sheet_xml(p, sheet_name) or b"<x/>", where) for p in (path_a, path_b))
-    return all(fa.get(pos) == fb.get(pos) for pos in where)
 
 
 def list_sheet_names(path: str) -> list[str]:

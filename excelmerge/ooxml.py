@@ -107,22 +107,20 @@ def first_sheet_path(z, require_worksheet_type: bool = False) -> str:
     return path_for_rid(z, entries[0][1], require_worksheet_type)
 
 
-def readable_sheet_path(z, sheet_name=None) -> str:
-    """읽기용 — 이름(None 이면 첫 시트)의 실제 zip 멤버. 없으면 None(다른 시트로 물러서지 않는다).
+def readable_sheets(z) -> list:
+    """읽기용 — [(시트 이름, 실제 zip 멤버 또는 None)] 문서 순서. 목록과 관계를 한 번만 읽는다.
     'Strict Open XML' 처럼 이름공간이 다른 통합문서도 찾는다(값 읽기 도구가 읽는 파일이다)."""
-    path = sheet_path_by_name(z, sheet_name) if sheet_name else first_sheet_path(z)
-    if path is None:
-        try:
-            found = [el for el in ET.fromstring(z.read(WORKBOOK_XML)).iter()
-                     if el.tag.rpartition("}")[2] == "sheet"]
-        except Exception:
-            return None
-        el = next((x for x in found if sheet_name is None or x.get("name") == sheet_name), None)
-        rid = next((v for k, v in el.attrib.items() if k.endswith("}id")), None) if el is not None else None
-        path = path_for_rid(z, rid, False)
-    if path is None or path in z.namelist():
-        return path
-    return next((n for n in z.namelist() if n.lower() == path.lower()), None)
+    entries = sheet_entries(z)
+    if not any(rid for _name, rid in entries):
+        entries = [(el.get("name"), next((v for k, v in el.attrib.items() if k.endswith("}id")), None))
+                   for el in ET.fromstring(z.read(WORKBOOK_XML)).iter() if el.tag.rpartition("}")[2] == "sheet"]
+    parts = {}
+    for rel in ET.fromstring(z.read(WORKBOOK_RELS)):
+        parts.setdefault(rel.get("Id"), rel_target_to_path(rel.get("Target", "")))
+    members = {n.lower(): n for n in z.namelist()}
+    members.update((n, n) for n in z.namelist())
+    paths = [(name, parts.get(rid)) for name, rid in entries]
+    return [(name, p and (members.get(p) or members.get(p.lower()))) for name, p in paths]
 
 
 def active_sheet_path(z, require_worksheet_type: bool = True) -> str:
