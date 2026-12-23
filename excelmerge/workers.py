@@ -6,7 +6,7 @@ import time
 
 from PyQt5.QtCore import QThread, pyqtSignal
 
-from .loaders import load_values_any, load_formula_flags_any
+from .loaders import align_json_pair, load_values_any, load_formula_flags_any
 from .diff_engine import (
     compute_diff, count_changed_masked, count_dropped_key_rows, keep_mask,
     row_change_masks,
@@ -124,6 +124,7 @@ class LoadWorker(QThread):
                     fb = ex.submit(_load, self.path_b, "b")
                     a = fa.result()
                     b = fb.result()
+                a, b = align_json_pair(self.path_a, self.path_b, a, b)
             finally:
                 log.info(scope.finish())
 

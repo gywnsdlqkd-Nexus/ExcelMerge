@@ -22,7 +22,9 @@ from .colref import get_column_letter
 from .diff_engine import (column_tags, count_changed_masked, keep_mask, match_columns,
                           usable_col_meta,
                           row_change_masks)
-from .loaders import SAVABLE_EXTS, list_sheet_names, clear_values_cache, text_decode_note
+from .loaders import (
+    SAVABLE_EXTS, list_sheet_names, clear_values_cache, json_section_note, text_decode_note,
+)
 from .panels import FilePanel
 from .prefs import (load_key_prefs, load_last_key, save_last_key, forget_last_key,
                     load_last_key_name, load_last_excluded, save_last_excluded,
@@ -1174,9 +1176,11 @@ class DiffView(QWidget):
         return f"  | 열 이름 기준 비교{tail}"
 
     def _decode_notes_label(self) -> str:
-        """CSV · JSON 을 읽으며 바꾼 글자 안내(짝 없는 UTF-16 서로게이트 등) — 조용히 바꾸지 않게 알린다."""
+        """CSV · JSON 을 읽은 방법 안내(추정한 인코딩 · 손상된 바이트 · 서로 다른 표 항목) — 칸만 보아서는
+        모르는 일을 알린다. 두 파일의 이름이 같아 문구도 같으면 한 번만 쓴다."""
         notes = [text_decode_note(p) for p in self._memory_paths()]
-        return "".join(f"  | {n}" for n in notes if n)
+        notes.append(json_section_note(self._raw_data["a"], self._raw_data["b"]))
+        return "".join(f"  | {n}" for n in dict.fromkeys(notes) if n)
 
     def _excluded_cols_label(self) -> str:
         """상태 메시지에 붙일 " | 검사 제외 열: C, D" — 제외가 없으면 빈 문자열."""
@@ -1833,6 +1837,18 @@ class DiffView(QWidget):
                     out.add((r, c))
         return out
 
+    def _json_extra_cells(self, cells, direction: str) -> set:
+        """보내는 파일이 JSON 일 때 표에 속하지 않는 항목(표 아래에 붙인 경로 행)의 칸 — 레코드가 아니라서
+        받는 표에 넣으면 경로가 키로 적힌 행이 생긴다."""
+        i = 0 if direction == DIR_A2B else 1
+        src = self._raw_data["ab"[i]]
+        extra = getattr(src, "extra_rows", 0)
+        if not extra:
+            return set()
+        first, meta = len(src) - extra, self._diff_row_meta or []
+        return {(r, c) for (r, c) in cells
+                if r < len(meta) and meta[r][i] is not None and meta[r][i] >= first}
+
     def _target_lacks_sheet(self, direction: str) -> str:
         """direction 으로 받는 파일에 지금 시트가 없으면 그 파일 이름('A'/'B'), 있으면 ''.
         시트 목록을 모르는 파일(CSV·JSON·읽기 실패)은 막지 않는다."""
@@ -1915,6 +1931,14 @@ class DiffView(QWidget):
         # 비교가 안 되게 위험하다. 조용히 빼면 '준비했는데 저장이 안 됐다' 가 되므로 센다.
         # ★ 행째 확장보다 **먼저** 뺀다 — 쓸 수 없는 칸에서 확장이 시작되면, 대상에 없는 열을 고른
         #   사용자에게 거절 대신 고르지 않은 새 행이 통째로 준비됐다(검수 보완 F4).
+        outside = self._json_extra_cells(cells, direction)
+        cells -= outside
+        if outside and not cells:
+            QMessageBox.information(
+                self, "알림",
+                "선택한 행은 JSON 표에 속하지 않는 항목입니다.\n"
+                "이 항목은 비교만 지원하며 병합할 수 없습니다.")
+            return
         skipped = self._unmergeable_cells(cells, direction)
         if skipped:
             cells -= skipped
@@ -1969,6 +1993,8 @@ class DiffView(QWidget):
         note = ""
         if skipped:
             note = f"  | 반대쪽 파일에 없는 열 {len({c for _r, c in skipped})}개 제외됨"
+        if outside:
+            note += f"  | JSON 표에 속하지 않는 행 {len({r for r, _c in outside})}개 제외됨"
         if released:
             note += f"  | 같은 행의 반대 방향 병합 준비 {len(released)}개 해제됨"
         self._show_staged(f"병합 준비: 셀 {len(self._staged)}개{note}",

@@ -200,15 +200,15 @@ def _lone_rows():
 
 @pytest.mark.parametrize("enc,bom", [("utf-16-le", b"\xff\xfe"), ("utf-16-be", b"\xfe\xff")])
 def test_a_lone_surrogate_in_a_bom_utf16_csv_is_replaced_with_a_note(tmp_path, enc, bom):
-    """BOM 이 있는 정상 UTF-16(바이트 수 짝수)에 짝 없는 서로게이트 한 글자만 있으면 그 글자만 대체 문자로
-    읽고 안내를 남긴다 — 예전엔 파일 전체를 '깨져 있음' 으로 거절했다(검수 보완 3회차 F8)."""
+    """BOM 이 있는 정상 UTF-16(바이트 수 짝수)에 짝 없는 서로게이트 한 글자만 있으면 그 글자만 \\uNNNN 꼴로
+    보이고 안내를 남긴다 — 예전엔 파일 전체를 '깨져 있음' 으로 거절했다(검수 보완 3회차 F8)."""
     from excelmerge.loaders import load_csv_as_matrix, text_decode_note
     rows, text = _lone_rows()
     p = tmp_path / "lone.csv"
     p.write_bytes(bom + text.encode(enc, "surrogatepass"))
     m = load_csv_as_matrix(str(p))
     assert len(m) == 41
-    assert m[6][2] == "잘린 이모지 \ufffd 끝"
+    assert m[6][2] == "잘린 이모지 \\ud83d 끝"
     assert [r for i, r in enumerate(m) if i != 6] == [r for i, r in enumerate(rows) if i != 6]
     note = text_decode_note(str(p))
     assert "손상된 문자 1개" in note and "lone.csv" in note
@@ -224,7 +224,7 @@ def test_a_lone_surrogate_in_a_bom_utf16_json_is_replaced(tmp_path):
     body = '[{"ID": "1", "T": "a\ud83d"}, {"ID": "2", "T": "b"}]'
     p.write_bytes(b"\xff\xfe" + body.encode("utf-16-le", "surrogatepass"))
     m = load_json_as_matrix(str(p))
-    assert m[1][1] == "a\ufffd" and m[2][1] == "b"
+    assert m[1][1] == "a\\ud83d" and m[2][1] == "b"
     assert "손상된 문자 1개" in text_decode_note(str(p))
 
 

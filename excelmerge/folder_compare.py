@@ -15,7 +15,8 @@ from concurrent.futures import ThreadPoolExecutor
 from .logutil import log
 
 from .loaders import (
-    SUPPORTED_EXTS, EXCEL_EXTS, load_values_any, list_sheet_names,
+    SUPPORTED_EXTS, EXCEL_EXTS, align_json_pair, load_values_any, list_sheet_names,
+    text_damage,
 )
 from . import native, native_read
 
@@ -115,7 +116,9 @@ def content_equal(path_a: str, path_b: str, *, native_scope=None) -> bool:
 def _content_equal_py(path_a: str, path_b: str) -> bool:
     """지원 형식(xlsx/json/uasset)의 '논리적 내용'이 같은지 — 바이트가 다를 때만 쓰는 보정.
     - xlsx 계열: 시트 이름 목록이 같고, 각 시트의 계산값 매트릭스가 모두 같으면 True.
-    - json/uasset: 비교용 매트릭스가 같으면 True.
+    - json: 같은 항목을 표로 맞춘 매트릭스(표 밖의 항목 포함)와 표 항목의 이름이 모두 같으면 True.
+    - csv/tsv/uasset: 비교용 매트릭스가 같으면 True.
+    - 글자 파일에 손상된 바이트가 있으면 그 값까지 같아야 True.
     로드 실패/미지원 확장자는 False(=바이트 판정 유지 → modified)."""
     ext = os.path.splitext(path_a)[1].lower()
     try:
@@ -129,7 +132,12 @@ def _content_equal_py(path_a: str, path_b: str) -> bool:
                     return False
             return True
         if ext in (".json", ".uasset", ".csv", ".tsv"):
-            return load_values_any(path_a) == load_values_any(path_b)
+            a, b = load_values_any(path_a), load_values_any(path_b)
+            if ext == ".json":
+                a, b = align_json_pair(path_a, path_b, a, b)
+                if a.section != b.section:
+                    return False
+            return a == b and text_damage(path_a) == text_damage(path_b)
     except Exception:
         return False
     return False
