@@ -2913,9 +2913,21 @@ def _renumber_after_delete(sheetdata, deleted):
         for c_el in row_el:
             f_el = c_el.find(_TAG_F)
             if f_el is not None and f_el.get("ref"):
+                if f_el.get("t") == "dataTable":
+                    _check_table_head(f_el.get("ref"), deleted)
                 f_el.set("ref", _shift_ref_rows(f_el.get("ref"), sorted_deleted))
                 if f_el.get("t") == "dataTable":
                     _shift_table_inputs(f_el, deleted, sorted_deleted)
+
+
+def _check_table_head(ref, deleted) -> None:
+    """데이터 표의 바로 위 행(수식 · 입력 값)만 지우는 저장을 막는다. 그 자리에 올라온 행을 수식으로 읽어 결과가 모두
+    틀리고, 올라온 행이 입력 셀이면 Excel 이 파일을 열지 못한다(Excel 도 이 삭제를 허용하지 않는다)."""
+    area = row_shift._parse_area(ref)
+    if area and area[1] - 1 in deleted:
+        raise row_shift.TableEditError(
+            f"데이터 표({ref})의 첫 행인 {area[1] - 1}행이 삭제되어 저장할 수 없습니다.\n"
+            "해당 행을 병합 준비에서 제외한 후 다시 저장하세요.\n원본 파일은 변경되지 않았습니다.")
 
 
 def _shift_table_inputs(f_el, deleted, sorted_deleted) -> None:

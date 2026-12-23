@@ -141,23 +141,33 @@ def test_a_replaced_error_cell_drops_its_metadata(tmp_path):
     assert b"vm=" not in cell and b"cm=" not in cell
 
 
+def _data_table(path):
+    def build(wb):
+        ws = wb["Data"]
+        ws["G12"], ws["G13"], ws["F4"], ws["G4"] = 3, 4, 1, 12
+    src = _xlsx(path, ROWS, build)
+    cell = re.search(r'<c r="G4"[^>]*>', _part(src, SHEET).decode()).group(0)
+    return _edit(src, {SHEET: (cell, cell + '<f t="dataTable" ref="G4:I6" dt2D="1" dtr="1" r1="G12" r2="G13"/>')})
+
+
 @pytest.mark.parametrize("delete, want", [
     ({2}, {"r1": "G11", "r2": "G12"}),
-    ({3}, {"r1": "G11", "r2": "G12"}),
+    ({5}, {"r1": "G11", "r2": "G12"}),
     ({12}, {"r1": "G12", "r2": "G12", "del1": "1"}),       # 입력 셀이 지워지면 Excel 처럼 표시만 한다
     ({12, 13}, {"r1": "G12", "r2": "G13", "del1": "1", "del2": "1"}),
 ])
 def test_data_table_inputs_follow_removed_rows(tmp_path, delete, want):
-    def build(wb):
-        ws = wb["Data"]
-        ws["G12"], ws["G13"], ws["F4"], ws["G4"] = 3, 4, 1, 12
-    src = _xlsx(tmp_path / "b.xlsx", ROWS, build)
-    xml = _part(src, SHEET).decode()
-    cell = re.search(r'<c r="G4"[^>]*>', xml).group(0)
-    _edit(src, {SHEET: (cell, cell + '<f t="dataTable" ref="G4:I6" dt2D="1" dtr="1" r1="G12" r2="G13"/>')})
-    out = _save(src, tmp_path, delete_row_nums=delete)
+    out = _save(_data_table(tmp_path / "b.xlsx"), tmp_path, delete_row_nums=delete)
     f = next(etree.fromstring(_part(out, SHEET)).iter(f"{{{NS['m']}}}f"))
     assert {k: f.get(k) for k in ("r1", "r2", "del1", "del2") if f.get(k)} == want
+
+
+def test_the_formula_row_of_a_data_table_cannot_be_removed_alone(tmp_path):
+    src = _data_table(tmp_path / "b.xlsx")
+    with pytest.raises(row_shift.TableEditError, match="G4:I6.*3행"):
+        _save(src, tmp_path, delete_row_nums={2, 3})
+    out = _save(src, tmp_path, delete_row_nums={3, 4, 5, 6})        # 표 전체를 함께 지우면 그대로 저장한다
+    assert b"dataTable" not in _part(out, SHEET)
 
 
 # ── 4) 표 ───────────────────────────────────────────────────────────────────
