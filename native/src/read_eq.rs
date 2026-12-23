@@ -222,8 +222,10 @@ pub enum DClass {
 /// A supported cell: what its Python text depends on.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Cls<'a> {
-    /// Empty, any error, or the empty string: Python text "".
+    /// Empty, or the empty string: Python text "".
     Empty,
+    /// An error cell: its error text (Python: ErrorText, equal to the same plain text).
+    Err(&'static str),
     /// A non-empty string.
     Str(&'a str),
     Bool(bool),
@@ -290,10 +292,26 @@ pub fn classify_date(x: &ExcelDateTime) -> Result<(DClass, i64), NotSure> {
     }
 }
 
+/// The text of an error cell, as the file stores it.
+pub fn error_text(e: &calamine::CellErrorType) -> &'static str {
+    use calamine::CellErrorType::*;
+    match e {
+        Div0 => "#DIV/0!",
+        NA => "#N/A",
+        Name => "#NAME?",
+        Null => "#NULL!",
+        Num => "#NUM!",
+        Ref => "#REF!",
+        Value => "#VALUE!",
+        GettingData => "#GETTING_DATA",
+    }
+}
+
 /// Classifies one stored cell (memo 5.1).
 pub fn classify(d: &Data) -> Result<Cls<'_>, NotSure> {
     match d {
-        Data::Empty | Data::Error(_) => Ok(Cls::Empty),
+        Data::Empty => Ok(Cls::Empty),
+        Data::Error(e) => Ok(Cls::Err(error_text(e))),
         Data::String(s) => Ok(if s.is_empty() { Cls::Empty } else { Cls::Str(s.as_str()) }),
         Data::Bool(b) => Ok(Cls::Bool(*b)),
         Data::Float(v) => {
@@ -341,19 +359,23 @@ fn cell_eq(a: &Cls<'_>, b: &Cls<'_>) -> Result<bool, NotSure> {
         (Empty, Empty) => Ok(true),
         (Empty, _) | (_, Empty) => Ok(false),
         (Str(x), Str(y)) => Ok(x == y),
+        (Err(x), Err(y)) => Ok(x == y),
+        (Err(x), Str(y)) | (Str(y), Err(x)) => Ok(x == y),
+        // no number, date or bool has an error's text
+        (Err(_), _) | (_, Err(_)) => Ok(false),
         (Str(s), Bool(v)) | (Bool(v), Str(s)) => Ok(*s == if *v { "true" } else { "false" }),
-        (Str(_), Num(_)) | (Num(_), Str(_)) => Err(NotSure("M.num_text")),
-        (Str(_), Date(..)) | (Date(..), Str(_)) => Err(NotSure("M.date_text")),
+        (Str(_), Num(_)) | (Num(_), Str(_)) => Result::Err(NotSure("M.num_text")),
+        (Str(_), Date(..)) | (Date(..), Str(_)) => Result::Err(NotSure("M.date_text")),
         (Bool(x), Bool(y)) => Ok(x == y),
         (Bool(_), Num(_)) | (Num(_), Bool(_)) => Ok(false),
         (Bool(_), Date(..)) | (Date(..), Bool(_)) => Ok(false),
         (Num(x), Num(y)) => Ok(x == y),
-        (Num(_), Date(..)) | (Date(..), Num(_)) => Err(NotSure("M.num_date")),
+        (Num(_), Date(..)) | (Date(..), Num(_)) => Result::Err(NotSure("M.num_date")),
         (Date(c1, k1), Date(c2, k2)) => {
             if c1 == c2 {
                 Ok(k1 == k2)
             } else {
-                Err(NotSure("M.date_class"))
+                Result::Err(NotSure("M.date_class"))
             }
         }
     }
@@ -519,7 +541,8 @@ pub fn date_text(x: &ExcelDateTime) -> Result<String, NotSure> {
 /// The Python text of one stored cell (B's rule table 5.1).
 pub fn cell_text(d: &Data) -> Result<String, NotSure> {
     match d {
-        Data::Empty | Data::Error(_) => Ok(String::new()),
+        Data::Empty => Ok(String::new()),
+        Data::Error(e) => Ok(error_text(e).to_string()),
         Data::String(s) => Ok(s.clone()),
         Data::Bool(b) => Ok(if *b { "true".into() } else { "false".into() }),
         Data::Float(v) => float_text(*v),
@@ -592,5 +615,10 @@ mod tests {
         assert!(cell_eq(&Num(0.0), &Num(-0.0)).unwrap());
         assert!(cell_eq(&Str("1"), &Num(1.0)).is_err());
         assert!(!cell_eq(&Empty, &Num(1.0)).unwrap());
+        assert!(cell_eq(&Err("#N/A"), &Err("#N/A")).unwrap());
+        assert!(cell_eq(&Str("#N/A"), &Err("#N/A")).unwrap());
+        assert!(!cell_eq(&Err("#REF!"), &Err("#N/A")).unwrap());
+        assert!(!cell_eq(&Err("#N/A"), &Empty).unwrap());
+        assert!(!cell_eq(&Num(1.0), &Err("#N/A")).unwrap());
     }
 }

@@ -16,6 +16,7 @@ from .logutil import log
 
 from .loaders import (
     SUPPORTED_EXTS, EXCEL_EXTS, load_values_any, list_sheet_names,
+    same_uncached_formulas,
 )
 from . import native, native_read
 
@@ -115,6 +116,7 @@ def content_equal(path_a: str, path_b: str, *, native_scope=None) -> bool:
 def _content_equal_py(path_a: str, path_b: str) -> bool:
     """지원 형식(xlsx/json/uasset)의 '논리적 내용'이 같은지 — 바이트가 다를 때만 쓰는 보정.
     - xlsx 계열: 시트 이름 목록이 같고, 각 시트의 계산값 매트릭스가 모두 같으면 True.
+      계산 결과가 저장되지 않은 수식은 값으로 비교할 수 없어 수식 본문까지 같아야 한다.
     - json/uasset: 비교용 매트릭스가 같으면 True.
     로드 실패/미지원 확장자는 False(=바이트 판정 유지 → modified)."""
     ext = os.path.splitext(path_a)[1].lower()
@@ -125,7 +127,8 @@ def _content_equal_py(path_a: str, path_b: str) -> bool:
             if sheets_a != sheets_b:
                 return False
             for sh in (sheets_a or [None]):   # 시트명 취득 실패 시 첫 시트만
-                if load_values_any(path_a, None, sh) != load_values_any(path_b, None, sh):
+                if (load_values_any(path_a, None, sh) != load_values_any(path_b, None, sh)
+                        or not same_uncached_formulas(path_a, path_b, sh)):
                     return False
             return True
         if ext in (".json", ".uasset", ".csv", ".tsv"):

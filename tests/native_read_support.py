@@ -239,7 +239,7 @@ def oracle_values(path, sheet=None):
 
 def py_calamine_cells(path, sheet=None):
     """(sheet_names, rows) from python-calamine exactly as _load_values_calamine reads them,
-    without stringification; raises what python-calamine raises."""
+    without stringification (error cells filled in); raises what python-calamine raises."""
     from excelmerge import loaders
     cal = loaders._get_calamine()
     wb = cal.load_workbook(str(path))
@@ -253,7 +253,8 @@ def py_calamine_cells(path, sheet=None):
             return names, []
         if name is None:
             return names, []
-        return names, wb.get_sheet_by_name(name).to_python(skip_empty_area=False)
+        rows = wb.get_sheet_by_name(name).to_python(skip_empty_area=False)
+        return names, loaders._fill_errors(rows, str(path), name)
     finally:
         wb.close()
 

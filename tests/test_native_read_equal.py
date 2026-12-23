@@ -59,8 +59,10 @@ def _two(tmp_path, cells_a, cells_b, name="S", **kw):
 SUPPORTED_PAIRS = {
     "num_1_vs_1.0": ([num(0, 0, "1")], [num(0, 0, "1.0")], True),
     "neg_zero": ([num(0, 0, "-0")], [num(0, 0, "0")], True),
-    "error_empty_emptytext": ([err(0, 0), istr(0, 1, ""), num(0, 2, "1")],
-                              [fstr(0, 0, ""), num(0, 2, "1")], True),
+    "empty_emptytext": ([istr(0, 1, ""), num(0, 2, "1")], [fstr(0, 0, ""), num(0, 2, "1")], True),
+    "error_vs_emptytext": ([err(0, 0), num(0, 2, "1")], [fstr(0, 0, ""), num(0, 2, "1")], False),
+    "error_vs_its_text": ([err(0, 0), num(0, 2, "1")], [istr(0, 0, "#N/A"), num(0, 2, "1")], True),
+    "two_errors": ([err(0, 0), num(0, 2, "1")], [err(0, 0, "#REF!"), num(0, 2, "1")], False),
     "bool_vs_true_text": ([boolean(0, 0, "1"), boolean(0, 1, "0")], [istr(0, 0, "true"), istr(0, 1, "false")], True),
     "bool_vs_True_text": ([boolean(0, 0, "1")], [istr(0, 0, "True")], False),
     "trailing_error": ([num(0, 0, "1")], [num(0, 0, "1"), err(0, 3)], False),

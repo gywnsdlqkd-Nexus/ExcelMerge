@@ -6,7 +6,7 @@ import time
 
 from PyQt5.QtCore import QThread, pyqtSignal
 
-from .loaders import load_values_any, load_formula_flags_any
+from .loaders import load_values_any, load_formula_flags_any, uncached_formulas
 from .diff_engine import (
     compute_diff, count_changed_masked, count_dropped_key_rows, keep_mask,
     row_change_masks,
@@ -14,7 +14,7 @@ from .diff_engine import (
 from .folder_compare import compare_folders, refine_modified
 from . import native_read
 from .xlsx_writer import (RefBreaksError, _is_file_locked, _promote_empty_cols_to_delete,
-                          _write_patches_to_file)
+                          _write_patches_to_file, replace_file)
 from . import native
 from .logutil import log
 from .merge_build import build_side_patches, deleted_rows, expand_whole_rows, new_row_blanks
@@ -114,8 +114,10 @@ class LoadWorker(QThread):
             def _load(path, side):
                 if not path:
                     return []
-                return load_values_any(path, _make_progress(side), self.sheet_name,
+                data = load_values_any(path, _make_progress(side), self.sheet_name,
                                        native_scope=scope)
+                uncached_formulas(path, self.sheet_name)      # 비교 완료 안내 · 저장 확인이 쓴다
+                return data
 
             self.progress.emit("A/B 파일을 불러오는 중...")
             try:
@@ -511,7 +513,7 @@ class StagedMergeWorker(QThread):
                 n = 0
                 for plan in group:
                     n += self._write_plan(plan, allow_ref_breaks, base=work)
-                os.replace(work, path)
+                replace_file(work, path)
             finally:
                 if os.path.exists(work):
                     os.remove(work)

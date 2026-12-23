@@ -1,7 +1,7 @@
 """diff 엔진 — 키 열 기반/행 순서 기반 비교 (excel_diff_merge.py에서 분리)."""
 from collections import Counter
 
-from .constants import STATUS_SAME, STATUS_ADDED, STATUS_MODIFIED
+from .constants import STATUS_SAME, STATUS_ADDED, STATUS_MODIFIED, ErrorText
 
 
 def match_key(value) -> str:
@@ -11,7 +11,10 @@ def match_key(value) -> str:
     추출본 비교에서 26건). 그대로 비교하면 같은 행이 '삭제 + 신규'로 갈라져 신규 수가 부풀고,
     병합하면 같은 키 행이 하나 더 생긴다. 맞춘 뒤 키 칸의 대소문자 차이는 칸 변경으로 보인다.
     한 파일에 대소문자만 다른 키가 둘 이상 있으면 그 키는 접지 않는다(split_case_keys · row_key).
+    오류 칸(#N/A …)은 키가 될 수 없다 — 빈 키로 본다(글자로 적힌 '#N/A' 는 키다).
     """
+    if isinstance(value, ErrorText):
+        return ""
     return value.casefold() if isinstance(value, str) else value
 
 
@@ -28,7 +31,7 @@ def split_case_keys(*key_lists) -> frozenset:
         raw = set(keys)
         folds = [match_key(k) for k in raw]
         if len(set(folds)) != len(folds):
-            out.update(k for k, n in Counter(folds).items() if n > 1)
+            out.update(k for k, n in Counter(folds).items() if n > 1 and k != "")   # "" = 빈 칸 · 오류 칸
     return frozenset(out)
 
 
@@ -44,10 +47,17 @@ def body_keys(data: list, kc, n_head: int) -> list:
     out = []
     for i, row in enumerate(data[n_head:], start=n_head):
         k = row[kc] if (kc is not None and kc < len(row)) else ""
+        if isinstance(k, ErrorText):
+            k = ""                     # 오류 칸은 키가 아니다(행은 비교에 남는다)
         if k == "" and not any(v != "" for v in row):
             continue
         out.append((i, row, k))
     return out
+
+
+def name_text(value) -> str:
+    """머리글 칸의 열 이름 — 앞뒤 공백을 뗀다. 오류 칸은 이름이 아니다(빈 칸으로 본다)."""
+    return "" if isinstance(value, ErrorText) else str(value).strip()
 
 
 def count_changed(diff_matrix: list, excluded_cols=None) -> int:
@@ -221,7 +231,7 @@ def _match_columns(a_data, b_data, key_row, unnamed_tail):
     def keys(row, blanks=False):
         """그 헤더 행의 열 식별자 [(이름, 몇 번째), ...]. 맞출 수 없으면 None.
         blanks 면 빈 칸을 ("", 왼쪽 이름 열의 식별자, 몇 번째 빈 칸) 으로 부른다."""
-        out = [str(v).strip() for v in (row or [])]
+        out = [name_text(v) for v in (row or [])]
         while out and out[-1] == "":     # 꼬리의 빈 칸은 열이 아니다
             out.pop()
         if not out or ("" in out and not blanks):   # 가운데 빈 헤더 → 맞출 수 없다

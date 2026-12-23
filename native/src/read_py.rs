@@ -190,10 +190,16 @@ impl ReadHandle {
 /// The value matrix of one sheet as _load_values_calamine returns it (list of rows of
 /// str), or NativeUnsupported(code) (memo 7.1). Phase 1 (open, resolve, range, the
 /// G.too_large cap, the domain check and the text of every non-string cell) runs detached;
-/// phase 2 builds the Python lists on the calling thread (memo 7.2).
+/// phase 2 builds the Python lists on the calling thread (memo 7.2). `error_type` (a str
+/// subclass) is called with the text of every error cell; without it they are plain str.
 #[pyfunction]
-#[pyo3(signature = (path, name = None))]
-fn load_values(py: Python<'_>, path: PathBuf, name: Option<String>) -> PyResult<Py<PyList>> {
+#[pyo3(signature = (path, name = None, error_type = None))]
+fn load_values(
+    py: Python<'_>,
+    path: PathBuf,
+    name: Option<String>,
+    error_type: Option<Py<PyAny>>,
+) -> PyResult<Py<PyList>> {
     use calamine::Data;
     crate::guarded("load_values", || {
         crate::fault_point("load_values")?;
@@ -223,7 +229,10 @@ fn load_values(py: Python<'_>, path: PathBuf, name: Option<String>) -> PyResult<
                 if s.is_empty() {
                     continue;
                 }
-                grid[*row as usize][*col as usize] = PyString::new(py, s).into_any().unbind();
+                grid[*row as usize][*col as usize] = match (d, error_type.as_ref()) {
+                    (Data::Error(_), Some(t)) => t.call1(py, (s,))?,
+                    _ => PyString::new(py, s).into_any().unbind(),
+                };
             }
         }
         let out = PyList::empty(py);

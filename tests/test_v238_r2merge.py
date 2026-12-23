@@ -110,7 +110,7 @@ def test_two_way_row_with_an_error_cell_is_removed(tmp_path, mode, direction, er
     tgt = _xlsx(tmp_path / "tgt.xlsx", [*keep[:2], [2, "b", err], keep[2], [4, err, "w"]])
     a, b = (src, tgt) if direction == DIR_A2B else (tgt, src)
     got, _w = _merge2(a, b, direction)
-    assert got == ("done", 4)                          # 준비한 칸 수(화면의 '대기 중' 과 같다)
+    assert got == ("done", 6)                          # 준비한 칸 수(화면의 '대기 중' 과 같다)
     assert _cells(tgt) == keep                         # 양쪽에 있는 3행의 오류값은 그대로
 
 
@@ -118,7 +118,7 @@ def test_two_way_one_cell_of_the_row_is_enough(tmp_path, mode):
     a = _xlsx(tmp_path / "a.xlsx", [H, [1, "a", "x"]])
     b = _xlsx(tmp_path / "b.xlsx", [H, [1, "a", "x"], [2, "b", NA], [3, "c", NA]])
     got, _w = _merge2(a, b, pick=lambda r, c, m, rm: (r, c) == (2, 1))
-    assert got == ("done", 2)
+    assert got == ("done", 3)
     assert _cells(b) == [H, [1, "a", "x"], [3, "c", NA]]
 
 
@@ -132,12 +132,12 @@ def test_two_way_value_in_a_target_only_column_goes_with_the_row(tmp_path, mode)
 
 
 def test_rows_in_both_files_are_never_removed(tmp_path, mode):
-    """양쪽에 다 있는 행은 값을 비우고 오류값만 남아도 지우지 않는다."""
+    """양쪽에 다 있는 행은 값과 오류값을 모두 비워도 지우지 않는다."""
     a = _xlsx(tmp_path / "a.xlsx", [H, [1, None, None], [2, "b", "y"]])
     b = _xlsx(tmp_path / "b.xlsx", [H, [1, "a", NA], [2, "b", "y"], [3, NA, NA]])
     got, _w = _merge2(a, b)
     assert got[0] == "done"
-    assert _cells(b) == [H, [1, None, NA], [2, "b", "y"]]
+    assert _cells(b) == [H, [1, None, None], [2, "b", "y"]]
 
 
 def test_a_row_in_both_files_is_blanked_not_removed(tmp_path, mode):
@@ -229,7 +229,7 @@ def test_two_way_new_rows_keep_error_cells(tmp_path, mode, direction):
     tgt = _xlsx(tmp_path / "tgt.xlsx", [H, [1, "a", "x"]])
     a, b = (src, tgt) if direction == DIR_A2B else (tgt, src)
     got, _w = _merge2(a, b, direction)
-    assert got == ("done", 5)                          # 준비한 칸(보이는 값) 수는 그대로
+    assert got == ("done", 8)                          # 준비한 칸(보이는 값, 오류값 포함) 수
     assert _cells(tgt) == [H, [1, "a", "x"], *NEW_ROWS]
     ws = openpyxl.load_workbook(tgt)["Data"]
     assert [ws["B3"].data_type, ws["B4"].data_type, ws["C4"].data_type] == ["e"] * 3
@@ -265,13 +265,13 @@ def test_three_way_chosen_error_over_a_value_in_a_new_row(tmp_path, mode):
 
 # ── 3) 안내 문구 ─────────────────────────────────────────────────────────────
 
-def test_notice_does_not_claim_blank_when_an_error_value_may_come(tmp_path):
+def test_notice_tells_blanks_from_error_values(tmp_path):
     a = _xlsx(tmp_path / "a.xlsx", [H, [1, NA, "x"], [2, None, "x"]])
     b = _xlsx(tmp_path / "b.xlsx", [H, [1, "특별", "x"], [2, "값", "x"]])
     m, rm, cm = _diff2(a, b)
     staged = {(1, 1): DIR_A2B, (2, 1): DIR_A2B}
     text = mn.effects_text(mn.merge_effects(m, rm, cm, staged, mn.layout2(DIR_A2B)))
-    assert text == "빈 셀 또는 오류 값으로 대체: 셀 2개"
+    assert text == "빈 셀로 대체: 셀 1개 · 오류 값으로 대체: 셀 1개"
     _merge2(a, b)
     assert _cells(b) == [H, [1, NA, "x"], [2, None, "x"]]
 

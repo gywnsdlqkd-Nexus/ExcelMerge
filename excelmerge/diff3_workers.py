@@ -13,11 +13,11 @@ from PyQt5.QtCore import QThread, pyqtSignal
 from .colref import column_index_from_string
 from .diff3_engine import compute_diff3, conflict_masks, count_dropped3, renumbered_keys
 from .diff_engine import count_changed_masked, keep_mask, row_change_masks
-from .loaders import load_formula_flags_any, load_values_any
+from .loaders import load_formula_flags_any, load_values_any, uncached_formulas
 from .merge3_build import build_merge3_patches, deleted_rows3
 from .merge_notes import layout3, merge_effects, misplaced_new_rows
 from .xlsx_writer import (RefBreaksError, _is_file_locked, _promote_empty_cols_to_delete,
-                          _write_patches_to_file)
+                          _write_patches_to_file, replace_file)
 from . import native, native_read
 from .logutil import log
 
@@ -56,8 +56,11 @@ class Load3Worker(QThread):
 
                 def run_one():
                     p = self.paths[i]
-                    return (load_values_any(p, on_progress, self.sheet_name, native_scope=scope)
-                            if p else [])
+                    if not p:
+                        return []
+                    data = load_values_any(p, on_progress, self.sheet_name, native_scope=scope)
+                    uncached_formulas(p, self.sheet_name)     # 비교 완료 안내 · 저장 확인이 쓴다
+                    return data
                 return run_one
 
             # 네이티브 집계 단위 = 이 읽기 한 번(읽기 설계 v2 8.2).
@@ -148,7 +151,7 @@ class Sheet3DiffWorker(QThread):
 
 
 class Formula3Worker(QThread):
-    """받는 파일이 될 수 있는 파일들의 수식 칸 좌표 — 병합 준비가 수식을 값으로 덮는지 미리 세는 데 쓴다."""
+    """세 파일의 수식 칸 좌표 — 병합 준비가 수식을 값으로 덮거나 새 행의 수식을 값으로 가져오는지 세는 데 쓴다."""
     done = pyqtSignal(object)            # {역할: {(행, 열)}}
 
     def __init__(self, paths: dict, sheet_name):
@@ -190,7 +193,7 @@ def write_merge3(template: str, out_path: str, sheets: list, sources: dict, *,
     """
     info = {} if info is None else info
     counts = dict.fromkeys(("cells", "new_rows", "del_rows", "del_cols",
-                            "formulas", "blanks", "tail"), 0)
+                            "formulas", "blanks", "errors", "tail"), 0)
     target = out_path
     if _is_file_locked(target):
         raise PermissionError(f"파일을 저장할 수 없습니다.\n{target}")
@@ -222,17 +225,19 @@ def write_merge3(template: str, out_path: str, sheets: list, sources: dict, *,
                                        info=info)
             total += len(patches) + len(insert_list) + len(delete_rows)
             eff = merge_effects(matrix, row_meta, col_meta, decisions, layout3(),
-                                load_formula_flags_any(template, name) if patches else None)
+                                load_formula_flags_any(template, name) if patches or insert_list else None,
+                                {tag: load_formula_flags_any(p, name) for tag, p in sources.items() if p}
+                                if insert_list else None)
             for key, n in (("cells", len(patches)), ("new_rows", len(insert_list)),
                            ("del_rows", len(delete_rows)), ("del_cols", _count_filled(del_cols, matrix, col_meta)),
-                           ("formulas", eff.formulas or 0), ("blanks", eff.blanks),
+                           ("formulas", eff.formulas or 0), ("blanks", eff.blanks), ("errors", eff.errors),
                            ("tail", misplaced_new_rows(
                                row_meta, {k: d for k, d in decisions.items() if k[0] in inserts},
                                layout3()))):
                 counts[key] += n
         if info.get("ref_breaks") and not allow_ref_breaks:
             raise RefBreaksError(info["ref_breaks"])
-        os.replace(stage, target)
+        replace_file(stage, target)
         info["counts"] = counts
     except Exception:
         if os.path.exists(stage):

@@ -62,7 +62,7 @@ def build_merge3_patches(matrix: list, row_meta3: list, col_meta3: list | None,
         # 그 칸의 수식이 계산값 상수로 바뀐다(행 단위 충돌에서 남긴 쪽 행을 통째로 고를 때
         # 아무도 안 바꾼 수식 칸이 상수가 됐다 — 검토 실측). 비교도 값 기준이라 결과 값은 같다.
         vi = i + 1
-        # 새 행은 예외 — 빈 글자로 읽힌 칸이 오류값(#N/A 등)일 수 있어 행의 칸을 모두 넘긴다(new_row_blanks).
+        # 새 행은 예외 — 빈 글자로 읽힌 칸도 저장 엔진이 소스 칸을 보게 행의 칸을 모두 넘긴다(new_row_blanks).
         staged = {k: DIR_A2B for k, v in decisions.items()
                   if v == src and (matrix[k[0]][k[1]][vi] != matrix[k[0]][k[1]][2]
                                    or k[0] in new_src)}

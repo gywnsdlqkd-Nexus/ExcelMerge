@@ -3,6 +3,7 @@ import bisect
 import os
 import posixpath
 import re
+import time
 import zipfile
 from copy import deepcopy
 from collections import defaultdict
@@ -11,6 +12,7 @@ from lxml import etree
 from .colref import get_column_letter, column_index_from_string
 
 from . import native, ooxml, row_shift
+from .constants import ErrorText
 from .logutil import log
 
 
@@ -278,6 +280,19 @@ def _is_file_locked(path: str) -> bool:
         return False
     except OSError:          # PermissionError·IOError 포함
         return True
+
+
+def replace_file(src: str, dst: str, timeout: float = 3.0) -> None:
+    """다 쓴 임시 파일로 원본을 바꾼다. Windows 는 누가 원본을 **읽는 중이면** 바꾸지 못한다 — 시트 탭 색칠처럼
+    뒤에서 읽던 것이 끝나길 잠깐 기다린다. 계속 막혀 있으면 원래 오류를 낸다."""
+    end = time.monotonic() + timeout
+    while True:
+        try:
+            return os.replace(src, dst)
+        except PermissionError:
+            if time.monotonic() >= end:
+                raise
+            time.sleep(0.05)
 
 
 def _trim_grid(grid) -> list:
@@ -720,7 +735,7 @@ def _promote_native(mod, data, patches, delete_row_nums, path):
         raise native.NativeRefused("N1.patches_type")
     items = []
     for k, v in patches.items():
-        if type(k) is not str or type(v) is not str:
+        if type(k) is not str or not isinstance(v, str):      # 오류 칸의 글자(ErrorText)도 글자다
             raise native.NativeRefused("N1.patch_type")
         if not k.isascii():
             # V4-02: CELL refs are ASCII; anything else (e.g. a lone surrogate, which cannot
@@ -840,8 +855,8 @@ def _verify_saved(tmp_path: str, before, patches: dict, insert_rows=None,
             after = load_values_any(tmp_path, sheet_name=sheet_name)
         bad = compare(before, after)
         if bad and before is not None and base_path:
-            # #CALC! 같은 칸이 있는 파일은 다른 읽기 도구로 읽혀 날짜 · 오류 칸의 글자가 달라진다 — 저장 전과
-            # 뒤를 같은 도구로 읽어도 다를 때만 잘못 쓴 것이다.
+            # 저장 전과 뒤가 다른 읽기 도구로 읽히면 날짜의 글자가 달라진다 — 같은 도구로 읽어도 다를 때만
+            # 잘못 쓴 것이다.
             if any(not compare(*pair) for pair in load_pairs_same_way(base_path, tmp_path, sheet_name)):
                 bad = []
     if bad:
@@ -1059,7 +1074,7 @@ def _write_patches_to_file(
                       sheet_name, path_base, self_sheet, native_scope=native_scope,
                       append_at=added[0][0] if added else None)
         # 임시 파일을 원자적으로 교체(백업 .bak 은 만들지 않음 — 사용자 요청으로 제거).
-        os.replace(tmp, target)
+        replace_file(tmp, target)
     except Exception:
         if os.path.exists(tmp):
             os.remove(tmp)
@@ -1964,8 +1979,8 @@ def _prepare_source_kinds(src_path, src_sheet_name, patch_style_src, insert_rows
 
 
 def _writes_value(new_val: str, src=None) -> bool:
-    """이 병합 값을 칸에 쓰는가 — 빈 값은 칸을 지운다. 단 **오류값**은 로더가 빈 글자로
-    보여 주므로(#N/A → '') 소스 칸이 오류값이면 빈 값이어도 오류값을 옮겨 쓴다."""
+    """이 병합 값을 칸에 쓰는가 — 빈 값은 칸을 지운다. 단 빈 글자로 받은 값의 소스 칸이 **오류값**이면
+    오류값을 옮겨 쓴다(보통은 비교가 오류 글자를 그대로 넘긴다)."""
     return new_val != "" or bool(src and src[0] == "e" and src[1])
 
 
@@ -1986,7 +2001,8 @@ def _set_cell_value(c_el, new_val: str, src=None):
     src = 소스 칸의 (종류, 저장값)(_source_cell_kind). 있으면 그 종류 그대로 쓴다 —
     숫자·날짜·논리값·오류값은 원래 저장값(<v> 원문, 날짜는 일련번호)으로, 문자열은 문자열로.
     없으면(소스가 CSV·JSON 이거나 칸을 못 읽음) 글자만 보고 짐작한다: 되읽어 같은 글자가
-    나오는 숫자만 숫자, 나머지는 문자열.
+    나오는 숫자만 숫자, 나머지는 문자열. 오류 칸에서 온 글자(ErrorText)는 오류값으로 쓴다 — 글자로 적힌
+    '#N/A' 는 문자열이다.
 
     **'=' 로 시작해도 수식으로 쓰지 않는다.** 병합 값은 언제나 계산값(값 붙여넣기)이다 —
     글자 '=== 공지 ===' 를 <f> 로 쓰자 값이 사라지고 Excel 이 파일을 열지 못했다.
@@ -2004,6 +2020,10 @@ def _set_cell_value(c_el, new_val: str, src=None):
         if kind != "n":
             c_el.set("t", kind)
         etree.SubElement(c_el, _TAG_V).text = raw
+        return
+    if kind is None and isinstance(new_val, ErrorText):
+        c_el.set("t", "e")
+        etree.SubElement(c_el, _TAG_V).text = str(new_val)
         return
     if kind is None and _is_numeric(new_val):
         etree.SubElement(c_el, _TAG_V).text = new_val

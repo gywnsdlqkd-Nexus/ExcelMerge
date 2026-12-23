@@ -193,4 +193,4 @@ def test_the_original_is_read_before_it_is_replaced(tmp_path):
     import inspect
     import excelmerge.xlsx_writer as xw
     src = inspect.getsource(xw._write_patches_to_file)
-    assert src.index("_verify_saved(") < src.index("os.replace(")
+    assert src.index("_verify_saved(") < src.index("replace_file(")

@@ -20,9 +20,10 @@ from PyQt5.QtGui import QIcon, QKeySequence
 from .colref import get_column_letter
 
 from .diff_engine import (column_tags, count_changed_masked, keep_mask, match_columns,
-                          match_key, usable_col_meta,
+                          match_key, name_text, usable_col_meta,
                           row_change_masks)
-from .loaders import SAVABLE_EXTS, list_sheet_names, clear_values_cache, text_decode_note
+from .loaders import (SAVABLE_EXTS, list_sheet_names, clear_values_cache, text_decode_note,
+                      uncached_formulas)
 from .panels import FilePanel
 from .prefs import (load_key_prefs, load_last_key, save_last_key, forget_last_key,
                     load_last_key_name, load_last_excluded, save_last_excluded,
@@ -36,7 +37,7 @@ from .merge_build import expand_whole_rows, opposite_on_one_side_rows, whole_row
 from . import save_guard
 from . import confirm
 from . import merge_notes
-from .constants import STATUS_SAME, DIR_A2B, DIR_B2A
+from .constants import STATUS_SAME, DIR_A2B, DIR_B2A, ErrorText
 from .compare_toolbar import build_find_box, add_legend, make_find_matcher
 from .widgets import (
     ExcelTableView, MinimapScrollBar, SheetTabBar, FreezeController,
@@ -89,7 +90,8 @@ class _RowNames:
         row = self.matrix[r]
         if r in self.by_content or not (0 <= self.kc < len(row)):
             return ""
-        return row[self.kc][1] or row[self.kc][2]
+        k = row[self.kc][1] or row[self.kc][2]
+        return "" if isinstance(k, ErrorText) else k      # 오류 칸은 키가 아니다
 
     def _index(self):
         if self._at is None:
@@ -754,7 +756,7 @@ class DiffView(QWidget):
         self.status.showMessage(
             f"비교 완료: {rows}행 × {cols}열 | 변경된 셀: {self._count_changed()}개"
             f"{self._matched_cols_label()}{self._excluded_cols_label()}"
-            f"  | 병합 준비 셀 {len(self._staged)}개 유지됨")
+            f"  | 병합 준비 셀 {len(self._staged)}개 유지됨{self._uncached_label()}")
         self._flush_sheet_diff()
         self._focus_grid()
 
@@ -1095,7 +1097,7 @@ class DiffView(QWidget):
             matched = self._matched_cols_label()
             self.status.showMessage(
                 f"비교 완료: {rows}행 × {cols}열 | 변경된 셀: {changed}개"
-                f"{warn}{matched}{excl}{carry_note}{self._decode_notes_label()}  "
+                f"{warn}{matched}{excl}{carry_note}{self._decode_notes_label()}{self._uncached_label()}  "
                 "| 셀 선택 후 우클릭 → 병합 준비 → 저장"
             )
             self._focus_grid()
@@ -1103,7 +1105,7 @@ class DiffView(QWidget):
             anchor = self._key_anchor_label()
             self.status.showMessage(
                 f"키: {anchor}  |  {rows}행 × {cols}열  |  변경된 셀: {changed}개{warn}"
-                f"{self._decode_notes_label()}  "
+                f"{self._decode_notes_label()}{self._uncached_label()}  "
                 "| 셀 선택 후 우클릭 → 병합 준비 → 저장"
             )
         # 첫 결과가 화면에 떴으니 미뤄둔 시트 탭 색칠을 이제 시작(임계 경로 밖).
@@ -1154,7 +1156,7 @@ class DiffView(QWidget):
     def _header_has(self, row: int, name: str) -> bool:
         """row 행(머리글) 어딘가에 name 이 있나 — A·B 어느 쪽이든(앞뒤 공백 무시)."""
         for d in (self._raw_data["a"], self._raw_data["b"]):
-            if 0 <= row < len(d) and any(str(v).strip() == name for v in d[row]):
+            if 0 <= row < len(d) and any(name_text(v) == name for v in d[row]):
                 return True
         return False
 
@@ -1250,6 +1252,12 @@ class DiffView(QWidget):
         notes = [text_decode_note(p) for p in self._memory_paths()]
         return "".join(f"  | {n}" for n in notes if n)
 
+    def _uncached_label(self) -> str:
+        """계산 결과가 저장되지 않은 수식 안내 — 값으로는 빈 셀이라 차이가 없어 보인다(읽을 때 세어 둔 것)."""
+        return merge_notes.uncached_note(
+            [(f"{s.upper()} 파일", len(uncached_formulas(p.get_path(), self._current_sheet, scan=False)))
+             for s, p in self.panels.items() if p.get_path()])
+
     def _excluded_cols_label(self) -> str:
         """상태 메시지에 붙일 " | 검사 제외 열: C, D" — 제외가 없으면 빈 문자열."""
         if not self._excluded_cols:
@@ -1300,7 +1308,7 @@ class DiffView(QWidget):
         """키 행(헤더 행)의 글자 (A, B) — 앞뒤 공백을 뗀다(match_columns 와 같은 규칙)."""
         kr = self._key_row if self._key_row and self._key_row > 0 else 0
         a, b = self._raw_data["a"], self._raw_data["b"]
-        return tuple([str(v).strip() for v in (d[kr] if kr < len(d) else [])]
+        return tuple([name_text(v) for v in (d[kr] if kr < len(d) else [])]
                      for d in (a, b))
 
     def _display_col_ids(self, col_meta=None, width: int = 0) -> list:
@@ -1920,21 +1928,22 @@ class DiffView(QWidget):
         """이대로 저장하면 덮이는 수식·빈칸, 시트 끝에 붙는 새 행 — jobs = [(매트릭스, 행 메타, 열 메타,
         준비, 수식 플래그)]. 방향마다 받는 파일이 달라 따로 세어 합친다. 플래그를 아직 못 읽은 파일의
         수식은 세지 않는다(0 이라고 말하지도 않는다)."""
-        formulas, blanks, tail = None, 0, 0
+        formulas, blanks, errors, tail = None, 0, 0, 0
         for matrix, row_meta, col_meta, staged, flags in jobs:
             dirs = set(staged.values())
             for side, direction in (("a", DIR_B2A), ("b", DIR_A2B)):
                 if direction not in dirs:
                     continue
                 layout = merge_notes.layout2(direction)
-                eff = merge_notes.merge_effects(matrix, row_meta, col_meta, staged, layout,
-                                                flags[side])
+                eff = merge_notes.merge_effects(matrix, row_meta, col_meta, staged, layout, flags[side],
+                                                {direction: flags["b" if side == "a" else "a"]})
                 if eff.formulas is not None:
                     formulas = (formulas or 0) + eff.formulas
                 blanks += eff.blanks
+                errors += eff.errors
                 tail += merge_notes.misplaced_new_rows(row_meta, staged, layout)
         return " · ".join(t for t in (
-            merge_notes.effects_text(merge_notes.Effects(formulas, blanks)),
+            merge_notes.effects_text(merge_notes.Effects(formulas, blanks, errors)),
             merge_notes.tail_rows_text(tail)) if t)
 
     def _show_staged(self, head: str, tail: str = ""):
@@ -2223,6 +2232,14 @@ class DiffView(QWidget):
                 for _n, snap, _st in jobs):
             self.status.showMessage("파일이 외부에서 변경되었습니다. 새로고침(F5)하세요.")
             QMessageBox.warning(self, "저장 중단", _SRC_CHANGED_OUTSIDE + src_file)
+            return
+
+        # 결과가 없는 수식은 빈 셀로 저장된다 — 쓰기 전에 묻는다(#REF! 를 묻고 다시 온 저장은 이미 물었다)
+        if not allow_ref_breaks and not save_guard.confirm_uncached(self, save_guard.uncached_sources(
+                [(self._current_sheet, self._diff_matrix, self._diff_row_meta, self._diff_col_meta,
+                  staged_for_side)]
+                + [(name, snap["matrix"], snap["row_meta"], snap["col_meta"], st) for name, snap, st in jobs],
+                merge_notes.layout2(relevant_direction), {relevant_direction: src_file})):
             return
 
         # 저장하지 않는 쪽 경로를 빈 문자열로 전달 → Worker가 해당 파일은 건드리지 않음

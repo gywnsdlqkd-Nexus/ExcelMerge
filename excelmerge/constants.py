@@ -32,6 +32,12 @@ def bool_to_str(v) -> str:
     return BOOL_TRUE if v else BOOL_FALSE
 
 
+class ErrorText(str):
+    """Excel 오류 칸(#N/A · #REF! …)의 글자. 비교와 표시는 보통 글자와 같고, 글자 칸에 적힌 '#N/A' 와 구분할
+    때만 쓴다 — 행을 맞추는 키나 열 이름이 될 수 없고, 저장할 때 오류 칸으로 쓴다."""
+    __slots__ = ()
+
+
 # diff 셀 상태 — compute_diff가 diff_matrix 각 셀 튜플의 첫 요소로 채운다.
 STATUS_SAME = "same"
 STATUS_ADDED = "added"

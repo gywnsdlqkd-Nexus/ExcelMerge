@@ -32,7 +32,8 @@ from difflib import SequenceMatcher
 from operator import eq, itemgetter
 
 from .constants import STATUS_SAME
-from .diff_engine import _last_value_col, body_keys, match_columns, row_key, split_case_keys
+from .diff_engine import (_last_value_col, body_keys, match_columns, name_text, row_key,
+                          split_case_keys)
 
 S3_SAME = STATUS_SAME          # 'same' — 마스크·필터 공용 함수가 그대로 동작하도록 같은 값
 S3_LEFT = "left"
@@ -57,7 +58,7 @@ def classify(l_val: str, b_val: str, r_val: str) -> str:
 
 def _header_names(data: list, kr: int) -> list:
     row = data[kr] if (data and kr < len(data)) else []
-    return [str(v).strip() for v in row]
+    return [name_text(v) for v in row]
 
 
 def match_columns3(left: list, base: list, right: list, key_row: int = 0) -> list | None:
@@ -265,7 +266,7 @@ def _pair_rows(left, base, right, cols, key_col, kr):
     # 'Normal' — 보상 묶음 맨 위 행을 끼우거나 맞바꾸면 엉뚱한 행에 병합됐다, 검토 실측). 그래도 자리로 짝지은
     # 다른 줄은 '불확실'로 표시해 자동 병합에서 뺀다 — 짝이 틀려도 표시 없이 쓰이지 않게(검토 실측).
     datas = (left, base, right)
-    named = sum(1 for v in (base[kr] if kr < len(base) else []) if str(v).strip() != "")
+    named = sum(1 for v in (base[kr] if kr < len(base) else []) if name_text(v) != "")
     sub, same_rows, proj_sets = 0, [], []
     for j in range(min(len(h) for h in heads) - (kr + 1)):
         pr = [_project(d[kr + 1 + j], cols, f) for f, d in enumerate(datas)]

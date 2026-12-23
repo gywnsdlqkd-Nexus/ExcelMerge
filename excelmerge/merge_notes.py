@@ -2,6 +2,7 @@
 """병합이 파일에 남길 결과를 저장 전에 세는 순수 로직 — 2파일 · 3파일이 같이 쓴다(Qt 없음).
 
 · merge_effects       : 수식이 값으로 바뀌는 칸 · 값이 빈칸이나 오류값으로 덮이는 칸.
+· uncached_cells      : 가져올 칸 중 계산 결과가 저장되지 않은 수식(빈 셀로 저장된다).
 · misplaced_new_rows  : 화면에서는 사이에 보이지만 저장하면 시트 끝에 붙는 새 행.
 · is_read_only        : 쓰기 속성이 꺼진 파일(P4V 체크아웃 전이 대부분).
 
@@ -11,12 +12,14 @@ import os
 import stat
 from collections import namedtuple
 
-from .constants import DIR_A2B, DIR_B2A
+from .colref import get_column_letter
+from .constants import DIR_A2B, DIR_B2A, STATUS_SAME, ErrorText
 
 # tgt = (칸 튜플에서 받는 값 자리, 행·열 메타에서 받는 파일 자리)
 # srcs = {결정: (칸 튜플에서 주는 값 자리, 메타에서 주는 파일 자리)}
 Layout = namedtuple("Layout", "tgt srcs")
-Effects = namedtuple("Effects", "formulas blanks")             # formulas = None 이면 아직 모름
+# formulas = None 이면 아직 모름
+Effects = namedtuple("Effects", "formulas blanks errors", defaults=(0,))
 
 
 def layout2(direction: str) -> Layout:
@@ -54,23 +57,31 @@ def _is_removal(r, d, row_meta, layout) -> bool:
 
 
 def merge_effects(matrix, row_meta, col_meta, decisions: dict, layout: Layout,
-                  formulas=None) -> Effects:
-    """받는 파일에 이미 있는 칸 중 (수식이 값으로 바뀌는 칸, 값이 빈칸이나 오류값으로 덮이는 칸).
+                  formulas=None, src_formulas=None) -> Effects:
+    """(수식이 값으로 바뀌는 칸, 값이 빈칸이 되는 칸, 값이 오류값이 되는 칸).
 
-    로더가 오류값(#N/A 등)을 빈 글자로 읽어 여기서는 빈칸과 구분되지 않는다(저장은 오류값을 그대로 옮긴다).
+    받는 파일에 있는 칸은 받는 파일의 수식을, 새로 붙는 행의 칸은 가져오는 파일의 수식을 센다(둘 다 계산 값만
+    남는다). 결과가 빈 수식을 새 행에 가져오는 칸은 세지 않는다(쓰는 값이 없다).
     formulas = 받는 파일의 수식 칸 {(파일 행, 파일 열)}, 아직 읽지 못했으면 None(→ Effects.formulas 도 None).
+    src_formulas = {결정: 가져오는 파일의 수식 칸}.
     행 삭제로 사라지는 칸과 값이 같아 쓰지 않는 칸은 세지 않는다.
     """
     tv, tm = layout.tgt
-    n_formula, n_blank = 0, 0
+    n_formula, n_blank, n_error = 0, 0, 0
     for (r, c), d in decisions.items():
         # 준비를 바꿀 때마다 전체를 다시 센다(7만 칸) — 싼 판정부터 해서 대부분을 먼저 거른다
         src = layout.srcs.get(d)
         fr = _meta(row_meta, r, tm, r)
-        if src is None or fr is None:
+        if src is None:
             continue
         cell = matrix[r][c]
         old, new = cell[tv], cell[src[0]]
+        if fr is None:
+            flags = (src_formulas or {}).get(d)
+            if (flags and new and _meta(col_meta, c, tm, c) is not None
+                    and (_meta(row_meta, r, src[1], r), _meta(col_meta, c, src[1], c)) in flags):
+                n_formula += 1
+            continue
         if (old == new or not _writes(r, c, d, row_meta, col_meta, layout)
                 or _is_removal(r, d, row_meta, layout)):
             continue
@@ -78,7 +89,37 @@ def merge_effects(matrix, row_meta, col_meta, decisions: dict, layout: Layout,
             n_formula += 1
         if old and not new:
             n_blank += 1
-    return Effects(None if formulas is None else n_formula, n_blank)
+        elif old and isinstance(new, ErrorText) and not isinstance(old, ErrorText):
+            n_error += 1
+    return Effects(None if formulas is None else n_formula, n_blank, n_error)
+
+
+def uncached_cells(matrix, row_meta, col_meta, decisions: dict, layout: Layout, uncached: dict) -> list:
+    """가져올 칸 중 소스가 **결과 없는 수식**인 것 → [(결정, 소스 행, 소스 열)] (0부터, 화면 순서).
+
+    uncached = {결정: 그 소스 파일의 결과 없는 수식 칸들}. 새로 붙는 행은 준비에 없는 '같음' 칸(양쪽 다 빈
+    글자로 보인다)까지 본다 — 저장하면 그 칸이 빈 셀로 남는다. 값이 같아 쓰지 않는 칸은 뺀다."""
+    if not any(uncached.values()):
+        return []
+    tv, tm = layout.tgt
+    todo = {k: d for k, d in decisions.items() if d in layout.srcs}
+    new_rows: dict = {}                      # 새 행 → 가장 왼쪽 결정(준비에 없는 칸의 출처)
+    for (r, c), d in todo.items():
+        if _meta(row_meta, r, tm, r) is None and (r not in new_rows or c < new_rows[r][0]):
+            new_rows[r] = (c, d)
+    for r, (_c, d) in new_rows.items():
+        for c, cell in enumerate(matrix[r]):
+            if cell[0] == STATUS_SAME:
+                todo.setdefault((r, c), d)
+    out = []
+    for (r, c), d in sorted(todo.items()):
+        vi, mi = layout.srcs[d]
+        cell = matrix[r][c]
+        at = (_meta(row_meta, r, mi, r), _meta(col_meta, c, mi, c))
+        if (at in uncached.get(d, ()) and _meta(col_meta, c, tm, c) is not None
+                and (r in new_rows or cell[tv] != cell[vi])):
+            out.append((d, *at))
+    return out
 
 
 def misplaced_new_rows(row_meta, decisions: dict, layout: Layout) -> int:
@@ -97,13 +138,30 @@ def misplaced_new_rows(row_meta, decisions: dict, layout: Layout) -> int:
 # ── 문구 ─────────────────────────────────────────────────────────────────────
 
 def effects_text(eff: Effects) -> str:
-    """'수식 3칸이 값으로 바뀜 · 값이 있던 2칸이 빈칸이나 오류 값(#N/A 등)이 됨'. 알릴 것이 없으면 ''."""
+    """'값으로 대체: 수식 3개 · 빈 셀로 대체: 셀 2개 · 오류 값으로 대체: 셀 1개'. 알릴 것이 없으면 ''."""
     parts = []
     if eff.formulas:
         parts.append(f"값으로 대체: 수식 {eff.formulas}개")
     if eff.blanks:
-        parts.append(f"빈 셀 또는 오류 값으로 대체: 셀 {eff.blanks}개")
+        parts.append(f"빈 셀로 대체: 셀 {eff.blanks}개")
+    if eff.errors:
+        parts.append(f"오류 값으로 대체: 셀 {eff.errors}개")
     return " · ".join(parts)
+
+
+def uncached_note(counts) -> str:
+    """비교 상태바에 붙일 안내 — counts = [(파일 이름, 결과 없는 수식 수)]. 없으면 ''."""
+    parts = [f"{name} {n:,}개" for name, n in counts if n]
+    if not parts:
+        return ""
+    return (f"  | ⚠ 계산 결과가 없는 수식: {', '.join(parts)}(빈 셀로 표시됨). "
+            "결과를 비교하려면 Excel에서 파일을 열어 저장하세요.")
+
+
+def cell_name(sheet, row: int, col: int) -> str:
+    """'Sheet1!C4' — 0부터 센 행 · 열. 시트 이름을 모르면 좌표만."""
+    ref = f"{get_column_letter(col + 1)}{row + 1}"
+    return f"{sheet}!{ref}" if sheet else ref
 
 
 def tail_rows_text(n: int) -> str:
