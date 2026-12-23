@@ -2343,6 +2343,8 @@ class DiffView(QWidget):
             extra_jobs=[(list(snap["matrix"]), list(snap["row_meta"]), st, name, snap["col_meta"])
                         for name, snap, st in jobs],
             allow_ref_breaks=allow_ref_breaks,
+            # 위에서 비교 때와 같다고 확인한 상태 — 질문 창이 떠 있거나 쓰는 동안 바뀌면 워커가 멈춘다
+            expect={p: st for p, st in ((src_file, src_stat), (path, now_stat)) if p},
         )
         self._save_in_flight = True
         self._staged_merge_worker.ref_breaks.connect(self._on_ref_breaks)
@@ -2414,7 +2416,17 @@ class DiffView(QWidget):
         self._save_in_flight = False
         self._saving_jobs = []
         self._saving_rebase = []
-        self._on_error(msg, saving=True)
+        changed = getattr(self._staged_merge_worker, "changed_path", None)
+        if changed:
+            # 저장하는 동안 외부에서 바뀌었다 — 파일은 쓰지 않았고 준비는 그대로다
+            self.status.end_progress(owner=self._save_owner)
+            self._set_buttons_enabled(True)
+            self.status.showMessage("파일이 외부에서 변경되었습니다. 새로고침(F5)하세요.")
+            QMessageBox.warning(self, "저장 중단",
+                                (_CHANGED_OUTSIDE if changed == self._saving_path else _SRC_CHANGED_OUTSIDE)
+                                + changed)
+        else:
+            self._on_error(msg, saving=True)
         if getattr(self, "_compare_after_save", False) and not self._closing:
             self._run_compare()
 
@@ -2519,7 +2531,9 @@ class DiffView(QWidget):
         rebase, self._saving_rebase = getattr(self, "_saving_rebase", []), []
         side = getattr(self, "_saving_side", "a")
         i_side = 0 if side == "a" else 1
-        now = _file_stat(path) if path else None
+        # 워커가 파일을 바꾼 직후에 뜬 상태 — 그 뒤에 외부에서 바뀐 것까지 앱이 쓴 것으로 보지 않는다
+        saved = getattr(self._staged_merge_worker, "saved_stats", None) or {}
+        now = (saved.get(path) or _file_stat(path)) if path else None
         for snap in rebase:
             stats = list(snap["stats"])
             stats[i_side] = now

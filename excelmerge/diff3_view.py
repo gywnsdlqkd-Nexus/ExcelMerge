@@ -266,6 +266,10 @@ def _rm_readonly(func, path, _exc):
         pass
 
 
+_CHANGED_OUTSIDE = ("저장할 파일이 외부에서 변경되어 저장을 중단했습니다.\n"
+                    "새로고침(F5)한 후 다시 병합하세요.\n\n")
+
+
 def _stat(path: str):
     try:
         st = os.stat(path)
@@ -812,6 +816,8 @@ class Diff3View(QWidget):
         if missing:
             self.status.showMessage("파일을 찾을 수 없습니다: " + ", ".join(missing))
             return
+        # 읽기 **전에** 뜬다 — 사본을 뜨는 사이에 바뀌어도 저장할 때 다르게 잡힌다(2파일과 같다)
+        self._out_stats = {role: _stat(self._out_path_of(role)) for role in _ROLES}
         try:
             self._drop_template()
             self._tmpdir = tempfile.mkdtemp(prefix="em3_")
@@ -841,7 +847,6 @@ class Diff3View(QWidget):
                     return
                 self._snap[role] = copy
         self._session_paths = (l, b, r)
-        self._out_stats = {role: _stat(self._out_path_of(role)) for role in _ROLES}
         self._rebuild_sheet_tabs()
         self._run_compare()
 
@@ -2230,10 +2235,7 @@ class Diff3View(QWidget):
             self.refresh_read_only()
             return
         if _stat(out) != self._out_stats.get(role):
-            QMessageBox.warning(
-                self, "저장 중단",
-                "저장할 파일이 외부에서 변경되어 저장을 중단했습니다.\n"
-                "새로고침(F5)한 후 다시 병합하세요.\n\n" + out)
+            QMessageBox.warning(self, "저장 중단", _CHANGED_OUTSIDE + out)
             return
         if role == ROLE_BASE and self._result_path:
             pending = self._unvisited_changed_sheets()
@@ -2271,7 +2273,9 @@ class Diff3View(QWidget):
         self.status.showMessage("저장 중...", owner=self._save_owner)
         self.status.begin_busy(owner=self._save_owner)
         w = Merge3Worker(template, out, self._sheets_to_write(role), sources,
-                         allow_ref_breaks=allow_ref_breaks)
+                         allow_ref_breaks=allow_ref_breaks,
+                         # 비교할 때의 상태 — 질문 창이 떠 있거나 쓰는 동안 바뀌면 워커가 멈춘다
+                         expect={out: self._out_stats.get(role)})
         w.ref_breaks.connect(self._on_ref_breaks)
         self._save_context = (out, self._session, role)
         w.done.connect(self._on_save_done)
@@ -2293,7 +2297,15 @@ class Diff3View(QWidget):
     @pyqtSlot(str)
     def _on_save_error(self, msg: str):
         self._save_in_flight = False
-        self._on_error(msg, saving=True)
+        changed = getattr(self._merge_worker, "changed_path", None)
+        if changed:
+            # 저장하는 동안 외부에서 바뀌었다 — 파일은 쓰지 않았고 준비는 그대로다
+            self.status.end_progress(owner=self._save_owner)
+            self._set_buttons_enabled(True)
+            self.status.showMessage("파일이 외부에서 변경되었습니다. 새로고침(F5)하세요.")
+            QMessageBox.warning(self, "저장 중단", _CHANGED_OUTSIDE + changed)
+        else:
+            self._on_error(msg, saving=True)
         if self._session_after_save and not self._closing:
             self._start_session()
 
@@ -2334,7 +2346,8 @@ class Diff3View(QWidget):
         self._lost[role] = set()
         if role == ROLE_BASE:
             self._result_synced = True
-        self._out_stats[role] = _stat(out)
+        # 워커가 파일을 바꾼 직후에 뜬 상태 — 그 뒤에 외부에서 바뀐 것까지 앱이 쓴 것으로 보지 않는다
+        self._out_stats[role] = getattr(self._merge_worker, "saved_stat", None) or _stat(out)
         self.refresh_read_only()
         self._notify(moved)
         self._set_buttons_enabled(True)

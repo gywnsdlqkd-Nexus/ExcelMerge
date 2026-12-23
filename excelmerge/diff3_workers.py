@@ -16,8 +16,9 @@ from .diff_engine import count_changed_masked, keep_mask, row_change_masks
 from .loaders import align_json_tables, load_formula_flags_any, load_values_any, uncached_formulas
 from .merge3_build import build_merge3_patches, deleted_rows3
 from .merge_notes import layout3, merge_effects, misplaced_new_rows
+from .file_replace import changed_by, replace_file
 from .xlsx_writer import (RefBreaksError, _is_file_locked, _promote_empty_cols_to_delete,
-                          _write_patches_to_file, replace_file)
+                          _write_patches_to_file)
 from . import native, native_read
 from .logutil import log
 
@@ -175,7 +176,8 @@ def _count_filled(letters, matrix, col_meta) -> int:
 
 
 def write_merge3(template: str, out_path: str, sheets: list, sources: dict, *,
-                 allow_ref_breaks: bool = True, info: dict | None = None) -> int:
+                 allow_ref_breaks: bool = True, info: dict | None = None,
+                 expect: dict | None = None) -> int:
     """결과 = 가운데 원본(template) + 모든 시트의 결정. 쓴 칸·행 수를 돌려준다.
 
     sheets  : [(시트 이름, matrix, row_meta3, col_meta3, decisions)] — 결정이 없는 시트도 된다.
@@ -189,7 +191,9 @@ def write_merge3(template: str, out_path: str, sheets: list, sources: dict, *,
     allow_ref_breaks=False 면 모든 시트를 쓴 뒤 행 삭제로 새로 #REF! 가 된 수식을 모아
     RefBreaksError 로 알리고 결과 파일은 바꾸지 않는다(한 번에 묻도록 시트마다 멈추지 않는다).
     info 를 주면 {"recalc", "manual_calc", "ref_breaks"} 를 채운다(_write_patches_to_file). "counts" 는 결과가
-    원본과 달라진 것의 합계(모든 시트) — 저장 완료 창이 이 숫자를 그대로 보인다.
+    원본과 달라진 것의 합계(모든 시트) — 저장 완료 창이 이 숫자를 그대로 보인다. "saved_stat" 은 바꾼 직후
+    결과 파일의 (수정 시각, 크기). expect = {경로: 비교할 때의 상태} 가 바꾸기 직전에 다르면 쓰지 않고
+    FileChangedError 를 낸다(replace_file).
     """
     info = {} if info is None else info
     counts = dict.fromkeys(("cells", "new_rows", "del_rows", "del_cols",
@@ -237,7 +241,7 @@ def write_merge3(template: str, out_path: str, sheets: list, sources: dict, *,
                 counts[key] += n
         if info.get("ref_breaks") and not allow_ref_breaks:
             raise RefBreaksError(info["ref_breaks"])
-        replace_file(stage, target)
+        info["saved_stat"] = replace_file(stage, target, expect=expect)
         info["counts"] = counts
     except Exception:
         if os.path.exists(stage):
@@ -250,28 +254,35 @@ def write_merge3(template: str, out_path: str, sheets: list, sources: dict, *,
 
 class Merge3Worker(QThread):
     """write_merge3 를 돌린다. 행 삭제로 새 #REF! 가 생기면 쓰지 않고 ref_breaks 를 낸다
-    (StagedMergeWorker 와 같다). recalc = 결과 통합문서에 수식이 있어 열 때 다시 계산한다."""
+    (StagedMergeWorker 와 같다). 결과 파일이 외부에서 바뀌었으면(expect) 쓰지 않고 changed_path 를 두고
+    error 를 낸다. recalc = 결과 통합문서에 수식이 있어 열 때 다시 계산한다."""
     done = pyqtSignal(int)
     error = pyqtSignal(str)
     ref_breaks = pyqtSignal(object)
 
-    def __init__(self, template, out_path, sheets, sources, *, allow_ref_breaks=False):
+    def __init__(self, template, out_path, sheets, sources, *, allow_ref_breaks=False, expect=None):
         super().__init__()
         self.args = (template, out_path, sheets, sources)
         self.allow_ref_breaks = allow_ref_breaks
         self.recalc = False
         self.manual_calc = False
+        self.expect = expect
+        self.changed_path = None
+        self.saved_stat = None
         self.counts = None               # 결과에 실제로 들어간 것(write_merge3 의 counts)
 
     def run(self):
         try:
             info: dict = {}
-            n = write_merge3(*self.args, allow_ref_breaks=self.allow_ref_breaks, info=info)
+            n = write_merge3(*self.args, allow_ref_breaks=self.allow_ref_breaks, info=info,
+                             expect=self.expect)
             self.recalc = bool(info.get("recalc"))
             self.manual_calc = bool(info.get("manual_calc"))
             self.counts = info.get("counts")
+            self.saved_stat = info.get("saved_stat")
             self.done.emit(n)
         except RefBreaksError as e:
             self.ref_breaks.emit(e.breaks)
         except Exception as e:
+            self.changed_path = changed_by(e, self.expect)
             self.error.emit(str(e))
