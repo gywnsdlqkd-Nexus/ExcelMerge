@@ -239,6 +239,8 @@ def _pairs_by_own_headers(a_data, b_data):
         return None
     a_data, b_data = a_data[a:], b_data[b:]
     pairs = match_columns(a_data, b_data, 0)
+    if pairs and _one_sided(pairs):
+        return None                           # 같은 이름이 여럿이라 옆 열로 밀렸을 수 있다
     c = _key_pair(pairs, (_Sheet(a_data).first_col(0), _Sheet(b_data).first_col(0))) if pairs else None
     return (c, pairs) if c is not None and any(a != b for a, b in pairs) else None
 
@@ -313,7 +315,7 @@ def _placed_better(a_data, b_data, h: int, pairs) -> bool:
         return False
     joined = _joined_rows(a_data[h + 1:], b_data[h + 1:], [t for t in pairs if t[0] == t[1]] or [(0, 0)], 300)
     if joined is None:
-        return False
+        return _one_sided(pairs)              # 확인할 행이 없다 — 이름이 바뀐 열이 섞였을 수 있으면 예전 그대로
     empty = [""] * len(joined[0])
 
     def cost(cols):

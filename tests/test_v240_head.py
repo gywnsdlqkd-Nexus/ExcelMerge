@@ -181,6 +181,7 @@ def test_a_renamed_column_among_namesakes_keeps_its_place():
     for x, y in ((a, b), (b, a)):
         row, col, pairs = _key(x, y)
         assert (row, col) == (3, 0) and all(m == n for m, n in pairs)
+        assert all(m == n for m, n in _key(x[:5], y[:5])[2])                     # 확인할 행이 하나뿐이어도 같다
 
 
 @pytest.mark.parametrize("above", [[["", "Orders"], []], [["", "Orders"], ["", "Author", "Kim", "Date", "2026-01-02", "Rev", "3"], []]],
