@@ -9,6 +9,7 @@ import os
 import re
 import csv
 import json
+import math
 import html
 import zipfile
 import threading
@@ -386,6 +387,8 @@ def _json_value_to_str(v) -> str:
         return ""
     if isinstance(v, bool):
         return bool_to_str(v)          # 정본은 constants — xlsx/uasset 과 표기 일치
+    if isinstance(v, float) and not math.isfinite(v):
+        return json.dumps(v)           # NaN · Infinity — 파이썬 · pandas 가 표준 밖 글자로 쓴다
     if isinstance(v, (int, float)):
         return _cell_to_str(v)
     if isinstance(v, str):
@@ -425,6 +428,8 @@ def _flatten_json(node, prefix: str = "") -> list[tuple[str, str]]:
 # 레코드의 열에 섞지 않아야 열 이름 매칭이 흔들리지 않고, 레코드로 보이지도 않는다.
 JSON_EXTRA_COL = "(표 밖의 값)"
 _JSON_ROOT = "$"
+_HEADER_ROWS = 20       # 상대 파일에서 머리글을 찾아볼 행 수(제목 행이 위에 있을 수 있다)
+_HEADER_RECORDS = 200   # 항목의 열 이름을 알아볼 때 살펴볼 레코드 수
 
 
 class JsonTable(list):
@@ -433,12 +438,14 @@ class JsonTable(list):
       section     표로 쓴 항목 이름. 최상위 배열이면 "", 표가 없어 [경로, 값] 으로 펼쳤으면 None
       sections    표가 될 수 있는 항목 {이름: 레코드 수} — 빈 배열은 0
       columns     레코드의 열 이름
-      extra_rows  끝에 붙은 '표 밖의 항목' 행 수(레코드가 아니므로 병합하지 않는다)
+      extra_rows  끝에 붙은 '표 밖의 항목' 행 수(레코드가 아니므로 병합하지 않는다). 그 값은 마지막 열에 있다
+      path_col    그 행들의 경로를 둔 열(with_extra_keys)
     """
     section = None
     sections: dict = {}
     columns: list = []
     extra_rows = 0
+    path_col = 0
 
 
 def _is_records(v) -> bool:
@@ -472,6 +479,13 @@ def _json_extra_rows(node: dict, section: str) -> list[tuple[str, str]]:
     for k, v in node.items():
         if k != section:
             walk(v, f"{_JSON_ROOT}.{k}")
+    # 행의 키는 대소문자를 가리지 않고 겹치면 첫 행만 비교한다 — 겹친 경로('Rev' 와 'rev', 'a.b' 와 a 안의 b)는
+    # 번호를 붙여 구분한다. 그러지 않으면 둘째 값의 변경이 보이지 않는다.
+    seen: dict = {}
+    for i, (p, v) in enumerate(rows):
+        n = seen[p.casefold()] = seen.get(p.casefold(), 0) + 1
+        if n > 1:
+            rows[i] = (f"{p} ({n})", v)
     return rows
 
 
@@ -699,20 +713,43 @@ def _decode_text_bytes(data: bytes, path: str = "") -> str:
     return _decode_guessed(data, path)
 
 
+_DIGITS_AS_ZERO = bytes.maketrans(b"123456789", b"0" * 9)
+
+
 def _json_load(path: str):
     """JSON 파일을 파싱해 파이썬 객체로 반환. orjson(있으면) → 표준 json 폴백.
+    orjson 은 64비트를 넘는 정수를 실수로 바꿔 뒷자리가 다른 두 값이 같아지므로, 숫자가 20자리 이상
+    이어지는 파일은 표준 json 으로 읽는다.
     orjson은 UTF-8 bytes 만 받고 선행 BOM을 거부하므로 BOM을 벗겨 넘긴다. UTF-16 이거나
     orjson 이 거부하면 _decode_text_bytes(인코딩 판별)로 푼 문자열을 표준 json 에 넘긴다."""
     _clear_text_notes(path)
     with open(path, "rb") as f:
         data = f.read()
     oj = _get_orjson()
-    if oj is not None and _sniff_utf16(data) is None:
+    if (oj is not None and data.translate(_DIGITS_AS_ZERO).find(b"0" * 20) < 0
+            and _sniff_utf16(data) is None):
         try:
             return oj.loads(data[3:] if data[:3] == _UTF8_BOM else data)
         except Exception:
             pass   # 손상/비호환 → 표준 json으로 재시도
     return json.loads(_decode_text_bytes(data, path))
+
+
+def with_extra_keys(data, col):
+    """표 밖의 항목 행의 경로를 키 열(그 파일의 col 열)에 둔 표. 옮길 것이 없으면 받은 그대로 돌려준다.
+
+    로더는 키를 몰라 첫 열에 둔다. 키를 다른 열로 바꾸거나 레코드의 열 순서가 두 파일에서 다르면 키가 빈
+    행이 되어 비교에서 빠지므로, 비교하기 직전에 화면이 키 열로 옮긴다. data 는 공유 캐시라 고치지 않는다."""
+    n = getattr(data, "extra_rows", 0)
+    if not n or col is None or col == data.path_col or not 0 <= col < len(data[0]) - 1:
+        return data
+    out = JsonTable(data)
+    out.__dict__.update(data.__dict__)
+    for i in range(len(out) - n, len(out)):
+        row = out[i] = list(out[i])
+        row[col], row[data.path_col] = row[data.path_col], ""
+    out.path_col = col
+    return out
 
 
 def load_json_as_matrix(path: str, progress=None, section: str | None = None,
@@ -723,7 +760,7 @@ def load_json_as_matrix(path: str, progress=None, section: str | None = None,
     - 객체에 다른 항목도 있으면({"version": 1, "rows": [...]}) 레코드가 가장 많은 배열을 표로 쓰고
       나머지는 표 아래에 [경로 | JSON_EXTRA_COL] 행으로 붙인다 — 비교에서 빠지는 값이 없게.
     - 그 외(객체/스칼라/스칼라 배열 등)는 점-경로 평탄화로 [경로, 값] 2열 폴백.
-    section 을 주면 그 항목을 표로 쓴다(align_json_pair 가 두 파일의 표를 맞출 때). 그 배열이
+    section 을 주면 그 항목을 표로 쓴다(align_json_tables 가 표를 맞출 때). 그 배열이
     비어 있으면 columns 를 머리글로 쓴다.
     progress(done_rows, total_rows) 콜백을 주면 행 변환 중 주기적으로 호출한다(대형 파일 진행 표시).
     """
@@ -777,25 +814,38 @@ def load_json_as_matrix(path: str, progress=None, section: str | None = None,
     return matrix
 
 
-def align_json_pair(path_a: str, path_b: str, a_data, b_data):
-    """두 JSON 이 서로 다른 항목을 표로 골랐으면 **같은 항목**으로 맞춰 다시 읽는다 → (a, b).
+def align_json_tables(paths, tables) -> list:
+    """함께 비교할 파일들의 JSON 이 **같은 항목**을 표로 쓰게 맞춰 다시 읽는다 → 맞춘 표 목록.
 
     파일 하나만 보고 고르면 레코드 수가 바뀌었을 때 A 는 items, B 는 monsters 를 표로 써서 모든 칸이
-    변경으로 떴다. 양쪽에 레코드가 있는 항목 중 합이 가장 큰 것을 쓰고, 없으면 한쪽이 빈 배열인 것을
-    쓴다. 이미 같거나 맞출 항목이 없으면 받은 그대로 돌려준다."""
-    sa, sb = getattr(a_data, "sections", None), getattr(b_data, "sections", None)
-    if not sa or not sb:
-        return a_data, b_data
-    common = [n for n in sa if n in sb and (sa[n] or sb[n])]
-    if not common:
-        return a_data, b_data
-    name = max(common, key=lambda n: (bool(sa[n] and sb[n]), sa[n] + sb[n]))
-    sides = [(path_a, a_data), (path_b, b_data)]
-    out = [d if d.section == name else load_json_as_matrix(p, section=name) for p, d in sides]
-    for i, counts in enumerate((sa, sb)):
-        if not counts[name]:                    # 빈 배열 — 반대쪽 머리글을 빌린다
-            out[i] = load_json_as_matrix(sides[i][0], section=name, columns=out[1 - i].columns)
-    return out[0], out[1]
+    변경으로 떴다. 모든 JSON 에 있는 항목 중 레코드가 있는 파일이 많은 것 → 상대 파일(엑셀 등)의 머리글과
+    열 이름이 많이 겹치는 것 → 레코드 합이 큰 것 순으로 쓴다. 맞출 항목이 없으면 받은 그대로 돌려준다."""
+    out = list(tables)
+    mine = [i for i, d in enumerate(out) if getattr(d, "sections", None)]
+    others = [d for i, d in enumerate(out) if d and i not in mine]
+    if not mine or len(mine) + len(others) < 2:
+        return out
+    counts = [out[i].sections for i in mine]
+    names = [n for n in counts[0] if all(n in c for c in counts) and any(c[n] for c in counts)]
+    if not names:
+        return out
+    overlap = dict.fromkeys(names, 0)
+    if others and len(names) > 1:
+        heads = [{str(v).strip() for v in row} for d in others for row in d[:_HEADER_ROWS]]
+        node = _json_load(paths[mine[0]])
+        for n in names:
+            cols = {k for rec in node[n][:_HEADER_RECORDS] for k in rec}
+            overlap[n] = max(len(cols & h) for h in heads)
+    name = max(names, key=lambda n: (sum(1 for c in counts if c[n]), overlap[n],
+                                     sum(c[n] for c in counts)))
+    for i in mine:
+        if out[i].section != name:
+            out[i] = load_json_as_matrix(paths[i], section=name)
+    columns = next((out[i].columns for i in mine if out[i].sections.get(name)), [])
+    for i in mine:
+        if not out[i].sections.get(name):       # 빈 배열 — 다른 파일의 머리글을 빌린다
+            out[i] = load_json_as_matrix(paths[i], section=name, columns=columns)
+    return out
 
 
 def json_section_note(a_data, b_data) -> str:

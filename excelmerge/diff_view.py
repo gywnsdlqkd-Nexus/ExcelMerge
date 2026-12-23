@@ -24,6 +24,7 @@ from .diff_engine import (column_tags, count_changed_masked, keep_mask, match_co
                           row_change_masks)
 from .loaders import (
     SAVABLE_EXTS, list_sheet_names, clear_values_cache, json_section_note, text_decode_note,
+    with_extra_keys,
 )
 from .panels import FilePanel
 from .prefs import (load_key_prefs, load_last_key, save_last_key, forget_last_key,
@@ -938,7 +939,10 @@ class DiffView(QWidget):
         # (자동 리셋은 전역 저장하지 않는다 — 사용자 조작만 저장.)
         ncols = max((len(r) for r in a_data), default=0)
         ncols = max(ncols, max((len(r) for r in b_data), default=0))
-        if self._key_col >= 0 and ncols and self._key_col >= ncols:
+        # JSON 의 표 밖 값 열은 키가 될 수 없다 — 셈에 넣으면 그 열이 키로 남아 모든 레코드가 빠진다.
+        keyable = max(max((len(r) for r in d), default=0) - bool(getattr(d, "extra_rows", 0))
+                      for d in (a_data, b_data))
+        if self._key_col >= 0 and keyable and self._key_col >= keyable:
             self._key_col = 0
             self.panel_a.table.set_key_col(0)
             self.panel_b.table.set_key_col(0)
@@ -969,13 +973,18 @@ class DiffView(QWidget):
         self.status.begin_busy(owner=self._read_owner)   # DiffWorker는 진행 숫자가 없어 불확정 표시
         self._diff_token += 1
         token = self._diff_token
+        col_meta = self._effective_col_meta()
+        if self._key_col >= 0:           # JSON 의 표 밖 항목은 경로가 키 열에 있어야 짝지어진다
+            keys = col_meta[self._key_col] if col_meta else (self._key_col,) * 2
+            for side, col in zip("ab", keys):
+                self._raw_data[side] = with_extra_keys(self._raw_data[side], col)
         w = DiffWorker(
             self._raw_data["a"], self._raw_data["b"],
             self._key_col, self._key_row, set(self._excluded_cols),
             # 키를 바꿔 재비교할 때도 다시 센다 — 안 그러면 키를 고쳤는데도 옛 경고가
             # 남는다. 비용은 O(행)으로 실측 8 ms(11,289행).
             token, mode, want_dropped=True,
-            col_meta=self._effective_col_meta(),
+            col_meta=col_meta,
         )
         connect_read(self, w, lambda: self._diff_token == token, self._on_diff_ready,
                      error=self._on_error)
@@ -1838,16 +1847,18 @@ class DiffView(QWidget):
         return out
 
     def _json_extra_cells(self, cells, direction: str) -> set:
-        """보내는 파일이 JSON 일 때 표에 속하지 않는 항목(표 아래에 붙인 경로 행)의 칸 — 레코드가 아니라서
-        받는 표에 넣으면 경로가 키로 적힌 행이 생긴다."""
+        """보내는 파일이 JSON 일 때 표에 속하지 않는 항목의 칸 — 표 아래에 붙인 경로 행과 그 값을 두는 열.
+        레코드가 아니라서 받는 표에 넣으면 경로가 키로 적힌 행이나 '(표 밖의 값)' 이라는 머리글이 생긴다."""
         i = 0 if direction == DIR_A2B else 1
         src = self._raw_data["ab"[i]]
         extra = getattr(src, "extra_rows", 0)
         if not extra:
             return set()
-        first, meta = len(src) - extra, self._diff_row_meta or []
+        first, meta, cm = len(src) - extra, self._diff_row_meta or [], self._diff_col_meta
+        last = len(src[0]) - 1
         return {(r, c) for (r, c) in cells
-                if r < len(meta) and meta[r][i] is not None and meta[r][i] >= first}
+                if (cm[c][i] if cm and c < len(cm) else c) == last
+                or (r < len(meta) and meta[r][i] is not None and meta[r][i] >= first)}
 
     def _target_lacks_sheet(self, direction: str) -> str:
         """direction 으로 받는 파일에 지금 시트가 없으면 그 파일 이름('A'/'B'), 있으면 ''.
@@ -1936,7 +1947,7 @@ class DiffView(QWidget):
         if outside and not cells:
             QMessageBox.information(
                 self, "알림",
-                "선택한 행은 JSON 표에 속하지 않는 항목입니다.\n"
+                "선택한 셀은 JSON 표에 속하지 않는 항목입니다.\n"
                 "이 항목은 비교만 지원하며 병합할 수 없습니다.")
             return
         skipped = self._unmergeable_cells(cells, direction)
@@ -1994,7 +2005,7 @@ class DiffView(QWidget):
         if skipped:
             note = f"  | 반대쪽 파일에 없는 열 {len({c for _r, c in skipped})}개 제외됨"
         if outside:
-            note += f"  | JSON 표에 속하지 않는 행 {len({r for r, _c in outside})}개 제외됨"
+            note += f"  | JSON 표에 속하지 않는 셀 {len(outside)}개 제외됨"
         if released:
             note += f"  | 같은 행의 반대 방향 병합 준비 {len(released)}개 해제됨"
         self._show_staged(f"병합 준비: 셀 {len(self._staged)}개{note}",

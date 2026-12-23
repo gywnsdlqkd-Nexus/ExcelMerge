@@ -761,7 +761,8 @@ def _read_array_value(buf, off, end, tag, names) -> str:
                 items = []                          # 남은 바이트 전체로 표지를 만든다
         else:
             # 배열 태그에는 열거형 이름이 없다 — 원소가 8바이트면 이름으로 쓴 열거형이다.
-            items, cur = _read_elements(buf, cur, end, inner, count, names,
+            items, cur = _read_elements(buf, cur, end, inner, count,
+                                        _folded(names) if structs else names,
                                         enum_byte=count > 0 and end - cur == count * 8)
         content = items + ["- " + r for r in removed]
         if inner in _NAME_TYPES:

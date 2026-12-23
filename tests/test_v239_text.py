@@ -141,7 +141,7 @@ def _json(path, obj):
 
 
 def _pair(a, b):
-    return L.align_json_pair(a, b, L.load_values_any(a), L.load_values_any(b))
+    return L.align_json_tables((a, b), (L.load_values_any(a), L.load_values_any(b)))
 
 
 def test_plain_and_single_key_json_are_unchanged(tmp_path):
@@ -247,9 +247,121 @@ def test_json_metadata_is_not_merged_into_excel(qapp, tmp_path, monkeypatch):
     monkeypatch.setattr(v.panel_a.table, "get_selected_cells", lambda: cells)
     v._stage_selected("a_to_b")
     assert v._staged and all(r != row for r, _c in v._staged)
-    assert "JSON 표에 속하지 않는 행 1개 제외됨" in win.status.currentMessage()
+    assert "JSON 표에 속하지 않는 셀 3개 제외됨" in win.status.currentMessage()     # 경로 · 값 · 열 머리글
     v._staged.clear()
     win.close()
+
+
+def _xlsx(path, rows):
+    import openpyxl
+    wb = openpyxl.Workbook()
+    for r in rows:
+        wb.active.append(r)
+    wb.save(str(path))
+    return str(path)
+
+
+def _open(a, b):
+    from excelmerge.main_window import MainWindow
+    win = MainWindow()
+    v = win.open_file_compare(a, b)
+    v._run_compare()
+    _wait(lambda: "비교 완료" in win.status.currentMessage())
+    return win, v
+
+
+def _seen(v):
+    """화면에서 바뀐 칸 {(행의 글자, A 값, B 값)} — 키가 어느 열이든 경로로 찾는다."""
+    return {("|".join(x[1] or x[2] for x in row[:-1]), row[-1][1], row[-1][2])
+            for row in v._diff_matrix[1:] if row[-1][0] != "same"}
+
+
+def test_metadata_is_compared_whatever_the_key_column_is(qapp, tmp_path):
+    """키를 다른 열로 바꾸거나 두 파일의 열 순서가 달라도 표 밖의 항목이 '키 빈 행' 으로 빠지지 않는다."""
+    doc = lambda v: {"version": v, "orders": [{"sku": f"S{i}", "ref": f"R{i}"} for i in range(3)]}
+    win, v = _open(_json(tmp_path / "a.json", doc(1)), _json(tmp_path / "b.json", doc(2)))
+    v._on_key_col_changed(1)
+    _wait(lambda: win.status.currentMessage().startswith("키:"))
+    assert _seen(v) == {("|$.version", "1", "2")}
+    assert "제외됨" not in win.status.currentMessage()
+    v._on_key_col_changed(0)
+    _wait(lambda: "1행 A열" in win.status.currentMessage())
+    assert _seen(v) == {("$.version|", "1", "2")}
+    win.close()
+    win, v = _open(_json(tmp_path / "c.json", {"v": 1, "rows": [{"id": 1, "name": "x"}]}),
+                   _json(tmp_path / "d.json", {"v": 2, "rows": [{"name": "x", "id": 1}]}))
+    assert _seen(v) == {("$.v|", "1", "2")} and "변경된 셀: 1개" in win.status.currentMessage()
+    win.close()
+
+
+def test_a_remembered_key_beyond_the_records_falls_back_to_the_first_column(qapp, tmp_path):
+    """기억한 키 열 번호가 '(표 밖의 값)' 열에 걸리면 모든 레코드가 빠진다 — A열로 되돌린다."""
+    from excelmerge import prefs
+    a = _json(tmp_path / "a.json", {"v": 1, "rows": [{"id": 1, "n": 2}, {"id": 2, "n": 3}]})
+    b = _json(tmp_path / "b.json", {"v": 1, "rows": [{"id": 1, "n": 2}, {"id": 2, "n": 9}]})
+    prefs.save_sheet_key2(a, None, 0, 2, "gone")
+    win, v = _open(a, b)
+    assert v._key_col == 0 and "변경된 셀: 1개" in win.status.currentMessage()
+    win.close()
+
+
+def test_paths_that_differ_only_in_case_are_all_compared(tmp_path):
+    """행의 키는 대소문자를 가리지 않는다 — 겹친 경로의 둘째 값이 빠지면 안 된다."""
+    doc = lambda x: {"Rev": 1, "rev": x, "a.b": 1, "a": {"b": x}, "rows": [{"p": 1}]}
+    got = _changed(*_pair(_json(tmp_path / "a.json", doc(2)), _json(tmp_path / "b.json", doc(3))))
+    assert [g[0] for g in got] == ["$.rev (2)", "$.a.b (2)"]
+
+
+def test_the_section_that_matches_the_workbook_is_the_table(tmp_path):
+    """레코드가 더 많은 다른 항목(로그)이 있어도 상대 엑셀과 열이 맞는 항목을 표로 쓴다."""
+    doc = {"items": [{"id": 1, "price": 11}, {"id": 2, "price": 20}],
+           "log": [{"ts": i, "msg": "m"} for i in range(9)]}
+    a = _json(tmp_path / "a.json", doc)
+    assert L.load_values_any(a).section == "log"
+    b = _xlsx(tmp_path / "b.xlsx", [["Price list"], ["id", "price"], [1, 10], [2, 20]])
+    for paths in ((a, b), (b, a)):
+        got = L.align_json_tables(paths, [L.load_values_any(p) for p in paths])
+        assert got[paths.index(a)].section == "items"
+    # 열이 하나도 맞지 않으면 레코드가 가장 많은 항목 그대로
+    c = _xlsx(tmp_path / "c.xlsx", [["x"], [1]])
+    assert L.align_json_tables((a, c), [L.load_values_any(p) for p in (a, c)])[0].section == "log"
+
+
+def test_three_json_files_use_the_same_section(tmp_path):
+    recs = lambda n, k: [{"id": i, k: i} for i in range(n)]
+    paths = [_json(tmp_path / f"{i}.json", {"items": recs(3, "p"), "mobs": recs(n, "hp")})
+             for i, n in enumerate((2, 5, 2))]
+    got = L.align_json_tables(paths, [L.load_values_any(p) for p in paths])
+    assert len({t.section for t in got}) == 1
+
+
+def test_the_extra_column_header_is_never_written_to_a_workbook(qapp, tmp_path, monkeypatch):
+    """머리글에 빈 셀이 있어 열을 자리로 맞춘 비교에서도 '(표 밖의 값)' 열은 저장되지 않는다."""
+    import openpyxl
+    from excelmerge import diff_view as dv
+    monkeypatch.setattr(dv.QMessageBox, "information", lambda *a, **k: None)
+    a = _json(tmp_path / "a.json", {"rev": 3, "rows": [{"sku": "S1", "": 2, "price": 3},
+                                                       {"sku": "S2", "": 4, "price": 5}]})
+    b = _xlsx(tmp_path / "b.xlsx", [["sku", None, "price", "note"], ["S1", 2, 9, "keep"]])
+    win, v = _open(a, b)
+    cells = {(r, c) for r, x in enumerate(v._diff_matrix) for c in range(len(x))}
+    monkeypatch.setattr(v.panel_a.table, "get_selected_cells", lambda: cells)
+    monkeypatch.setattr(v.panel_b.table, "get_selected_cells", set)
+    v._stage_selected("a_to_b")
+    v._save_staged("b")
+    _wait(lambda: "저장 후 다시 비교함" in win.status.currentMessage())
+    got = [list(r) for r in openpyxl.load_workbook(b).active.iter_rows(values_only=True)]
+    assert got == [["sku", None, "price", "note"], ["S1", 2, 3, "keep"], ["S2", 4, 5, None]]
+    win.close()
+
+
+def test_huge_integers_and_nan_in_json_are_read_as_written(tmp_path):
+    """64비트를 넘는 정수는 실수로 바뀌어 뒷자리 변경이 사라졌고, NaN 이 있는 파일은 열리지 않았다."""
+    a = _w(tmp_path / "a.json", '[{"tx": 123456789012345678901234567890, "v": NaN}]')
+    b = _w(tmp_path / "b.json", '[{"tx": 123456789012345678901234567899, "v": -Infinity}]')
+    assert L.load_values_any(a)[1] == ["123456789012345678901234567890", "NaN"]
+    assert L.load_values_any(b)[1] == ["123456789012345678901234567899", "-Infinity"]
+    assert not FC.content_equal(a, b)
 
 
 # ── 3 · 4. uasset ─────────────────────────────────────────────────────────────
@@ -364,6 +476,13 @@ def test_name_numbers_and_name_case_do_not_fake_a_change(tmp_path):
     assert a == b
     c = P.load_uasset_as_matrix(_loot(name="ITEM").save(tmp_path, "c.uasset"))
     assert a[1][2:4] == c[1][2:4]
+
+    def struct_set(name):
+        dt = _DT4()
+        dt.row("R", dt.set_("S", "StructProperty", [
+            dt.props(dt._tag("Kind", "NameProperty", dt.fname(name)))]), dt.int_("Id", 1))
+        return _cell(tmp_path, dt, "S")
+    assert struct_set("Item") == struct_set("ITEM") != struct_set("Other")
 
 
 def test_short_arrays_keep_their_plain_text(tmp_path):

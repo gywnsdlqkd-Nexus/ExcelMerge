@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from .logutil import log
 
 from .loaders import (
-    SUPPORTED_EXTS, EXCEL_EXTS, align_json_pair, load_values_any, list_sheet_names,
+    SUPPORTED_EXTS, EXCEL_EXTS, align_json_tables, load_values_any, list_sheet_names,
     text_damage,
 )
 from . import native, native_read
@@ -134,7 +134,7 @@ def _content_equal_py(path_a: str, path_b: str) -> bool:
         if ext in (".json", ".uasset", ".csv", ".tsv"):
             a, b = load_values_any(path_a), load_values_any(path_b)
             if ext == ".json":
-                a, b = align_json_pair(path_a, path_b, a, b)
+                a, b = align_json_tables((path_a, path_b), (a, b))
                 if a.section != b.section:
                     return False
             return a == b and text_damage(path_a) == text_damage(path_b)
