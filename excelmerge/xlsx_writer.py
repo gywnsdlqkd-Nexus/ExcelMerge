@@ -123,7 +123,7 @@ def _promote_empty_cols_to_delete_py(
 ) -> tuple[dict[str, str], set[int], set[str]]:
     """
     1단계: 패치 적용 후 모든 셀이 빈값인 행 → delete_row_nums로 승격 (patches에서 제거)
-    2단계: 행 삭제 반영 후 모든 셀이 빈값인 열 → delete_col_letters 반환
+    2단계: 값이 있었는데 이번 병합(행 삭제 포함)으로 모든 셀이 빈값이 된 열 → delete_col_letters 반환
 
     ★ promote_rows=False 면 1단계를 하지 않는다 — 앱의 저장은 늘 이렇게 부른다. 지울 행(받는 파일에만 있는 행)은
     부르는 쪽이 번호로 넘기므로(merge_build.deleted_rows), 여기서 더 찾은 '빈 행'은 **양쪽에 다 있는** 행이다.
@@ -143,6 +143,9 @@ def _promote_empty_cols_to_delete_py(
 
     2단계(열 삭제)는 그대로 수식 원문을 값으로 본다 — 지금 결과가 비어 있다고 해서
     수식이 든 열을 통째로 지우면 안 되기 때문이다.
+
+    ★ 2단계는 **저장 전부터 값이 없던 열**을 고르지 않는다. 채우기 · 테두리만 있는 열(간트 막대, 빈 입력란,
+    병합된 머리글의 나머지 칸)도 '빈 열' 로 쳐서, 아무 셀이나 하나만 병합해도 그 서식이 모두 사라졌다.
 
     ★ 2단계는 **새로 넣는 행(insert_rows)까지** 본다. 기존 행에서만 비었다고 열을
     지우면, 그 열에 값이 있는 새 행과 모순된다. 실제로 저장이 거부됐다 —
@@ -247,9 +250,12 @@ def _promote_empty_cols_to_delete_py(
             if len(cell) >= 2 and (cell[1] or "") != "":
                 filled_by_inserts.add(get_column_letter(cell[0] + 1))
 
+    # 저장 전에 값이 있던 열(지우는 행의 값도 센다) — 원래 빈 열은 병합이 비운 것이 아니다.
+    had_value = {m.group(1) for ref, val in file_cells.items() if val != "" and (m := _COL_RE.match(ref))}
+
     delete_col_letters: set[str] = set()
     for col_letter, vals in col_vals.items():
-        if col_letter in filled_by_inserts:
+        if col_letter in filled_by_inserts or col_letter not in had_value:
             continue
         if all(v == "" for v in vals):
             delete_col_letters.add(col_letter)
@@ -903,6 +909,7 @@ def _write_patches_to_file(
     workbook.xml 의 calcPr 에 fullCalcOnLoad="1" 을 둔다 — 값을 바꾸면 수식 캐시(<v>)가 낡는데
     calcChain 을 빼는 것만으로는 Excel 이 다시 계산하지 않아 옛 결과가 보였다.
     """
+    from . import value_types            # 이 모듈의 도우미를 쓰므로 여기서 읽는다
     native_scope = _native_scope(native_scope, "write")
     target = out_path or path_base
     if _is_file_locked(target):
@@ -936,10 +943,17 @@ def _write_patches_to_file(
             tables = row_shift.read_tables(zin, sheet_path)
             for ref in row_shift.header_refs(tables) & patches.keys():
                 patch_kinds[ref] = ("s", None)      # 표 머리글은 글자여야 한다 — 숫자 칸이면 열리지 않는다
+            loose = value_types.loose_values(src_path, src_sheet_name, patch_style_src, insert_rows)
             # 서식 병합 pre-pass — 실패해도 값 병합은 그대로 진행 (내부 try/except).
             patch_styles, new_styles_bytes, insert_rows = _prepare_style_merge(
                 zin, sheet_path, src_path, src_sheet_name,
                 patch_style_src, insert_rows, source_cells)
+
+            typer = None
+            if loose is not None:
+                styles_xml = new_styles_bytes or (
+                    zin.read("xl/styles.xml") if "xl/styles.xml" in zin.namelist() else None)
+                typer = value_types.LooseTyper(loose, styles_xml, _workbook_is_1904(zin))
 
             # 뺄 부품을 **먼저** 정한다 — 참조를 걷어내려면 쓰기 전에 알아야 한다.
             # ([Content_Types].xml 은 보통 zip 맨 앞이라 calcChain 보다 먼저 지나간다.)
@@ -959,7 +973,10 @@ def _write_patches_to_file(
                 insert_kinds=insert_kinds,
                 out=tinfo,
                 sheets=sheets,
+                typer=typer,
             )}
+            if typer is not None and typer.modified:
+                new_styles_bytes = typer.styles_bytes()
             deleted = tinfo.get("deleted") or set()
             shifted = tinfo.get("shifted") or {}
             added = tinfo.get("added") or []
@@ -1867,6 +1884,7 @@ def _prepare_source_kinds(src_path, src_sheet_name, patch_style_src, insert_rows
 
     반환: (patch_kinds {대상 좌표: 종류}, insert_kinds [새 행마다 {열: 종류}]).
     소스를 못 읽으면(CSV·JSON·시트 없음) 빈 결과 — 그 칸은 글자로 짐작하되 수식으로는 쓰지 않는다.
+    .xls · .xlsb · CSV 처럼 XML 이 없는 소스의 종류는 value_types 가 따로 정한다.
 
     소스와 대상의 날짜 체계(1900 / 1904, target_1904)가 다르면 날짜 서식 칸의 일련번호를 1462 만큼 고친다.
     그대로 옮기면 날짜가 4년 어긋나 저장 검증이 같은 저장의 다른 칸까지 통째로 막았다(검수 보완 2회차 F3).
@@ -2655,6 +2673,15 @@ def _apply_patches(sheetdata, existing, row_map, patches, patch_styles, patch_ki
                 _COL_RE.match(e.get("r", "A1")).group(1)))
 
 
+def _cell_has_value(c_el) -> bool:
+    if c_el.find(_TAG_F) is not None:
+        return True
+    v_el = c_el.find(_TAG_V)
+    if v_el is not None and (v_el.text or "").strip():
+        return True
+    return c_el.find(_TAG_IS) is not None
+
+
 def _row_has_value(row_el) -> bool:
     """그 행에 **보이는 값**이 있나 — <c> 가 있는 것만으로는 부족하다.
 
@@ -2663,15 +2690,18 @@ def _row_has_value(row_el) -> bool:
     있다). 그걸 데이터로 세면 새 행이 빈 행 394개 **아래**에 붙는다 — 비교에 쓰는
     로더가 보는 마지막 행과 같은 기준으로 세야 한다.
     """
-    for c_el in row_el:
-        if c_el.find(_TAG_F) is not None:
-            return True
-        v_el = c_el.find(_TAG_V)
-        if v_el is not None and (v_el.text or "").strip():
-            return True
-        if c_el.find(f"{{{_NS}}}is") is not None:
-            return True
-    return False
+    return any(_cell_has_value(c_el) for c_el in row_el)
+
+
+def _append_slot(sheetdata) -> tuple:
+    """({행 번호: <row>}, 새 행이 붙을 첫 행 번호) — 값이 있는 마지막 행 다음."""
+    by_num = {}
+    for row_el in sheetdata:
+        try:
+            by_num[int(row_el.get("r", 0))] = row_el
+        except (TypeError, ValueError):
+            continue
+    return by_num, max((n for n, el in by_num.items() if _row_has_value(el)), default=0) + 1
 
 
 def _append_rows(sheetdata, insert_rows, insert_kinds=None) -> list:
@@ -2689,15 +2719,7 @@ def _append_rows(sheetdata, insert_rows, insert_kinds=None) -> list:
     if not insert_rows:
         return []
     added = []
-    by_num = {}
-    for row_el in sheetdata:
-        try:
-            by_num[int(row_el.get("r", 0))] = row_el
-        except (TypeError, ValueError):
-            continue
-    last_data_row = max((n for n, el in by_num.items() if _row_has_value(el)),
-                        default=0)
-    next_row = last_data_row + 1 if last_data_row > 0 else 1
+    by_num, next_row = _append_slot(sheetdata)
     for i, cells in enumerate(insert_rows):
         kinds = insert_kinds[i] if (insert_kinds and i < len(insert_kinds)) else {}
         row_el = by_num.get(next_row)
@@ -2786,6 +2808,7 @@ def _patch_sheet_xml(
     insert_kinds: list | None = None,
     out: dict | None = None,
     sheets=None,
+    typer=None,
 ) -> bytes:
     """sheet XML 을 직접 패치. 5개 단계를 순서대로 위임한다(각 단계는 별도 헬퍼).
 
@@ -2799,6 +2822,7 @@ def _patch_sheet_xml(
     insert_kinds       : [{col_idx: 소스 칸 종류}]   새 행마다, insert_rows 와 같은 순서
     out                : 주면 {"deleted": 실제로 지운 행 번호, "added": 붙인 행(_append_rows), "breaks": 새
                          #REF! 수식, "has_formula": 결과에 수식이 있나} 등을 채운다.
+    typer              : 셀 종류를 모르는 소스의 값 종류를 정한다(value_types.LooseTyper). 없으면 None.
     """
     insert_rows = insert_rows or []
     delete_row_nums = delete_row_nums or set()
@@ -2815,6 +2839,9 @@ def _patch_sheet_xml(
     shared = _shared_groups(sheetdata)
     heights = row_shift.Heights(tree, sheetdata) if delete_row_nums else None
     old_last = max(row_map, default=0)
+    if typer is not None:
+        patch_kinds, patch_styles = typer.type_patches(
+            sheetdata, existing, patches, insert_rows, patch_kinds, patch_styles)
     deleted = _delete_rows(sheetdata, row_map, delete_row_nums)
     _apply_patches(sheetdata, existing, row_map, patches, patch_styles, patch_kinds)
     # 당기기를 **삽입보다 먼저** 한다. _append_rows 는 살아남은 마지막 행 다음에
@@ -2824,6 +2851,8 @@ def _patch_sheet_xml(
     # Data_MailBox_CS.xlsx, 엑셀이 거부). 가운데를 지울 때는 밀림이 모두 같아 우연히
     # 맞아떨어졌던 것이라 오래 드러나지 않았다.
     _renumber_after_delete(sheetdata, deleted)
+    if typer is not None and insert_rows:
+        insert_rows, insert_kinds = typer.type_inserts(sheetdata, insert_rows, insert_kinds)
     added = _append_rows(sheetdata, insert_rows, insert_kinds) or []
     _delete_columns(sheetdata, delete_col_letters)
     # 좌표가 다 정해진 뒤에 고친다 — ref 는 **당긴 뒤** 좌표로 써야 한다.

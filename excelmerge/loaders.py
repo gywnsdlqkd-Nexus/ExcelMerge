@@ -295,6 +295,23 @@ def _load_values_calamine(path, sheet_name=None) -> list[list[str]]:
         _safe_close(wb)
 
 
+def load_typed_rows(source, sheet_name=None) -> list:
+    """시트의 값을 **원래 종류 그대로**(날짜 · 시각 · 기간 · 참거짓 · 숫자 · 글자) 읽는다 — .xls · .xlsb 를 .xlsx 로
+    저장할 때 쓴다(value_types). source 는 경로나 파일 객체, 시트 규칙은 _load_values_calamine 과 같다."""
+    cal = _get_calamine()
+    if cal is None:
+        raise RuntimeError("calamine unavailable")
+    wb = cal.load_workbook(source)
+    try:
+        names = list(wb.sheet_names)
+        name = sheet_name if sheet_name is not None else (names[0] if names else None)
+        if name not in names:
+            return []
+        return wb.get_sheet_by_name(name).to_python(skip_empty_area=False)
+    finally:
+        _safe_close(wb)
+
+
 # calamine 이 모르는 오류값(#CALC! · #SPILL! …) 칸 — 있으면 파일 전체를 읽지 못한다.
 _ERROR_CELL_RE = re.compile(
     rb"""(<(?:[\w.-]+:)?c\b[^>]*?\bt=["']e["'][^>]*>(?:(?!</(?:[\w.-]+:)?c>).)*?<(?:[\w.-]+:)?v>)([^<]*)""", re.S)

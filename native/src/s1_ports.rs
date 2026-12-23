@@ -161,8 +161,8 @@ pub struct PromoteOut {
     pub pop_idx: Vec<usize>,
     /// rows promoted to deletion (stage 1)
     pub add_rows: Vec<u32>,
-    /// columns whose merged values over surviving rows are all empty (stage 2, before
-    /// the insert filter, which Python applies)
+    /// columns that held a value in the file and whose merged values over surviving rows
+    /// are all empty (stage 2, before the insert filter, which Python applies)
     pub empty_cols: Vec<String>,
 }
 
@@ -265,7 +265,11 @@ pub fn promote_decide(
 
     // stage 2: column emptiness over merged values (formula text counts as content)
     let mut col_nonempty: HashMap<u32, bool> = HashMap::new();
+    // columns with a value in the file, deleted rows included: a column that was already
+    // empty (formatting only) was not emptied by this merge
+    let mut had_value: HashSet<u32> = HashSet::new();
     for (rn, cells) in &sheet.rows {
+        had_value.extend(cells.iter().filter(|c| c.1).map(|c| c.0));
         if new_deletes.contains(&(*rn as i64)) {
             continue;
         }
@@ -284,7 +288,11 @@ pub fn promote_decide(
         let ne = !patches[i].1;
         *col_nonempty.entry(col).or_insert(false) |= ne;
     }
-    let mut cols: Vec<u32> = col_nonempty.into_iter().filter(|(_, ne)| !*ne).map(|(c, _)| c).collect();
+    let mut cols: Vec<u32> = col_nonempty
+        .into_iter()
+        .filter(|(c, ne)| !*ne && had_value.contains(c))
+        .map(|(c, _)| c)
+        .collect();
     cols.sort_unstable();
     out.empty_cols = cols.into_iter().map(sheet_g::col_letters).collect();
     out.pop_idx.sort_unstable();
@@ -447,9 +455,9 @@ mod tests {
     #[test]
     fn promote_basic() {
         // A1 patched empty, B1 displays empty (formula with empty v) -> row 1 promoted;
-        // column C empty in surviving rows.
-        let s = sheet(r#"<row r="1"><c r="A1"><v>x</v></c><c r="B1"><f>VLOOKUP()</f><v></v></c></row><row r="2"><c r="A2"><v>y</v></c><c r="C2"/></row>"#);
-        let out = promote_scan(&s, &[("A1".into(), true)], &[]).unwrap();
+        // column C is emptied by its patch; column D never held one.
+        let s = sheet(r#"<row r="1"><c r="A1"><v>x</v></c><c r="B1"><f>VLOOKUP()</f><v></v></c></row><row r="2"><c r="A2"><v>y</v></c><c r="C2"><v>z</v></c><c r="D2" s="1"/></row>"#);
+        let out = promote_scan(&s, &[("A1".into(), true), ("C2".into(), true)], &[]).unwrap();
         assert_eq!(out.pop_idx, vec![0]);
         assert_eq!(out.add_rows, vec![1]);
         // B survives only in the promoted row, so it is not a column of any surviving cell
