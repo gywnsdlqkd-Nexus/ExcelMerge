@@ -670,6 +670,23 @@ def test_three_file_save_stops_when_the_middle_file_changes_while_saving(win, tm
     assert view.pending_cells() == pending
 
 
+@pytest.mark.parametrize("three", [False, True])
+def test_a_file_changed_before_saving_is_reported_the_same_way(win, tmp_path, dialogs, three):
+    """저장을 시작할 때 막는 안내도 2파일과 3파일이 같다 — 창과 상태바에 함께 남긴다."""
+    if three:
+        view, path = _open3(win, tmp_path, "")
+        view._auto_merge()
+        outside, save = _outside(path, "Texte", ("k9", "Neu", "z")), view._save
+    else:
+        view, _a, path = _open_pair(win, tmp_path)
+        view._staged[(1, 2)] = DIR_A2B
+        outside, save = _outside(path, "Orders", ("9", "z", "1")), lambda: view._save_staged("b")
+    save()
+    assert _stopped(dialogs, path) and not win.is_writing(), dialogs
+    assert view.status.currentMessage() == "파일이 외부에서 변경되었습니다. 새로고침(F5)하세요."
+    assert _values(path, "Texte" if three else "Orders") == outside
+
+
 def test_outside_change_right_after_the_save_is_noticed_next_time(win, tmp_path, dialogs):
     """저장 완료 처리가 늦게 돌아도, 앱이 쓴 뒤 외부에서 바뀐 것을 앱이 쓴 것으로 보지 않는다."""
     view, base = _open3(win, tmp_path, "")
