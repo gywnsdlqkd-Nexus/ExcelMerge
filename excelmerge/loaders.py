@@ -3,11 +3,13 @@
 값(계산값)만 로드한다. 수식 원문은 UI에서 더 이상 표시하지 않으므로(v163~ 값 전용)
 수식 파싱/평가 경로는 제거됐고, 병합도 계산값을 기록한다(값 붙여넣기).
 """
+import codecs
 import io
 import os
 import re
 import csv
 import json
+import math
 import html
 import zlib
 import zipfile
@@ -500,6 +502,8 @@ def _json_value_to_str(v) -> str:
         return ""
     if isinstance(v, bool):
         return bool_to_str(v)          # 정본은 constants — xlsx/uasset 과 표기 일치
+    if isinstance(v, float) and not math.isfinite(v):
+        return json.dumps(v)           # NaN · Infinity — 파이썬 · pandas 가 표준 밖 글자로 쓴다
     if isinstance(v, (int, float)):
         return _cell_to_str(v)
     if isinstance(v, str):
@@ -535,22 +539,69 @@ def _flatten_json(node, prefix: str = "") -> list[tuple[str, str]]:
     return rows
 
 
-def _json_records(node) -> list | None:
-    """표(행 단위 비교)로 쓸 '객체 배열'을 찾아 반환. 없으면 None.
-    - 최상위가 비어있지 않은 dict 리스트 → 그대로.
-    - 최상위가 객체(래퍼)면 그 값들 중 첫 번째 '비어있지 않은 dict 리스트'를 언랩.
-      (예: {"TablePackage": [ {...}, {...} ]} → 안쪽 배열을 표로.) 한 단계만 본다.
-    """
-    def _is_records(v) -> bool:
-        return isinstance(v, list) and bool(v) and all(isinstance(x, dict) for x in v)
+# 표 밖의 항목을 붙일 때 쓰는 이름 — 행의 키는 문서 뿌리부터의 경로('$.version'), 값은 전용 열에 둔다.
+# 레코드의 열에 섞지 않아야 열 이름 매칭이 흔들리지 않고, 레코드로 보이지도 않는다.
+JSON_EXTRA_COL = "(표 밖의 값)"
+_JSON_ROOT = "$"
+_HEADER_ROWS = 20       # 상대 파일에서 머리글을 찾아볼 행 수(제목 행이 위에 있을 수 있다)
+_HEADER_RECORDS = 200   # 항목의 열 이름을 알아볼 때 살펴볼 레코드 수
 
-    if _is_records(node):
-        return node
-    if isinstance(node, dict):
-        for v in node.values():
-            if _is_records(v):
-                return v
-    return None
+
+class JsonTable(list):
+    """JSON 에서 만든 매트릭스 — 값은 보통 리스트와 같고, 어디서 온 표인지를 함께 든다.
+
+      section     표로 쓴 항목 이름. 최상위 배열이면 "", 표가 없어 [경로, 값] 으로 펼쳤으면 None
+      sections    표가 될 수 있는 항목 {이름: 레코드 수} — 빈 배열은 0
+      columns     레코드의 열 이름
+      extra_rows  끝에 붙은 '표 밖의 항목' 행 수(레코드가 아니므로 병합하지 않는다). 그 값은 마지막 열에 있다
+      path_col    그 행들의 경로를 둔 열(with_extra_keys)
+    """
+    section = None
+    sections: dict = {}
+    columns: list = []
+    extra_rows = 0
+    path_col = 0
+
+
+def _is_records(v) -> bool:
+    return isinstance(v, list) and bool(v) and all(isinstance(x, dict) for x in v)
+
+
+def _json_sections(node) -> dict:
+    """최상위 객체에서 표가 될 수 있는 항목 {이름: 레코드 수}. 한 단계만 본다."""
+    if not isinstance(node, dict):
+        return {}
+    return {k: len(v) for k, v in node.items() if v == [] or _is_records(v)}
+
+
+def _json_extra_rows(node: dict, section: str) -> list[tuple[str, str]]:
+    """표로 쓴 항목을 뺀 나머지 → [(경로, 값)]. 객체 모음은 객체 하나를 한 행(JSON 글자)으로 둔다 —
+    필드까지 펼치면 큰 항목이 수십만 행이 된다."""
+    rows: list[tuple[str, str]] = []
+
+    def walk(v, path):
+        if isinstance(v, (dict, list)) and v:
+            items = ([(f"{path}.{k}", x) for k, x in v.items()] if isinstance(v, dict)
+                     else [(f"{path}[{i}]", x) for i, x in enumerate(v)])
+            if all(isinstance(x, dict) for _p, x in items):
+                rows.extend((p, _json_value_to_str(x)) for p, x in items)
+            else:
+                for p, x in items:
+                    walk(x, p)
+        else:
+            rows.append((path, _json_value_to_str(v)))
+
+    for k, v in node.items():
+        if k != section:
+            walk(v, f"{_JSON_ROOT}.{k}")
+    # 행의 키는 대소문자를 가리지 않고 겹치면 첫 행만 비교한다 — 겹친 경로('Rev' 와 'rev', 'a.b' 와 a 안의 b)는
+    # 번호를 붙여 구분한다. 그러지 않으면 둘째 값의 변경이 보이지 않는다.
+    seen: dict = {}
+    for i, (p, v) in enumerate(rows):
+        n = seen[p.casefold()] = seen.get(p.casefold(), 0) + 1
+        if n > 1:
+            rows[i] = (f"{p} ({n})", v)
+    return rows
 
 
 _UTF8_BOM = b"\xef\xbb\xbf"
@@ -598,8 +649,11 @@ def _utf16_broken(path: str) -> ValueError:
         f"원본 파일을 확인하세요.\n{path}")
 
 
-# 글자 파일을 읽으며 바꾼 글자 안내 {경로(normcase): 문구} — 화면이 '비교 완료' 에 덧붙인다(text_decode_note).
+# 글자 파일을 읽은 방법 안내 {경로(normcase): 문구} — 화면이 '비교 완료' 에 덧붙인다(text_decode_note).
 _text_notes: dict = {}
+# 손상되어 \xNN 꼴로 표시한 자리의 원래 값 {경로(normcase): (값, …)} — 폴더 비교가 원본에 '\xNN' 글자가 적힌
+# 파일과 구분한다(text_damage).
+_text_damage: dict = {}
 _LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
@@ -608,49 +662,127 @@ def _note_key(path: str) -> str:
 
 
 def text_decode_note(path: str) -> str:
-    """그 파일을 마지막으로 읽을 때 남긴 안내(없으면 ""). 예: 짝 없는 서로게이트를 대체 문자로 읽음."""
+    """그 파일을 마지막으로 읽을 때 남긴 안내(없으면 ""). 예: 추정한 인코딩, 손상된 바이트 수."""
     if not path:
         return ""
     return _text_notes.get(_note_key(path), "")
 
 
-def _decode_utf16_lenient(body: bytes, enc: str, path: str) -> str:
-    """길이가 맞는 UTF-16 — 짝 없는 서로게이트(U+D800~DFFF)만 대체 문자로 바꿔 읽고 안내를 남긴다.
+def text_damage(path: str) -> tuple:
+    """그 파일을 마지막으로 읽을 때 손상되어 있던 값들(없으면 빈 튜플)."""
+    return _text_damage.get(_note_key(path), ())
 
-    UTF-16 길이로 문자열을 자르다 이모지가 반쪽만 남은 파일(언리얼 FString · .NET)이 그 한 글자 때문에
-    통째로 '깨져 있음' 으로 거절됐다(검수 보완 3회차 F8). 바이트 수가 맞으면 디코드 구조는 온전하므로
-    그 글자만 바꾼다."""
-    text = body.decode(enc, errors="surrogatepass")
-    n = len(_LONE_SURROGATE.findall(text))
-    if not n:
+
+def _clear_text_notes(path: str) -> None:
+    if path:
+        _text_notes.pop(_note_key(path), None)
+        _text_damage.pop(_note_key(path), None)
+
+
+def _show_damage(text: str, path: str, utf8: bool) -> str:
+    """풀리지 않은 자리(짝 없는 서로게이트로 들어 있다)를 원래 값이 보이는 글자로 바꾸고 안내를 남긴다.
+
+    utf8 이면 surrogateescape 로 읽은 손상 바이트(\\xNN), 아니면 UTF-16 의 짝 없는 서로게이트(\\uNNNN)다.
+    대체 문자로 바꾸면 서로 다른 값이 같아 보이고, 엑셀로 병합하면 그 문자가 저장된다. JSON 은 문자열
+    안이라 역슬래시를 겹쳐 써야 같은 글자로 풀린다."""
+    found = _LONE_SURROGATE.findall(text)
+    if not found:
         return text
-    text = _LONE_SURROGATE.sub("\ufffd", text)
+    slash = "\\\\" if path.lower().endswith(".json") else "\\"
+
+    def shown(m):
+        n = ord(m.group())
+        return slash + (f"x{n - 0xDC00:02x}" if utf8 else f"u{n:04x}")
+
+    text = _LONE_SURROGATE.sub(shown, text)
     name = os.path.basename(path) if path else "파일"
-    note = f"⚠ {name}: 손상된 문자 {n}개를 대체 문자(\ufffd)로 표시함"
+    what = (f"손상된 바이트 {len(found)}개를 \\xNN" if utf8
+            else f"손상된 문자 {len(found)}개를 \\uNNNN")
+    note = f"⚠ {name}: {what} 형식으로 표시함"
     log.warning("%s (%s)", note, path)
     if path:
         _text_notes[_note_key(path)] = note
+        _text_damage[_note_key(path)] = tuple(found)
+    return text
+
+
+# UTF-8 여러 바이트 글자 한 개 · 그 글자가 중간에 잘린 조각(0x80 이상 한 바이트 포함) 한 개
+_UTF8_MULTI = re.compile(rb"[\xc2-\xdf][\x80-\xbf]|[\xe0-\xef][\x80-\xbf]{2}|[\xf0-\xf4][\x80-\xbf]{3}")
+_UTF8_DAMAGE = re.compile(rb"[\xe0-\xef][\x80-\xbf]|[\xf0-\xf4][\x80-\xbf]{1,2}|[\x80-\xff]")
+_UTF8_JUDGE_BYTES = 256 * 1024   # 첫 손상 자리 앞뒤로 이만큼만 본다(대형 파일에서 판별이 느려지지 않게)
+
+
+def _mostly_utf8(data: bytes, bad_at: int) -> bool:
+    """엄격한 utf-8 이 실패한 파일이 '몇 바이트만 손상된 UTF-8' 인가.
+
+    다른 인코딩의 글에서 UTF-8 글자가 우연히 나오는 일은 드물어(한국어 cp949 약 10%), 온전한 글자가
+    손상 자리의 4배 이상이면 UTF-8 로 본다. 글자가 적어 2배 이상이기만 하면 cp949 로는 풀리지 않을 때만
+    그렇게 본다."""
+    part = data[max(0, bad_at - _UTF8_JUDGE_BYTES):bad_at + _UTF8_JUDGE_BYTES]
+    rest, good = _UTF8_MULTI.subn(b" ", part)
+    bad = len(_UTF8_DAMAGE.findall(rest))
+    if not good or good < bad * 2:
+        return False
+    if good >= bad * 4:
+        return True
+    try:
+        data.decode("cp949")
+        return False
+    except UnicodeDecodeError:
+        return True
+
+
+def _ansi_code_page():
+    """이 PC 의 Windows ANSI 코드 페이지 (코덱, 표시 이름). Windows 가 아니면 None.
+    locale.getpreferredencoding 은 파이썬 UTF-8 모드에서 utf-8 을 돌려주므로 쓰지 않는다."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    return "mbcs", f"CP{ctypes.windll.kernel32.GetACP()}"
+
+
+# 256바이트 모두 서로 다른 글자가 되는 서유럽 표 — cp1252 에 없는 다섯 자리는 latin-1 글자로 채운다.
+_CP1252_LOSSLESS = "".join(
+    bytes([i]).decode("cp1252", "ignore") or chr(i) for i in range(256))
+
+
+def _decode_guessed(data: bytes, path: str) -> str:
+    """유니코드가 아닌 글자 파일 — 인코딩이 적혀 있지 않으므로 추정하고, 무엇으로 읽었는지 안내를 남긴다.
+
+    PC 의 ANSI 코드 페이지(엑셀의 'CSV' 저장이 쓰는 인코딩) → cp949(한국어) → 서유럽 표 순서. 마지막은 어떤
+    바이트도 잃지 않으므로, 글자가 다르게 보일 수는 있어도 바뀐 값이 같아 보이지는 않는다."""
+    ansi = _ansi_code_page()
+    for codec, label in ([ansi] if ansi else []) + [("cp949", "CP949")]:
+        try:
+            text = data.decode(codec)
+            break
+        except UnicodeDecodeError:
+            pass
+    else:
+        text, label = codecs.charmap_decode(data, "strict", _CP1252_LOSSLESS)[0], "CP1252"
+    if path:
+        _text_notes[_note_key(path)] = f"{os.path.basename(path)} 인코딩: {label}(추정)"
     return text
 
 
 def _decode_text_bytes(data: bytes, path: str = "") -> str:
     """CSV/TSV · JSON 파일 바이트 → 문자열. 인코딩 판별 순서:
     1) BOM — UTF-8(EF BB BF) · UTF-16 LE(FF FE) · UTF-16 BE(FE FF). BOM 이 있으면 그 인코딩으로
-       확정하고, 깨진 바이트만 대체 문자로 바꾼다.
+       확정하고, 깨진 바이트만 \\xNN 꼴로 보인다(_show_damage).
     2) BOM 없는 UTF-16(NUL 바이트 패턴) — 엄격히 풀리면 채택.
-    3) utf-8 → cp949(한국어 파일) → utf-8(대체 문자) — 기존 순서.
+    3) utf-8 → 몇 바이트만 손상된 utf-8(_mostly_utf8) → 추정(_decode_guessed).
+    어느 길로도 대체 문자(U+FFFD)로 바꾸지 않는다 — 서로 다른 값이 같아 보이고 병합하면 저장된다.
     UTF-16 을 먼저 보지 않으면 마지막 대체 경로로 떨어져 'N\\x00a\\x00m…' 처럼 NUL 이 낀
     글자로 읽혀, 머리글이 깨지고 행 대부분이 키 공백/중복으로 빠졌다(실제 StringUsages.csv).
 
     UTF-16 으로 확정했는데 엄격히 풀리지 않으면(BOM 이 있거나, BOM 없이 NUL 패턴이 맞고 끝 바이트 하나만
     남는 홀수 길이) BrokenUtf16Error 를 낸다. 예전엔 대체 문자로 풀어, 중간에 바이트가 낀 작은 파일이 행이
     빠진 채 경고 없이 '비교 완료' 로 나왔다(검수 보완 2회차 F8). 다만 BOM 으로 확정한 UTF-16 의 바이트 수가
-    맞으면(짝수) 짝 없는 서로게이트만 대체 문자로 바꿔 읽고 안내를 남긴다(_decode_utf16_lenient, 3회차).
+    맞으면(짝수) 짝 없는 서로게이트만 \\uNNNN 꼴로 보이고 안내를 남긴다(3회차).
     UTF-32 LE BOM 처럼 보여도 UTF-32 로 풀리지 않으면 첫 글자가 U+0000 인 UTF-16 LE 로 다시 본다."""
-    if path:
-        _text_notes.pop(_note_key(path), None)
+    _clear_text_notes(path)
     if data[:3] == _UTF8_BOM:
-        return data[3:].decode("utf-8", errors="replace")
+        return _show_damage(data[3:].decode("utf-8", "surrogateescape"), path, True)
     sniff = _sniff_utf16(data)
     if sniff is not None:
         enc, skip = sniff
@@ -673,7 +805,9 @@ def _decode_text_bytes(data: bytes, path: str = "") -> str:
                         pass
             body = data[skip:]
             if enc.startswith("utf-16") and len(body) % 2 == 0:
-                return _decode_utf16_lenient(body, enc, path)
+                # 바이트 수가 맞으면 구조는 온전하다 — 문자열을 자르다 반쪽만 남은 이모지(언리얼 FString ·
+                # .NET) 한 글자 때문에 파일 전체를 거절하지 않는다(검수 보완 3회차 F8).
+                return _show_damage(body.decode(enc, "surrogatepass"), path, False)
             raise _utf16_broken(path) from None
         try:
             return data.decode(enc)
@@ -686,22 +820,29 @@ def _decode_text_bytes(data: bytes, path: str = "") -> str:
                 else:
                     raise _utf16_broken(path) from None
             # NUL 패턴만 닮은 다른 파일 → 기존 순서
-    for enc in ("utf-8", "cp949"):
-        try:
-            return data.decode(enc)
-        except UnicodeDecodeError:
-            pass
-    return data.decode("utf-8", errors="replace")   # 판별 실패 → 손상 문자 대체로라도 읽는다
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as e:
+        if _mostly_utf8(data, e.start):
+            return _show_damage(data.decode("utf-8", "surrogateescape"), path, True)
+    return _decode_guessed(data, path)
+
+
+_DIGITS_AS_ZERO = bytes.maketrans(b"123456789", b"0" * 9)
 
 
 def _json_load(path: str):
     """JSON 파일을 파싱해 파이썬 객체로 반환. orjson(있으면) → 표준 json 폴백.
+    orjson 은 64비트를 넘는 정수를 실수로 바꿔 뒷자리가 다른 두 값이 같아지므로, 숫자가 20자리 이상
+    이어지는 파일은 표준 json 으로 읽는다.
     orjson은 UTF-8 bytes 만 받고 선행 BOM을 거부하므로 BOM을 벗겨 넘긴다. UTF-16 이거나
-    orjson 이 거부하면 _decode_text_bytes(UTF-16 · cp949 판별)로 푼 문자열을 표준 json 에 넘긴다."""
+    orjson 이 거부하면 _decode_text_bytes(인코딩 판별)로 푼 문자열을 표준 json 에 넘긴다."""
+    _clear_text_notes(path)
     with open(path, "rb") as f:
         data = f.read()
     oj = _get_orjson()
-    if oj is not None and _sniff_utf16(data) is None:
+    if (oj is not None and data.translate(_DIGITS_AS_ZERO).find(b"0" * 20) < 0
+            and _sniff_utf16(data) is None):
         try:
             return oj.loads(data[3:] if data[:3] == _UTF8_BOM else data)
         except Exception:
@@ -709,16 +850,46 @@ def _json_load(path: str):
     return json.loads(_decode_text_bytes(data, path))
 
 
-def load_json_as_matrix(path: str, progress=None) -> list[list[str]]:
-    """JSON 파일을 비교용 2D 매트릭스로 변환.
+def with_extra_keys(data, col):
+    """표 밖의 항목 행의 경로를 키 열(그 파일의 col 열)에 둔 표. 옮길 것이 없으면 받은 그대로 돌려준다.
+
+    로더는 키를 몰라 첫 열에 둔다. 키를 다른 열로 바꾸거나 레코드의 열 순서가 두 파일에서 다르면 키가 빈
+    행이 되어 비교에서 빠지므로, 비교하기 직전에 화면이 키 열로 옮긴다. data 는 공유 캐시라 고치지 않는다."""
+    n = getattr(data, "extra_rows", 0)
+    if not n or col is None or col == data.path_col or not 0 <= col < len(data[0]) - 1:
+        return data
+    out = JsonTable(data)
+    out.__dict__.update(data.__dict__)
+    for i in range(len(out) - n, len(out)):
+        row = out[i] = list(out[i])
+        row[col], row[data.path_col] = row[data.path_col], ""
+    out.path_col = col
+    return out
+
+
+def load_json_as_matrix(path: str, progress=None, section: str | None = None,
+                        columns: list | None = None) -> list[list[str]]:
+    """JSON 파일을 비교용 2D 매트릭스로 변환(JsonTable).
     - 객체 배열([ {...}, ... ]) 또는 그 배열을 감싼 객체({"K": [ {...}, ... ]}) 이면:
       첫 행=키 union(객체 등장 순서 보존), 이후 각 객체를 한 행으로 — 표 형태 행 단위 비교.
+    - 객체에 다른 항목도 있으면({"version": 1, "rows": [...]}) 레코드가 가장 많은 배열을 표로 쓰고
+      나머지는 표 아래에 [경로 | JSON_EXTRA_COL] 행으로 붙인다 — 비교에서 빠지는 값이 없게.
     - 그 외(객체/스칼라/스칼라 배열 등)는 점-경로 평탄화로 [경로, 값] 2열 폴백.
+    section 을 주면 그 항목을 표로 쓴다(align_json_tables 가 표를 맞출 때). 그 배열이
+    비어 있으면 columns 를 머리글로 쓴다.
     progress(done_rows, total_rows) 콜백을 주면 행 변환 중 주기적으로 호출한다(대형 파일 진행 표시).
     """
     node = _json_load(path)
 
-    records = _json_records(node)
+    sections = _json_sections(node)
+    if _is_records(node):
+        records, section = node, ""
+    else:
+        if section not in sections:
+            section = max(sections, key=sections.get, default=None)
+            if section is not None and not sections[section]:
+                section = None                  # 빈 배열뿐 — 표가 없다
+        records = node[section] if section is not None else None
     if records is not None:
         # 키 union — 첫 등장 순서 보존
         keys: list[str] = []
@@ -728,30 +899,84 @@ def load_json_as_matrix(path: str, progress=None) -> list[list[str]]:
                 if k not in seen:
                     seen.add(k)
                     keys.append(k)
+        if not records:
+            keys = list(columns or [])
+        extra = _json_extra_rows(node, section) if isinstance(node, dict) else []
+        pad = [""] if extra else []             # 표 밖의 값 열
         total = len(records)
-        matrix: list[list[str]] = [list(keys)]
+        width = len(keys) or bool(extra)        # 열 없는 표에도 경로를 둘 첫 열은 있어야 한다
+        head = keys or [""] * width
+        matrix = JsonTable([head + [JSON_EXTRA_COL] if extra else list(keys)])
         for i, obj in enumerate(records):
             row = [_json_value_to_str(obj.get(k, "")) for k in keys]
-            matrix.append(row)
+            matrix.append(row + pad if pad else row)
             # 2048행마다 진행 보고(콜백 오버헤드 최소화, 실제 스로틀은 워커가 처리).
             if progress is not None and (i & 0x7FF) == 0:
                 progress(i, total)
+        for path_str, val in extra:             # 키 열(첫 열)에 경로, 전용 열에 값
+            matrix.append([path_str] + [""] * (width - 1) + [val])
         if progress is not None:
             progress(total, total)
+        matrix.section, matrix.sections, matrix.columns = section, sections, keys
+        matrix.extra_rows = len(extra)
         return matrix
 
     # 폴백: 평탄화 2열
-    matrix = [["path", "value"]]
+    matrix = JsonTable([["path", "value"]])
     for path_str, val in _flatten_json(node):
         matrix.append([path_str, val])
+    matrix.sections = sections
     return matrix
+
+
+def align_json_tables(paths, tables) -> list:
+    """함께 비교할 파일들의 JSON 이 **같은 항목**을 표로 쓰게 맞춰 다시 읽는다 → 맞춘 표 목록.
+
+    파일 하나만 보고 고르면 레코드 수가 바뀌었을 때 A 는 items, B 는 monsters 를 표로 써서 모든 칸이
+    변경으로 떴다. 모든 JSON 에 있는 항목 중 레코드가 있는 파일이 많은 것 → 상대 파일(엑셀 등)의 머리글과
+    열 이름이 많이 겹치는 것 → 레코드 합이 큰 것 순으로 쓴다. 맞출 항목이 없으면 받은 그대로 돌려준다."""
+    out = list(tables)
+    mine = [i for i, d in enumerate(out) if getattr(d, "sections", None)]
+    others = [d for i, d in enumerate(out) if d and i not in mine]
+    if not mine or len(mine) + len(others) < 2:
+        return out
+    counts = [out[i].sections for i in mine]
+    names = [n for n in counts[0] if all(n in c for c in counts) and any(c[n] for c in counts)]
+    if not names:
+        return out
+    overlap = dict.fromkeys(names, 0)
+    if others and len(names) > 1:
+        heads = [{str(v).strip() for v in row} for d in others for row in d[:_HEADER_ROWS]]
+        node = _json_load(paths[mine[0]])
+        for n in names:
+            cols = {k for rec in node[n][:_HEADER_RECORDS] for k in rec}
+            overlap[n] = max(len(cols & h) for h in heads)
+    name = max(names, key=lambda n: (sum(1 for c in counts if c[n]), overlap[n],
+                                     sum(c[n] for c in counts)))
+    for i in mine:
+        if out[i].section != name:
+            out[i] = load_json_as_matrix(paths[i], section=name)
+    columns = next((out[i].columns for i in mine if out[i].sections.get(name)), [])
+    for i in mine:
+        if not out[i].sections.get(name):       # 빈 배열 — 다른 파일의 머리글을 빌린다
+            out[i] = load_json_as_matrix(paths[i], section=name, columns=columns)
+    return out
+
+
+def json_section_note(a_data, b_data) -> str:
+    """두 JSON 의 표가 다른 이름의 항목에서 왔을 때의 안내(같거나 표가 아니면 ""). 칸에는 드러나지 않는다."""
+    a, b = getattr(a_data, "section", None), getattr(b_data, "section", None)
+    if a is None or b is None or a == b:
+        return ""
+    return "표 항목 이름이 다름: " + ", ".join(
+        f"{side} {name or '(없음)'}" for side, name in (("A", a), ("B", b)))
 
 
 def load_csv_as_matrix(path: str, progress=None) -> list[list[str]]:
     """CSV/TSV → 문자열 매트릭스(비교/미리보기용).
     - 구분자: 확장자로 결정(.tsv=탭, 그 외=쉼표).
     - 인코딩: _decode_text_bytes — BOM(UTF-8 · UTF-16 LE/BE) → BOM 없는 UTF-16 → utf-8 →
-      cp949(한국어 파일) → 대체 문자.
+      추정(PC 의 ANSI 코드 페이지 · cp949 · 서유럽).
     - ragged(열 수 불균일) 행은 최대 열 수로 빈칸 패딩 — 그리드/비교가 직사각형을 가정."""
     ext = os.path.splitext(path)[1].lower()
     delim = "\t" if ext == ".tsv" else ","

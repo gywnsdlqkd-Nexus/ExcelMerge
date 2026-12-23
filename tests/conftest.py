@@ -104,6 +104,13 @@ def isolated_appdata(tmp_path, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def fixed_code_page(monkeypatch):
+    """인코딩 추정이 시험 PC 의 코드 페이지에 따라 달라지지 않게 한국어(CP949)로 정해 둔다."""
+    from excelmerge import loaders
+    monkeypatch.setattr(loaders, "_ansi_code_page", lambda: ("cp949", "CP949"))
+
+
+@pytest.fixture(autouse=True)
 def discard_answer(monkeypatch):
     """'저장하지 않은 병합 준비를 버릴까요?' 확인 창(excelmerge.confirm.ask_discard)의 답 — 기본 '예'.
 
