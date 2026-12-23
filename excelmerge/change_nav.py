@@ -9,7 +9,7 @@ from PyQt5.QtWidgets import QAbstractItemView
 NEXT_SHEET_KEY, PREV_SHEET_KEY = "Alt+PgDn", "Alt+PgUp"
 _SHEET_KEYS_TIP = (f"다음 변경 시트로 이동 ({NEXT_SHEET_KEY})\n"
                    f"이전 변경 시트로 이동 ({PREV_SHEET_KEY})")
-_CHECKING = "다른 시트의 변경 여부를 확인하고 있습니다."
+_CHECKING = "다른 시트의 변경 여부를 확인하는 중입니다."
 
 
 def one_sided_cols(col_meta, raws, n_cols: int) -> int:

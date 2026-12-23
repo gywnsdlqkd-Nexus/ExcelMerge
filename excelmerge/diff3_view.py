@@ -1854,7 +1854,7 @@ class Diff3View(QWidget, ChangeNav):
             self._goto_stop(self._open_conflicts(), direction, "미해결 충돌", "미해결 충돌",
                             "미해결 충돌이 없습니다.")
         else:
-            self._goto_stop(self._change_stops(), direction, "변경된 셀", "변경",
+            self._goto_stop(self._change_stops(), direction, "변경 셀", "변경",
                             "변경된 셀이 없습니다.")
 
     # ── 병합 준비 ──────────────────────────────────────────────────────────

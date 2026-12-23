@@ -566,7 +566,7 @@ def test_moving_between_changed_sheets(win, tmp_path, three):
     v = _open3(win, tmp_path, b, a, a) if three else _open(win, tmp_path, a, b)
     assert _wait(lambda: v._sheet_check == "done")
     assert _key(v, "Alt+Down") == "변경 1/1  | 다음 변경 시트: Mar (Alt+PgDn)"
-    last = "마지막 변경된 셀입니다." if three else "마지막 변경 셀입니다."
+    last = "마지막 변경 셀입니다."               # 2파일과 3파일이 같은 말을 쓴다
     assert _key(v, "Alt+Down") == f"{last}  | 다음 변경 시트: Mar (Alt+PgDn)"
     v.status.clearMessage()
     _key(v, "Alt+PgDown")
@@ -586,8 +586,8 @@ def test_says_so_while_the_sheets_are_still_checked(win, tmp_path, monkeypatch):
     monkeypatch.setattr(diff_view.SheetDiffWorker, "run", lambda self: None)       # 끝나지 않는 판정
     a, b = _months({"Jan": [(2, 1)], "Mar": [(4, 1)]})
     v = _open(win, tmp_path, a, b)
-    assert "확인하고 있습니다" in _key(v, "Alt+Down")
-    assert "확인하고 있습니다" in _key(v, "Alt+PgDown") and v._current_sheet == "Jan"
+    assert "확인하는 중" in _key(v, "Alt+Down")
+    assert "확인하는 중" in _key(v, "Alt+PgDown") and v._current_sheet == "Jan"
 
 
 def test_a_failed_sheet_check_is_not_reported_as_running(win, tmp_path, monkeypatch):
