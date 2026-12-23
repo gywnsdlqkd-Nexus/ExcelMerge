@@ -22,6 +22,7 @@ _CHUNK = 1 << 20
 _IGNORE_MERGE_ERRORS = 2         # 권한 · 속성을 옮길 권리가 없으면 옮기지 않고 바꾼다
 _ACCESS_DENIED = 5
 _NOT_FOUND = (2, 3)
+_DENIED_WAIT = 1.0
 _IN_USE = (32, 33, 1224)         # 누가 읽는 중이다 — 기다리면 풀린다
 # 그 밖에 잠깐 다시 해 볼 것과 횟수. 넘으면 os.replace 로 해 본다 — 이름 바꾸기가 막힌 것(1175~1177)은 백신 등이
 # 잠깐 잡은 것일 수도 있지만, ReplaceFileW 를 늘 이렇게 거절하는 파일 서버도 있다(파일마다 3초를 기다리지 않게).
@@ -145,13 +146,19 @@ def _swap_linked(src: str, dst: str, expect, end: float):
         if err:
             return err if err in _IN_USE else None
         try:
+            denied = None
             while True:
                 changed = changed_file(expect)
                 if changed is not None:
                     raise FileChangedError(changed)
-                err = _rename_over(link, dst)
-                if err == _ACCESS_DENIED:        # 삭제를 허용하고 열어 둔 파일도 이쪽은 바꿀 수 있다(파일 서버)
-                    err = _swap_keeping(link, dst, expect)
+                err = _open_for_writing(dst) or _rename_over(link, dst)
+                if err == _ACCESS_DENIED:
+                    # 파일 서버에서는 누가 잠깐 조회만 해도 거절된다. 계속 거절되면 삭제를 허용하고 열어 둔 파일도
+                    # 바꿀 수 있는 방법을 쓴다 — 그때만 대상이 아주 잠깐 없어진다.
+                    now = time.monotonic()
+                    denied = denied or now
+                    if now >= min(end, denied + _DENIED_WAIT):
+                        err = _swap_keeping(link, dst, expect)
                 if not err:
                     break
                 if time.monotonic() >= end:
@@ -201,6 +208,26 @@ def _rename_over(src: str, dst: str) -> int:
         return 0
     except PermissionError:
         return _ACCESS_DENIED
+
+
+def _open_for_writing(path: str) -> int:
+    """누가 path 에 쓰려고 열어 두었으면 '사용 중' 오류 번호, 아니면 0. 삭제를 허용하고 열어 둔 파일은 바꿀 수 있지만,
+    쓰는 중이었다면 그 뒤에 쓰는 내용이 이름 없는 옛 파일로 가서 사라진다."""
+    err = _try_open(path, 0x80000000, 5)         # GENERIC_READ, 읽기와 삭제만 같이 허용
+    return err if err in _IN_USE else 0
+
+
+def _try_open(path: str, access: int, share: int) -> int:
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    k.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+                              ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+    k.CreateFileW.restype = ctypes.c_void_p
+    k.CloseHandle.argtypes = [ctypes.c_void_p]
+    h = k.CreateFileW(path, access, share, None, 3, 0, None)
+    if h == ctypes.c_void_p(-1).value:
+        return ctypes.get_last_error() or 1
+    k.CloseHandle(h)
+    return 0
 
 
 def _set_info(path: str, kind: int, data: bytes) -> int:
@@ -296,7 +323,7 @@ def replace_file(src: str, dst: str, timeout: float = 3.0, *, expect=None):
         late = time.monotonic() >= end
         err = 0
         if sys.platform == "win32" and os.path.isfile(dst) and not os.path.islink(dst):
-            err = _swap_linked(src, dst, expect, end)
+            err = _open_for_writing(dst) or _swap_linked(src, dst, expect, end)
             if err is None:
                 err = _swap_keeping(src, dst, expect)
             if not err:

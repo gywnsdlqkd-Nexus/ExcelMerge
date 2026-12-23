@@ -181,12 +181,12 @@ def test_file_opened_at_the_last_moment_is_waited_for(tmp_path, monkeypatch):
     assert _names(tmp_path) == ["appdata", "orders.xlsx"]
 
 
-def _hold(path, share):
+def _hold(path, share, access=0x80000000):
     """다른 프로그램처럼 연다 → 닫는 함수. share: 1 읽기 · 2 쓰기 · 4 삭제 허용."""
     k = ctypes.WinDLL("kernel32", use_last_error=True)
     k.CreateFileW.argtypes = [ctypes.c_wchar_p] + [ctypes.c_uint32] * 2 + [ctypes.c_void_p] + [ctypes.c_uint32] * 2 + [ctypes.c_void_p]
     k.CreateFileW.restype, k.CloseHandle.argtypes = ctypes.c_void_p, [ctypes.c_void_p]
-    h = k.CreateFileW(str(path), 0x80000000, share, None, 3, 0, None)
+    h = k.CreateFileW(str(path), access, share, None, 3, 0, None)
     assert h != ctypes.c_void_p(-1).value, ctypes.get_last_error()
     return lambda: k.CloseHandle(h)
 
@@ -212,6 +212,39 @@ def test_a_reader_that_allows_deletion_does_not_block_saving(tmp_path, monkeypat
     assert dst.read_bytes() == b"new"
     check()
     assert _names(tmp_path) == ["appdata", "orders.xlsx"]
+
+
+@windows
+def test_a_program_that_is_still_writing_is_waited_for(tmp_path, links):
+    """삭제를 허용하고 이어 쓰는 프로그램(셸 리다이렉션 등) — 바꿔 버리면 그 뒤에 쓰는 내용이 사라진다."""
+    from excelmerge import file_replace
+    src, dst = tmp_path / "new.tmp", tmp_path / "log.csv"
+    src.write_bytes(b"new")
+    dst.write_bytes(b"old")
+    close = _hold(dst, 7, 0x40000000)
+    try:
+        with pytest.raises(PermissionError) as e:
+            file_replace.replace_file(str(src), str(dst), timeout=0.2)
+        assert e.value.winerror == 32
+    finally:
+        close()
+    assert dst.read_bytes() == b"old" and src.read_bytes() == b"new"
+    assert _names(tmp_path) == ["appdata", "log.csv", "new.tmp"]
+
+
+@windows
+def test_server_that_refuses_for_a_moment_is_tried_again(tmp_path, monkeypatch):
+    """파일 서버에서 누가 잠깐 조회해 거절된 것으로는 대상이 잠깐 없어지는 방법을 쓰지 않는다."""
+    from excelmerge import file_replace
+    src, dst = tmp_path / "new.tmp", tmp_path / "orders.xlsx"
+    src.write_bytes(b"new")
+    dst.write_bytes(b"old")
+    real, refusals = file_replace._rename_over, [5, 5]
+    monkeypatch.setattr(file_replace, "_rename_over", lambda a, b: refusals.pop() if refusals else real(a, b))
+    monkeypatch.setattr(file_replace, "_swap_keeping", lambda *_a: pytest.fail("대상이 잠깐 없어지는 방법을 썼다"))
+    monkeypatch.setattr(file_replace, "_DENIED_WAIT", 60)
+    file_replace.replace_file(str(src), str(dst), timeout=60)
+    assert dst.read_bytes() == b"new" and not refusals
 
 
 @windows
