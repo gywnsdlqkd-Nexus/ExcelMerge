@@ -37,6 +37,7 @@ def _new(*rows):
     ("a\x0bb", "a_x000B_b"),                    # 세로 탭 — Word 에서 붙여 넣은 줄바꿈
     ("_x0041_", "_x005F_x0041_"),
     ("_x000D_\n", "_x005F_x000D_\n"),
+    ("_x0041\r\nb", "_x005F_x0041_x000D_\nb"),   # 뒤에 오는 _x000D_ 의 '_' 와 붙어도 _x0041_ 로 읽히지 않게
     ("a_x41_b", "a_x41_b"),                     # 그 꼴이 아니면 그대로
 ])
 def test_text_is_escaped_like_excel(tmp_path, text, stored):
@@ -93,6 +94,30 @@ def test_escaped_results_are_found(cell):
         assert cell_scan.escaped_results(xml.encode()) == [(1, 1, "a\rb")]
 
 
+def test_ids_read_the_same_in_every_kind_of_text_cell(tmp_path):
+    """Excel 이 아닌 도구는 글자를 t="str" 로 적으면서 _xHHHH_ 를 이스케이프하지 않는다 — 보통 글자 칸과 똑같이 읽는다."""
+    rows = [["Code", "Name"], ["K0", "item_x1234_y"], ["K1", "_xAC00_"]]
+    a, b = _xlsx(tmp_path / "a.xlsx", rows), _xlsx(tmp_path / "b.xlsx", rows)
+    for r in (2, 3):
+        cell = re.search(rf'<c r="B{r}".*?</c>', _part(a, SHEET).decode()).group(0)
+        _edit(a, {SHEET: (cell, f'<c r="B{r}" t="str"><v>{rows[r - 1][1]}</v></c>')})
+    assert _rows(a) == _rows(b) == rows
+    with loaders.python_only_reads():
+        assert _rows(a) == rows
+
+
+def test_scanning_results_does_not_search_the_sheet_again_for_every_cell():
+    """없는 글자를 거꾸로 찾으면 칸마다 시트 처음까지 훑는다 — 4만 칸에 90초가 걸렸다."""
+    class Sheet(bytes):
+        def rfind(self, *a):
+            at = super().rfind(*a)
+            assert at >= 0, a[0]
+            return at
+    cells = "".join(f'<row r="{r}"><c r="A{r}" t="str"><v>a_x000D_{r}</v></c></row>' for r in range(1, 4))
+    xml = Sheet(f'<worksheet xmlns="{NS["m"]}"><sheetData>{cells}</sheetData></worksheet>'.encode())
+    assert cell_scan._scan_escaped(xml) == [(0, 0, "a\r1"), (1, 0, "a\r2"), (2, 0, "a\r3")]
+
+
 def test_header_text_that_looks_escaped(tmp_path):
     def build(wb):
         wb["Data"].add_table(_table("Tab", "A1:C6", [("Code", {}), ("Name", {}), ("Qty", {})], totals=0))
@@ -103,6 +128,7 @@ def test_header_text_that_looks_escaped(tmp_path):
     again = str(tmp_path / "again.xlsx")
     _write_patches_to_file(out, {"C1": "Count"}, out_path=again)
     assert b"Tab[Count]" in _part(again, SHEET)
+    assert row_shift._xstring("_x0041\n") == "_x005f_x0041_x000a_"
 
 
 @pytest.mark.parametrize("where", ["patch", "insert"])
