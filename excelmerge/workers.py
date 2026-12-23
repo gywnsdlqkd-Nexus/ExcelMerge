@@ -15,8 +15,9 @@ from .diff_engine import (
 )
 from .folder_compare import compare_folders, refine_modified
 from . import native_read
+from .file_replace import FileChangedError, changed_file, copy_over, replace_file
 from .xlsx_writer import (RefBreaksError, _is_file_locked, _promote_empty_cols_to_delete,
-                          _write_patches_to_file, replace_file)
+                          _write_patches_to_file)
 from . import native
 from .logutil import log
 from .merge_build import build_side_patches, deleted_rows, expand_whole_rows, new_row_blanks
@@ -303,8 +304,9 @@ def copy_pairs(pairs, progress=None):
     """폴더 병합의 물리 복사 — 순수 함수(UI/Qt 비의존, 단위테스트 가능).
 
     pairs: [(src, dst, rel_path), ...]  — 호출부(UI 스레드)에서 미리 해결한 복사 목록.
-    각 항목마다 대상 디렉터리를 만들고 shutil.copyfile 로 **내용만** 덮어쓴다(백업 .bak 은
-    만들지 않음). copy2 를 쓰면 원본의 읽기 전용 속성(P4 동기화만 된 파일)까지 대상에 옮겨져,
+    각 항목마다 대상 디렉터리를 만들고 copy_over 로 **내용만** 덮어쓴다(백업 .bak 은
+    만들지 않음). 대상 옆 임시 파일에 다 복사하고 확인한 뒤 한 번에 바꾸므로, 복사가 도중에 실패해도
+    대상은 원래 내용 그대로다. copy2 를 쓰면 원본의 읽기 전용 속성(P4 동기화만 된 파일)까지 대상에 옮겨져,
     체크아웃해 둔 대상이 병합 뒤 읽기 전용이 되고 다음 병합 · 저장이 막혔다(diff3_view 의
     템플릿 복사와 같은 이유). 그래서 이미 있는 대상은 자기 속성을 그대로 두고, 새로 만드는
     대상은 쓰기 가능으로 생긴다. 대상이 읽기 전용(P4 미체크아웃)이면 쓰기가 막혀 실패 목록에
@@ -325,7 +327,7 @@ def copy_pairs(pairs, progress=None):
             continue
         try:
             os.makedirs(os.path.dirname(dst), exist_ok=True)
-            shutil.copyfile(src, dst)   # 내용만 덮어쓰기 — 속성(읽기 전용)은 따라오지 않게
+            copy_over(src, dst)
             done += 1
             merged_rels.append(rel)
         except OSError as ex:
@@ -372,6 +374,9 @@ class StagedMergeWorker(QThread):
     여러 시트(extra_jobs)를 쓸 때는 **아무것도 쓰기 전에** 모든 시트의 #REF! 를 모아 묻는다.
     시트마다 쓰다가 뒤 시트에서 멈추면 앞 시트는 이미 파일에 들어가 있어, '예' 로 다시 저장하면
     앞 시트를 한 번 더 쓰게 된다(행 삭제가 두 번 됨).
+
+    expect = {경로: 비교할 때의 (수정 시각, 크기)} — 파일을 바꾸기 직전에 다르면 쓰지 않고 changed_path 에
+    그 경로를 두고 error 를 낸다. saved_stats 는 이 저장이 바꾼 직후의 상태다(앱이 쓴 것을 외부 변경으로 보지 않게).
     """
     done = pyqtSignal(int)
     error = pyqtSignal(str)
@@ -379,7 +384,7 @@ class StagedMergeWorker(QThread):
 
     def __init__(self, path_a, path_b, diff_matrix, row_meta, staged: dict,
                  sheet_name=None, src_path=None, src_sheet_name=None,
-                 col_meta=None, extra_jobs=None, *, allow_ref_breaks=False):
+                 col_meta=None, extra_jobs=None, *, allow_ref_breaks=False, expect=None):
         # staged:   {(display_r, c): 'a_to_b'|'b_to_a'}
         # row_meta: [(orig_a_row, orig_b_row), ...]
         # extra_jobs: 같은 파일의 다른 시트들 [(diff_matrix, row_meta, staged, sheet_name, col_meta)] —
@@ -399,6 +404,9 @@ class StagedMergeWorker(QThread):
         self.src_sheet_name = src_sheet_name
         self.allow_ref_breaks = allow_ref_breaks
         self.recalc = False
+        self.expect = dict(expect or {})
+        self.changed_path = None
+        self.saved_stats: dict = {}
         self.manual_calc = False     # 수식이 있는 그 통합문서가 수동 계산(calcMode="manual")이다
 
     def run(self):
@@ -426,6 +434,8 @@ class StagedMergeWorker(QThread):
         except RefBreaksError as e:
             self.ref_breaks.emit(e.breaks)
         except Exception as e:
+            # 저장하는 동안 바뀐 파일을 읽다 난 오류도 원인은 외부 변경이다
+            self.changed_path = e.path if isinstance(e, FileChangedError) else changed_file(self.expect)
             self.error.emit(str(e))
 
     def _plan_sheet(self, diff_matrix, row_meta, staged, sheet_name, col_meta) -> list:
@@ -516,12 +526,16 @@ class StagedMergeWorker(QThread):
                 n = 0
                 for plan in group:
                     n += self._write_plan(plan, allow_ref_breaks, base=work)
-                replace_file(work, path)
+                self._saved(path, replace_file(work, path, expect=self.expect))
             finally:
                 if os.path.exists(work):
                     os.remove(work)
             total += n
         return total
+
+    def _saved(self, path, stat):
+        self.saved_stats[path] = stat
+        self.expect.pop(path, None)      # 이제 우리가 쓴 상태다
 
     def _write_plan(self, plan, allow_ref_breaks, base=None) -> int:
         """계획 하나를 파일에 쓴다 → 준비한 칸 수. base 를 주면 원본 대신 그 사본을 고친다."""
@@ -531,9 +545,12 @@ class StagedMergeWorker(QThread):
             _write_patches_to_file(
                 base or path, patches, inserts, deletes, del_cols, sheet,
                 self.src_path, self._src_sheet(sheet), style_src,
-                native_scope=scope, allow_ref_breaks=allow_ref_breaks, info=winfo)
+                native_scope=scope, allow_ref_breaks=allow_ref_breaks, info=winfo,
+                expect=None if base else self.expect)
         finally:
             log.info(scope.finish())
+        if not base:
+            self._saved(path, winfo.get("saved_stat"))
         self.recalc = self.recalc or bool(winfo.get("recalc"))
         self.manual_calc = self.manual_calc or bool(winfo.get("manual_calc"))
         # 저장 완료 안내는 **준비한 칸 수** — 화면의 '○개 셀 대기 중' 과

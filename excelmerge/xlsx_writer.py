@@ -3,7 +3,6 @@ import bisect
 import os
 import posixpath
 import re
-import time
 import zipfile
 from copy import deepcopy
 from collections import defaultdict
@@ -13,6 +12,7 @@ from .colref import get_column_letter, column_index_from_string
 
 from . import native, ooxml, row_shift
 from .constants import ErrorText
+from .file_replace import replace_file
 from .logutil import log
 
 
@@ -280,19 +280,6 @@ def _is_file_locked(path: str) -> bool:
         return False
     except OSError:          # PermissionError·IOError 포함
         return True
-
-
-def replace_file(src: str, dst: str, timeout: float = 3.0) -> None:
-    """다 쓴 임시 파일로 원본을 바꾼다. Windows 는 누가 원본을 **읽는 중이면** 바꾸지 못한다 — 시트 탭 색칠처럼
-    뒤에서 읽던 것이 끝나길 잠깐 기다린다. 계속 막혀 있으면 원래 오류를 낸다."""
-    end = time.monotonic() + timeout
-    while True:
-        try:
-            return os.replace(src, dst)
-        except PermissionError:
-            if time.monotonic() >= end:
-                raise
-            time.sleep(0.05)
 
 
 def _trim_grid(grid) -> list:
@@ -900,6 +887,7 @@ def _write_patches_to_file(
     native_scope=None,
     allow_ref_breaks: bool = True,
     info: dict | None = None,
+    expect: dict | None = None,
 ) -> None:
     """
     patches            : {cell_ref: value}          — 기존 셀 덮어쓰기
@@ -918,6 +906,9 @@ def _write_patches_to_file(
                          RefBreaksError 를 낸다(화면이 사용자에게 물은 뒤 True 로 다시 부른다).
     info               : 주면 {"recalc": 통합문서에 수식이 있어 열 때 다시 계산하게 했나,
                          "ref_breaks": [새 #REF! 수식]} 를 채운다(3파일은 시트마다 누적).
+                         "saved_stat" 은 바꾼 직후 대상의 (수정 시각, 크기).
+    expect             : {경로: 비교할 때의 (수정 시각, 크기)}. 바꾸기 직전에 다르면 쓰지 않고
+                         FileChangedError 를 낸다(replace_file).
 
     행을 지우면 그 시트의 병합 칸·조건부 서식·유효성·링크·필터·메모·그림·표도 함께 당긴다(row_shift).
     행을 지우면 **다른 시트**의 수식·조건부 서식·유효성 중 이 시트를 이름으로 가리키는 것('Data'!A5 · Data!A5)과
@@ -1074,7 +1065,9 @@ def _write_patches_to_file(
                       sheet_name, path_base, self_sheet, native_scope=native_scope,
                       append_at=added[0][0] if added else None)
         # 임시 파일을 원자적으로 교체(백업 .bak 은 만들지 않음 — 사용자 요청으로 제거).
-        replace_file(tmp, target)
+        saved = replace_file(tmp, target, expect=expect)
+        if info is not None:
+            info["saved_stat"] = saved
     except Exception:
         if os.path.exists(tmp):
             os.remove(tmp)

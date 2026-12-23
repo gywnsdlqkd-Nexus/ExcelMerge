@@ -2,6 +2,7 @@
 
 동작: 실행 시 지정 URL의 latest.json을 백그라운드로 읽어 현재 버전보다 높으면 알림 →
 원클릭으로 새 exe를 내려받아 자기 자신을 교체·재시작한다. URL 미설정이면 완전 비활성.
+설치는 창 닫기와 같은 확인을 거쳐 창 닫기 경로로 끝낸다(_install).
 
 새 의존성 없이 표준 라이브러리(urllib)만 사용한다.
 
@@ -22,8 +23,8 @@ import tempfile
 import urllib.request
 from urllib.parse import urlparse, urlencode
 
-from PyQt5.QtCore import QThread, pyqtSignal
-from PyQt5.QtWidgets import QMessageBox, QProgressDialog
+from PyQt5.QtCore import QThread, QTimer, pyqtSignal
+from PyQt5.QtWidgets import QApplication, QMessageBox, QProgressDialog
 
 from . import __version__
 from .constants import appdata_path
@@ -373,6 +374,8 @@ def check_for_updates(win, silent: bool = True, on_state=None):
 
 
 def _on_manifest(win, manifest, silent: bool, on_state=None):
+    if not manifest and not silent:
+        manifest = _ready.get("manifest")     # 연결이 끊겨도 받아 둔 설치 파일은 설치할 수 있다
     if on_state:
         # 버튼 표시용 요약 — 못 가져왔으면 '모름'(None), 가져왔으면 새 버전 유무.
         on_state(None if not manifest
@@ -415,7 +418,126 @@ def _on_manifest(win, manifest, silent: bool, on_state=None):
     _download_and_apply(win, manifest)
 
 
+# 받아 두고 아직 설치하지 않은 설치 파일 {"manifest", "path", "sha256"} — 이번 실행 동안만 기억한다.
+_ready: dict = {}
+
+
+def _ready_path(manifest) -> str:
+    """이 버전을 이미 받아 두었고 그대로면 그 경로, 아니면 ''."""
+    old = _ready.get("manifest") or {}
+    if any(old.get(k) != manifest.get(k) for k in ("version", "url", "sha256")):
+        return ""
+    try:
+        return _ready["path"] if _sha256(_ready["path"]) == _ready["sha256"] else ""
+    except OSError:
+        return ""
+
+
+def _app_windows(win) -> list:
+    """win 과 이 프로세스의 다른 메인 창 — 설치하면 모두 닫힌다."""
+    from .main_window import MainWindow
+    return [win] + [w for w in QApplication.topLevelWidgets()
+                    if isinstance(w, MainWindow) and w is not win and w.isVisible()]
+
+
+def _other_instance_open() -> bool:
+    """따로 실행한 같은 프로그램의 창이 열려 있나 — 설치 파일이 그 창을 묻지 않고 닫는다."""
+    if sys.platform != "win32" or not hasattr(sys, "_MEIPASS"):
+        return False                 # 설치된 프로그램으로 실행한 것이 아니다
+    return _windows_of_exe(sys.executable) > 0
+
+
+def _windows_of_exe(exe: str) -> int:
+    """exe 로 실행한 **다른** 프로세스의 보이는 창 수."""
+    import ctypes
+    from ctypes import wintypes
+    user = ctypes.WinDLL("user32")
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
+    proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user.EnumWindows.argtypes = [proc, wintypes.LPARAM]
+    user.IsWindowVisible.argtypes = [wintypes.HWND]
+    user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    pids: list = []
+
+    def visit(hwnd, _param):
+        if user.IsWindowVisible(hwnd):
+            pid = wintypes.DWORD()
+            user.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            pids.append(pid.value)
+        return True
+
+    user.EnumWindows(proc(visit), 0)
+    want, count = os.path.normcase(os.path.abspath(exe)), 0
+    for pid in set(pids) - {os.getpid()}:
+        h = kernel.OpenProcess(0x1000, False, pid)       # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            continue
+        try:
+            buf, size = ctypes.create_unicode_buffer(32768), wintypes.DWORD(32768)
+            if kernel.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+                count += pids.count(pid) if os.path.normcase(buf.value) == want else 0
+        finally:
+            kernel.CloseHandle(h)
+    return count
+
+
+_WAIT_MS = 200
+_DECLINED = "업데이트 설치가 취소되었습니다. [업데이트 확인]을 클릭하면 다운로드한 파일로 설치할 수 있습니다."
+
+
+def _install(win, path: str):
+    """받아 둔 설치 파일을 돌리고 앱을 닫는다.
+
+    저장이나 폴더 병합이 도는 동안, 또는 다른 확인 창이 떠 있는 동안에는 기다린다 — 그 창 뒤에서 앱을 닫으면
+    대답한 뒤의 일이 닫힌 화면에서 이어진다. 그다음 창 닫기와 같은 확인을 모든 창에서 받고, 창 닫기
+    경로(closeEvent)로 끝내 읽던 작업을 정리한다. '아니요' 면 앱도 설치 파일도 그대로 둔다."""
+    timer = getattr(win, "_update_wait_timer", None)
+    if timer is not None:
+        timer.stop()                 # 이미 기다리던 것이 있으면 이번 것으로 바꾼다(두 번 묻지 않게)
+    windows = _app_windows(win)
+    writing = any(w.is_writing() for w in windows)
+    if writing or QApplication.activeModalWidget() or QApplication.activePopupWidget():
+        if timer is None:
+            timer = win._update_wait_timer = QTimer(win)
+            timer.setSingleShot(True)
+            timer.timeout.connect(lambda: _install(win, _ready["path"]))
+            if writing:
+                win.status.showMessage("저장이 완료되면 업데이트를 설치합니다.")
+        timer.start(_WAIT_MS)
+        return
+    if timer is not None:
+        timer.deleteLater()
+        win._update_wait_timer = None
+    if _other_instance_open():
+        QMessageBox.information(
+            win, "업데이트",
+            "다른 ExcelMerge 창이 열려 있어 업데이트를 설치하지 않았습니다.\n"
+            "작업을 저장하고 다른 창을 모두 닫은 후 [업데이트 확인]을 다시 클릭하세요.")
+        return
+    for w in windows:
+        if not w.confirm_update():
+            win.status.showMessage(_DECLINED)
+            return
+    if not apply_update(path):
+        QMessageBox.warning(win, "업데이트 실패", "업데이트 설치 프로그램을 시작하지 못했습니다.")
+        return
+    _ready.clear()
+    for w in windows:
+        w._close_confirmed = True    # 방금 물었다
+        w.close()
+    QApplication.quit()              # 배치가 교체 후 재실행
+
+
 def _download_and_apply(win, manifest):
+    ready = _ready_path(manifest)
+    if ready:
+        _install(win, ready)
+        return
     dlg = QProgressDialog("업데이트를 다운로드하는 중...", "취소", 0, 100, win)
     dlg.setWindowTitle("업데이트")
     dlg.setAutoClose(False)
@@ -443,11 +565,14 @@ def _download_and_apply(win, manifest):
 
     def _ok(path):
         dlg.close()
-        if apply_update(path):
-            from PyQt5.QtWidgets import QApplication
-            QApplication.quit()   # 배치가 교체 후 재실행
-        else:
-            QMessageBox.warning(win, "업데이트 실패", "업데이트 설치 프로그램을 시작하지 못했습니다.")
+        try:
+            digest = _sha256(path)
+        except OSError as e:
+            _err(str(e))
+            return
+        _ready.clear()
+        _ready.update(manifest=dict(manifest), path=path, sha256=digest)
+        _install(win, path)
 
     def _cancel():
         # 취소하면 받던 것만 버리고 **앱은 그대로 쓴다**. 예전에는 '최신 버전으로만 이용'
