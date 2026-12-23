@@ -2,12 +2,14 @@
 """병합이 파일에 남길 결과를 저장 전에 세는 순수 로직 — 2파일 · 3파일이 같이 쓴다(Qt 없음).
 
 · merge_effects       : 수식이 값으로 바뀌는 칸 · 값이 빈칸이나 오류값으로 덮이는 칸.
+· array_effects       : 배열 수식이 채운 칸 중 Excel 이 다시 계산해 병합한 값이 사라지는 칸.
 · uncached_cells      : 가져올 칸 중 계산 결과가 저장되지 않은 수식(빈 셀로 저장된다).
 · misplaced_new_rows  : 화면에서는 사이에 보이지만 저장하면 시트 끝에 붙는 새 행.
 · is_read_only        : 쓰기 속성이 꺼진 파일(P4V 체크아웃 전이 대부분).
 
 화면마다 매트릭스 모양이 달라 '어느 자리가 받는 파일인가' 를 Layout 으로 넘긴다.
 """
+import bisect
 import os
 import stat
 from collections import namedtuple
@@ -20,6 +22,8 @@ from .constants import DIR_A2B, DIR_B2A, STATUS_SAME, ErrorText
 Layout = namedtuple("Layout", "tgt srcs")
 # formulas = None 이면 아직 모름
 Effects = namedtuple("Effects", "formulas blanks errors", defaults=(0,))
+# lost = 병합한 값이 남지 않는 칸 [(파일 행, 파일 열)], heads = 첫 칸만 값으로 바뀐 배열 수식 수, rest = 그 나머지 칸 수
+ArrayEffects = namedtuple("ArrayEffects", "lost heads rest", defaults=((), 0, 0))
 
 
 def layout2(direction: str) -> Layout:
@@ -94,6 +98,44 @@ def merge_effects(matrix, row_meta, col_meta, decisions: dict, layout: Layout,
     return Effects(None if formulas is None else n_formula, n_blank, n_error)
 
 
+def array_effects(matrix, row_meta, col_meta, decisions: dict, layout: Layout, arrays) -> ArrayEffects:
+    """배열 수식 범위(arrays = cell_scan.array_ranges, 받는 파일 좌표)에 쓰는 칸이 어떻게 되나.
+
+    수식은 범위의 첫 칸에만 있다. 첫 칸이 남아 있으면 Excel 이 파일을 열 때 나머지 칸을 다시 계산해 병합한 값이
+    사라진다(lost). 첫 칸을 값으로 바꾸거나 그 행을 지우면 수식이 없어지므로 쓴 값은 남고, 쓰지 않은 나머지
+    칸은 지금 값으로 굳는다(rest). 범위를 모두 바꾸면 알릴 것이 없다."""
+    if not arrays:
+        return ArrayEffects()
+    tv, tm = layout.tgt
+    written, dead = set(), set()
+    for (r, c), d in decisions.items():
+        src = layout.srcs.get(d)
+        fr = _meta(row_meta, r, tm, r)
+        if src is None or fr is None:
+            continue
+        if _is_removal(r, d, row_meta, layout):
+            dead.add(fr)
+        elif matrix[r][c][tv] != matrix[r][c][src[0]] and _writes(r, c, d, row_meta, col_meta, layout):
+            written.add((fr, _meta(col_meta, c, tm, c)))
+    gone = sorted(dead)
+    lost, heads, rest = [], 0, 0
+    for r1, c1, r2, c2 in arrays:
+        # 배열 수식이 수천 개여도 느려지지 않게 — 범위와 쓴 칸 중 적은 쪽을 돈다
+        if (r2 - r1 + 1) * (c2 - c1 + 1) <= len(written):
+            hit = [(r, c) for r in range(r1, r2 + 1) for c in range(c1, c2 + 1) if (r, c) in written]
+        else:
+            hit = [k for k in written if r1 <= k[0] <= r2 and c1 <= k[1] <= c2]
+        if (r1, c1) not in written and r1 not in dead:
+            lost += hit
+            continue
+        rows = r2 - r1 + 1 - (bisect.bisect_right(gone, r2) - bisect.bisect_left(gone, r1))
+        left = rows * (c2 - c1 + 1) - len(hit)
+        if left:
+            heads += 1
+            rest += left
+    return ArrayEffects(tuple(sorted(set(lost))), heads, rest)
+
+
 def uncached_cells(matrix, row_meta, col_meta, decisions: dict, layout: Layout, uncached: dict) -> list:
     """가져올 칸 중 소스가 **결과 없는 수식**인 것 → [(결정, 소스 행, 소스 열)] (0부터, 화면 순서).
 
@@ -149,6 +191,16 @@ def effects_text(eff: Effects) -> str:
     return " · ".join(parts)
 
 
+def array_text(eff: ArrayEffects) -> str:
+    """'Excel 에서 다시 계산됨: 배열 수식의 결과 셀 2개 · 값으로 대체: 배열 수식의 나머지 셀 3개'. 없으면 ''."""
+    parts = []
+    if eff.lost:
+        parts.append(f"Excel에서 다시 계산됨: 배열 수식의 결과 셀 {len(eff.lost)}개")
+    if eff.rest:
+        parts.append(f"값으로 대체: 배열 수식의 나머지 셀 {eff.rest}개")
+    return " · ".join(parts)
+
+
 def uncached_note(counts) -> str:
     """비교 상태바에 붙일 안내 — counts = [(파일 이름, 결과 없는 수식 수)]. 없으면 ''."""
     parts = [f"{name} {n:,}개" for name, n in counts if n]
@@ -163,6 +215,11 @@ def order_notes(*notes) -> str:
     parts = [p for n in notes for p in n.split("  | ") if p]
     parts.sort(key=lambda p: not p.startswith("⚠"))
     return "".join(f"  | {p}" for p in parts)
+
+
+def auto_header_note(row: int) -> str:
+    """제목 줄 아래에서 저절로 찾은 머리글 행(0부터) — 상태바에 덧붙일 말."""
+    return f"  | 머리글: {row + 1}행(자동)"
 
 
 def cell_name(sheet, row: int, col: int) -> str:

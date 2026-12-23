@@ -408,6 +408,11 @@ class DiffHighlightDelegate(QStyledItemDelegate):
         painter.restore()
 
 
+# ExcelTableView.keyPressEvent 가 받는 병합 단축키의 표시 — stage_choices 의 앞 두 방향과 준비 취소
+_STAGE_KEYS = ("Alt+→", "Alt+←")
+_UNSTAGE_KEY = "Alt+Backspace"
+
+
 class _Axis:
     """열/행 대칭 로직의 '축' 서술자 — 같은 알고리즘을 두 축에 공유하기 위한 파라미터.
 
@@ -618,6 +623,8 @@ class FreezeController(QObject):
         self._n_cols = 1          # 고정 열 수 = key_col + 1 (key_col<0 → 0)
         self._fw = 0              # 고정 열 폭합(refresh에서 캡처 — 본체 숨김과 무관하게 안정)
         self._fh = 0              # 고정 행 높이합
+        self._first_row = 0       # 띠에 보이는 첫 고정 행(낮은 창에서는 위쪽 행을 접는다 — frozen_px)
+        self._shown_row = None    # 고정 행 가운데 지금 고른 행 — 접히면 띠를 그 행까지 올린다(_on_selection)
         self._active = False
         # left 오버레이의 행 숨김이 본체와 일치하는지. False 면 다음 미러를 전 행으로
         # 돌린다(델타 미러의 전제 조건). 모델 리셋/freeze 해제로 무너진다.
@@ -644,6 +651,8 @@ class FreezeController(QObject):
         # 다르다 — 본체와 left 가 서로 다른 상태에서 출발할 수 있으므로 델타 미러를
         # 금지하고 다음 1회를 전 행 스캔으로 돌린다. (모델 객체는 교체되지 않는다.)
         host.model().modelReset.connect(self._on_model_reset)
+        host.selectionModel().selectionChanged.connect(self._on_selection)
+        host.drag_selection_finished.connect(self._on_selection)
         # corner(고정 눈금) 헤더 우클릭 → 키 열/행 설정·해제 메뉴.
         # ★ 반드시 popup()(비모달)로 띄운다. 자식 오버레이 헤더 이벤트 처리 중 모달 메뉴(exec_ 중첩
         #   이벤트루프)를 쓰면 Qt 상태가 깨져 access violation(Windows fatal exception)이 난다.
@@ -683,15 +692,16 @@ class FreezeController(QObject):
         cols_label = ", ".join(get_column_letter(c + 1) for c in target_cols)
         has_changed = any(host._col_has_changed(c) for c in target_cols)
         has_staged = host._cols_have_staged(target_cols)
+        keys = host._keys_match_header(AX_COL, target_cols)
         if has_changed:
-            for lbl, d in host.stage_choices:
-                m.addAction(f"{lbl}  병합 준비  [{cols_label}열]").triggered.connect(
+            for text, d in host._stage_items(f"  [{cols_label}열]", keys):
+                m.addAction(text).triggered.connect(
                     lambda _=False, cs=target_cols, d=d:
                     (host._select_cols(cs), host.stage_requested.emit(d)))
         if has_staged:
             if has_changed:
                 m.addSeparator()
-            m.addAction(f"병합 준비 취소  [{cols_label}열]").triggered.connect(
+            m.addAction(host._unstage_item(f"  [{cols_label}열]", keys)).triggered.connect(
                 lambda _=False, cs=target_cols:
                 (host._select_cols(cs), host.unstage_requested.emit()))
         if has_changed or has_staged:
@@ -747,15 +757,16 @@ class FreezeController(QObject):
         suffix = f"  [{len(target_rows)}개 행]" if len(target_rows) > 1 else ""
         has_changed = any(host._row_has_changed(r) for r in target_rows)
         has_staged = host._rows_have_staged(target_rows)
+        keys = host._keys_match_header(AX_ROW, target_rows)
         if has_changed:
-            for lbl, d in host.stage_choices:
-                m.addAction(f"{lbl}  병합 준비{suffix}").triggered.connect(
+            for text, d in host._stage_items(suffix, keys):
+                m.addAction(text).triggered.connect(
                     lambda _=False, rs=target_rows, d=d:
                     (host._select_rows(rs), host.stage_requested.emit(d)))
         if has_staged:
             if has_changed:
                 m.addSeparator()
-            m.addAction(f"병합 준비 취소{suffix}").triggered.connect(
+            m.addAction(host._unstage_item(suffix, keys)).triggered.connect(
                 lambda _=False, rs=target_rows:
                 (host._select_rows(rs), host.unstage_requested.emit()))
 
@@ -827,6 +838,7 @@ class FreezeController(QObject):
 
     def _on_model_reset(self):
         self._rows_synced = False
+        self._shown_row = None
 
     def _alive(self) -> bool:
         """teardown 중(헬퍼 C++ 객체 삭제됨) 시그널이 도착해도 크래시하지 않도록 가드.
@@ -851,6 +863,26 @@ class FreezeController(QObject):
 
     def frozen_px(self) -> tuple:
         # 본체가 고정 행/열을 숨기면 폭·높이가 0이 되므로, refresh에서 캡처한 값을 쓴다.
+        # 고정 행이 많아 본문이 다섯 행도 남지 않으면 위쪽 행(제목 줄)부터 접어 키 행과 본문을 보인다.
+        host, fh, shown, self._first_row = self.host, self._fh, self._first_row, 0
+        head = host.horizontalHeader()
+        room = (host.height() - 2 * host.frameWidth() - self._MIN_BODY_H
+                - (head.natural_size() if isinstance(head, _BandHeaderView) else head.sizeHint()).height())
+        sizes, default = getattr(host, "_user_row_heights", {}), host.verticalHeader().defaultSectionSize()
+        want = room - max(0, 5 * default - self._MIN_BODY_H)
+        if fh > want and self._n_rows > 1:
+            first = 0
+            while fh > want and first < self._n_rows - 1:
+                fh -= sizes.get(first, default)
+                first += 1
+            if 0 < fh <= room:
+                row = self._shown_row
+                if row is not None and row < first:
+                    # 지금 띠(shown 부터)에 이미 다 보이면 움직이지 않는다 — 클릭한 줄이 마우스 밑에서 달아난다
+                    seen = shown <= row and sum(sizes.get(r, default) for r in range(shown, row + 1)) <= fh
+                    first = shown if seen else row
+                self._first_row = first
+                return self._fw, fh
         return self._fw, self._fh
 
     # ── 외부 API ─────────────────────────────────────────────────────────────
@@ -1008,11 +1040,11 @@ class FreezeController(QObject):
         if not self._alive():
             return
         self._sync_top_h()
-        self.top.verticalScrollBar().setValue(0)
+        self.top.verticalScrollBar().setValue(self._first_row)
         self._sync_left_v()
         self.left.horizontalScrollBar().setValue(0)
         self.corner.horizontalScrollBar().setValue(0)
-        self.corner.verticalScrollBar().setValue(0)
+        self.corner.verticalScrollBar().setValue(self._first_row)
 
     def _sync_top_h(self):
         """상단(고정 행) 오버레이의 가로 위치를 본체와 픽셀 단위로 정렬한다.
@@ -1031,7 +1063,12 @@ class FreezeController(QObject):
         차이(표시/AlwaysOff)와 무관하므로 스크롤 맨 아래에서도 고정 열이 밀리지 않는다."""
         if not self._alive():
             return
-        self.left.verticalScrollBar().setValue(self.host.verticalHeader().offset())
+        bar, want = self.left.verticalScrollBar(), self.host.verticalHeader().offset()
+        bar.setValue(want)
+        if bar.value() != want:
+            # 맨 아래에서 행을 높이면 이 뷰의 스크롤 범위가 아직 옛값이라 잘린다
+            self.left.updateGeometries()
+            bar.setValue(want)
         self._fix_left_drift()
 
     def _fix_left_drift(self):
@@ -1101,6 +1138,9 @@ class FreezeController(QObject):
         self.corner.setVisible(True)
         self.top.setGeometry(fr + hdrW + fw, fr + hdrH, max(0, body_w - vbar_w), fh)
         self.top.setVisible(True)
+        for v in (self.corner, self.top):
+            if v.verticalScrollBar().value() != self._first_row:
+                v.verticalScrollBar().setValue(self._first_row)
         if self._n_cols > 0:
             self.left.setGeometry(fr + hdrW, fr + hdrH + fh, fw, max(0, body_h - hbar_h))
             self.left.setVisible(True)
@@ -1112,6 +1152,22 @@ class FreezeController(QObject):
         self._sync_scroll()
 
     # ── 시그널 핸들러 (teardown 가드 필수) ───────────────────────────────────
+    def _on_selection(self, *_):
+        """접어 둔 고정 행을 고르면(변경 이동 · 찾기 · 방향키) 띠를 그 행까지 올려 보이고, 다른 곳을 고르면 되돌린다.
+        창이 낮아져 고른 행이 접힐 때도 같다. 선택은 패널끼리 맞추므로 두 띠가 함께 움직인다 — 끄는 동안의 선택은
+        한 패널에만 있으므로 놓을 때 정한다. 선택을 지우기만 했으면(병합 준비) 그 행의 색이 보이게 둔다."""
+        if not self._alive() or not self._active or self.host._drag_selecting:
+            return
+        sel = self.host.selectionModel().selection()
+        if not len(sel):
+            return
+        inside = all(rng.bottom() < self._n_rows for rng in sel)
+        self._shown_row = min(rng.top() for rng in sel) if inside else None
+        first = self._first_row
+        self.frozen_px()
+        if self._first_row != first:
+            self._sync_scroll()
+
     def _on_h_scroll(self, value):
         if self._alive() and self._active:
             self._sync_top_h()
@@ -2224,6 +2280,20 @@ class ExcelTableView(QTableView):
     def _touched_cols(self) -> set[int]:
         return self._axis_touched(AX_COL)
 
+    def _stage_items(self, tail: str = "", keys: bool = True) -> list:
+        """병합 준비 메뉴 항목 [(글자, 방향)]. 탭 뒤의 글자는 메뉴가 오른쪽에 맞춰 그린다 — 키는 keyPressEvent 가
+        받으므로 QAction 단축키로 등록하지 않는다(등록하면 두 패널이 같은 키를 다툰다)."""
+        shown = _STAGE_KEYS if keys else ()
+        return [(f"{lbl}  병합 준비{tail}" + (f"\t{shown[i]}" if i < len(shown) else ""), d)
+                for i, (lbl, d) in enumerate(self.stage_choices)]
+
+    def _unstage_item(self, tail: str = "", keys: bool = True) -> str:
+        return f"병합 준비 취소{tail}" + (f"\t{_UNSTAGE_KEY}" if keys else "")
+
+    def _keys_match_header(self, ax: _Axis, targets: list) -> bool:
+        """머리글 메뉴의 대상이 지금 선택 그대로인가 — 단축키는 선택에 작용하므로 같을 때만 키를 적는다."""
+        return set(ax.full_selected(self)) == set(targets) == ax.touched(self)
+
     def _selected_header_rows(self, anchor_row: int) -> list[int]:
         return self._axis_selected_header(AX_ROW, anchor_row)
 
@@ -2255,13 +2325,14 @@ class ExcelTableView(QTableView):
         # ── 병합 준비 항목 (단일·다중 공통) ──
         stage_acts = []
         act_unstage = None
+        keys = self._keys_match_header(AX_COL, target_cols)
         if has_changed:
-            stage_acts = [(menu.addAction(f"{lbl}  병합 준비  [{cols_label}열]"), d)
-                          for lbl, d in self.stage_choices]
+            stage_acts = [(menu.addAction(text), d)
+                          for text, d in self._stage_items(f"  [{cols_label}열]", keys)]
         if has_staged:
             if has_changed:
                 menu.addSeparator()
-            act_unstage = menu.addAction(f"병합 준비 취소  [{cols_label}열]")
+            act_unstage = menu.addAction(self._unstage_item(f"  [{cols_label}열]", keys))
 
         if has_changed or has_staged:
             menu.addSeparator()
@@ -2345,13 +2416,13 @@ class ExcelTableView(QTableView):
 
         stage_acts = []
         act_unstage = None
+        keys = self._keys_match_header(AX_ROW, target_rows)
         if has_changed:
-            stage_acts = [(menu.addAction(f"{lbl}  병합 준비{suffix}"), d)
-                          for lbl, d in self.stage_choices]
+            stage_acts = [(menu.addAction(text), d) for text, d in self._stage_items(suffix, keys)]
         if has_staged:
             if has_changed:
                 menu.addSeparator()
-            act_unstage = menu.addAction(f"병합 준비 취소{suffix}")
+            act_unstage = menu.addAction(self._unstage_item(suffix, keys))
 
         # ── 키 행 항목: 키 행이 아닌 단일 데이터 행에만 '키 행으로 설정' 노출 ──
         act_key_row_set = None
@@ -2403,13 +2474,13 @@ class ExcelTableView(QTableView):
         menu.setAttribute(Qt.WA_DeleteOnClose)
 
         if has_changed:
-            for lbl, d in self.stage_choices:
-                menu.addAction(f"{lbl}  병합 준비").triggered.connect(
+            for text, d in self._stage_items():
+                menu.addAction(text).triggered.connect(
                     lambda _=False, d=d: self.stage_requested.emit(d))
         if has_staged:
             if has_changed:
                 menu.addSeparator()
-            menu.addAction("병합 준비 취소").triggered.connect(
+            menu.addAction(self._unstage_item()).triggered.connect(
                 lambda _=False: self.unstage_requested.emit())
 
         menu.popup(global_pos)
@@ -2601,6 +2672,25 @@ class ExcelTableView(QTableView):
 
     def _navigable(self, ax: _Axis, i: int) -> bool:
         return (not ax.hidden(self, i)) or i < self._frozen_count(ax)
+
+    def frozen_rows(self) -> int:
+        """고정 행 수 — 본체에서는 숨김이지만 고정 띠에 보이므로 이동 · 찾기가 갈 수 있다."""
+        return self._frozen_count(AX_ROW)
+
+    def scroll_column_into_view(self, c: int):
+        """화면 밖의 열만 가로로 맞춘다. 고정 행의 칸은 scrollTo 가 무시하므로(숨은 인덱스) 따로 둔다."""
+        if AX_COL.hidden(self, c):
+            return                       # 고정 열은 늘 보인다
+        x, room = self.columnViewportPosition(c), self.viewport().width()
+        if x >= 0 and x + self.columnWidth(c) <= room:
+            return
+        # 가로 스크롤은 열 단위(ScrollPerItem) — 그 열이 가운데쯤 오도록 왼쪽에 둘 열을 센다
+        shown = [k for k in range(c + 1) if not AX_COL.hidden(self, k)]
+        first, used = len(shown) - 1, self.columnWidth(c)
+        while first > 0 and used + 2 * self.columnWidth(shown[first - 1]) <= room:
+            used += 2 * self.columnWidth(shown[first - 1])
+            first -= 1
+        self.horizontalScrollBar().setValue(first)
 
     def _host_visible_cell(self, r: int, c: int) -> bool:
         """본체(host)가 이 칸을 실제로 그리는가 — 행·열 **모두** 숨김이 아니어야 한다.
@@ -2958,6 +3048,7 @@ class ExcelTableView(QTableView):
             self._auto_size_columns()
             if self._user_col_widths or self._user_row_heights:
                 self._apply_user_sizes()
+            self._start_without_cursor()
         finally:
             self.setUpdatesEnabled(prev_updates)
             self._populating = False
@@ -2976,14 +3067,22 @@ class ExcelTableView(QTableView):
             self._auto_size_columns()
             if self._user_col_widths or self._user_row_heights:
                 self._apply_user_sizes()
+            self._start_without_cursor()
         finally:
             self.setUpdatesEnabled(prev_updates)
             self._populating = False
+
+    def _start_without_cursor(self):
+        """새 표는 현재 셀 없이 시작한다. Qt 는 표가 포커스를 받을 때 현재 셀이 정해진 적이 없으면 보이는 첫
+        칸에 꽂아, 고르지 않은 칸이 고른 것처럼 보이고(셀값란은 빈 채) 다음 변경이 그 앞의 변경을 건너뛰었다.
+        setCurrentIndex 로 '없음' 을 정해 두면 꽂지 않는다(clearCurrentIndex 로는 안 된다)."""
+        self.setCurrentIndex(QModelIndex())
 
     def _safe_clear(self):
         self._populating = True
         try:
             self._model.clear()
+            self._start_without_cursor()
         finally:
             self._populating = False
         self._header_anchor_col = None
@@ -3351,6 +3450,9 @@ class SheetTabBar(QTabBar):
         if new != self._changed_idx:
             self._changed_idx = new
             self.update()
+
+    def changed_indices(self) -> set:
+        return self._changed_idx
 
     def clear_changed(self):
         self.set_changed_indices(set())

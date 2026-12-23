@@ -34,11 +34,12 @@ from PyQt5.QtWidgets import (
     QShortcut, QSplitter, QVBoxLayout, QWidget,
 )
 
+from .change_nav import ChangeNav
 from .colref import get_column_letter
 from . import confirm
 from .compare_toolbar import add_legend, build_find_box, make_find_matcher
 from .diff3_engine import (S3_BOTH, S3_CONFLICT, S3_LEFT, S3_RIGHT, S3_SAME, SRC_LEFT,
-                           SRC_RIGHT, auto_merge_plan, match_columns3, perspective,
+                           SRC_RIGHT, auto_merge_plan, columns_may_shift, match_columns3, perspective,
                            unnamed_tail_differs, usable_col_meta3)
 from .diff3_model import (ROLE_BASE, ROLE_LEFT, ROLE_RIGHT, TARGET_PERM, Diff3TableModel,
                           src_role, src_token)
@@ -46,9 +47,12 @@ from .worker_delivery import connect_read, finish_workers
 from .diff3_workers import (Diff3Worker, Formula3Worker, Load3Worker, Merge3Worker,
                             Sheet3DiffWorker)
 from .diff_engine import column_doubt, count_changed_masked, keep_mask
+from .file_replace import file_stat as _stat
+from .header_row import auto_key3
 from .loaders import clear_values_cache, list_sheet_names
 from .merge3_build import plan_stage
-from .merge_notes import (READ_ONLY_HINT, Effects, blocked_reason, effects_text,
+from .merge_notes import (READ_ONLY_HINT, ArrayEffects, Effects, array_effects, array_text,
+                          auto_header_note, blocked_reason, effects_text,
                           is_read_only, layout3, merge_effects,
                           misplaced_new_rows, tail_rows_text)
 from .panels import FilePanel
@@ -59,7 +63,8 @@ from .widgets import FreezeController, MinimapScrollBar, SheetTabBar
 from .xlsx_writer import _is_file_locked
 from . import save_guard
 from .diff_engine import name_text
-from .loaders import json_section_note, text_decode_note, uncached_formulas, with_extra_keys
+from .loaders import (array_ranges, json_section_note, text_decode_note, uncached_formulas,
+                      with_extra_keys)
 from .merge_notes import order_notes, uncached_note
 
 _WRITABLE = (".xlsx", ".xlsm")
@@ -254,6 +259,7 @@ def _side_effects_text(counts) -> str:
     if not counts:
         return ""
     return _dot(effects_text(Effects(counts["formulas"], counts["blanks"], counts["errors"])),
+                array_text(ArrayEffects((None,) * counts["array_lost"], 0, counts["array_rest"])),
                 tail_rows_text(counts["tail"]))
 
 
@@ -266,15 +272,7 @@ def _rm_readonly(func, path, _exc):
         pass
 
 
-def _stat(path: str):
-    try:
-        st = os.stat(path)
-        return (st.st_mtime_ns, st.st_size)
-    except OSError:
-        return None
-
-
-class Diff3View(QWidget):
+class Diff3View(QWidget, ChangeNav):
     def __init__(self, status_bar, parent=None):
         super().__init__(parent)
         self.status = status_bar
@@ -337,6 +335,8 @@ class Diff3View(QWidget):
         self._computing = False            # 읽기·비교 중 — 그동안 결정·저장을 받지 않는다
         self._compared = False             # 지금 시트의 비교가 끝났나(빈 시트도 참) — 저장할 수 있는 때
         self._formulas: dict = {}          # 시트 → {역할: 수식 칸 좌표}. None 이면 읽는 중
+        self._prepared_msg = None          # 떠 있는 준비 안내 (시트, 다시 만드는 함수, 글자) — 수식 위치가 읽히면 고쳐 쓴다
+        self._save_waiting = None          # 저장 질문에 적을 수식 위치를 기다리는 저장의 대상 파일
         self._save_in_flight = False       # 저장 시작 ~ 완료 처리(워커 스레드가 끝나기 전에 풀린다)
         self._session_after_save = False   # 저장 중에 미뤄 둔 다시 열기
         self._moved = (0, 0)               # 지금 매트릭스에서 왼쪽·오른쪽이 순서를 바꾼 행 수
@@ -344,10 +344,12 @@ class Diff3View(QWidget):
         self._session = 0                  # 세 파일을 새로 열 때마다 +1 — 늦게 끝난 저장 결과 거르기
         self._key_base = self._key_col     # 키 열 = **가운데 파일의** 몇 번째 열(화면 열은 열 맞춤에 따라 달라진다)
         self._matrix_key = (self._key_col, self._key_row)   # 지금 매트릭스를 만든 키
+        self._key_auto = False             # 키 행을 제목 줄 아래에서 저절로 찾았나(auto_key3)
         self._matrix_col_match = None      # 지금 매트릭스를 만든 열 맞춤
         # 자동 병합이 위험한 이유("" = 없음) — 지금 매트릭스 기준. 열을 위치로 맞췄는데 머리글이
         # 다르거나, 행 순서로 맞췄는데 행 수가 다르면 짝이 어긋날 수 있다.
         self._auto_risk = ""
+        self._risk_note = ""               # 그 이유와 내용으로 짝지은 행 수를 적은 상태바 안내
         self._pending_risk = ""            # 계산 중인 비교의 위험(결과가 도착하면 확정)
         self._ambiguous: set = set()       # 내용으로 짝지은 행(키가 비었거나 겹침) — 자동 병합 제외
         self._session_paths = None         # 지금 비교 중인 (왼쪽, 가운데, 오른쪽) — 경로칸 글자와 별개
@@ -357,6 +359,7 @@ class Diff3View(QWidget):
         self._syncing_selection = False
         self._syncing_split = False
         self._find_cache = None            # (열쇠, 매트릭스 ref, 칸 목록) — _find_cells
+        self._init_nav()
 
         self._build_ui()
         for p in self.panels.values():
@@ -371,6 +374,8 @@ class Diff3View(QWidget):
                           # 아직 고르지 않은 충돌로 — 버튼은 없고 단축키만(변경 이동 버튼이 켜져 있을 때)
                           ("Alt+Shift+Up", lambda: self._goto_btn(self.prev_diff_btn, -1, True)),
                           ("Alt+Shift+Down", lambda: self._goto_btn(self.next_diff_btn, +1, True)),
+                          ("Alt+PgDown", lambda: self._goto_changed_sheet(+1)),
+                          ("Alt+PgUp", lambda: self._goto_changed_sheet(-1)),
                           ("Ctrl+F", self._focus_find),
                           ("Ctrl+S", self._save)):
             sc = QShortcut(QKeySequence(seq), self)
@@ -450,9 +455,9 @@ class Diff3View(QWidget):
         self.diff_only_btn.toggled.connect(self._on_diff_only_toggled)
         self.refresh_btn = self._button("새로고침", "파일을 다시 불러와 비교합니다 (F5)",
                                         self._run_refresh)
-        self.prev_diff_btn = self._button("◀ 이전 변경", "이전 변경 셀로 이동 (Alt+↑)",
+        self.prev_diff_btn = self._button("◀ 이전 변경", "이전 변경 셀로 이동 (Alt+↑)\n이전 미해결 충돌로 이동 (Alt+Shift+↑)",
                                           lambda: self._goto(-1, False))
-        self.next_diff_btn = self._button("다음 변경 ▶", "다음 변경 셀로 이동 (Alt+↓)",
+        self.next_diff_btn = self._button("다음 변경 ▶", "다음 변경 셀로 이동 (Alt+↓)\n다음 미해결 충돌로 이동 (Alt+Shift+↓)",
                                           lambda: self._goto(+1, False))
         for w in (self.diff_only_btn, self.refresh_btn, self.prev_diff_btn, self.next_diff_btn):
             bar.addWidget(w)
@@ -583,7 +588,14 @@ class Diff3View(QWidget):
                 return ext_tab_icon(os.path.splitext(p)[1].lower())
         return QIcon()
 
+    def _forget_waiting_save(self):
+        """수식 위치를 기다리던 저장을 그만둔다 — 공유 상태바에 켜 둔 막대와 안내도 함께 지운다."""
+        if self._save_waiting is not None:
+            self._save_waiting = None
+            self.status.discard_progress(self._save_owner)
+
     def shutdown(self):
+        self._forget_waiting_save()
         finish_workers(self, self._merge_worker)
         self._drop_template()
 
@@ -764,10 +776,16 @@ class Diff3View(QWidget):
             self._lost[role] = set()
         self._result_synced = False
         self._formulas.clear()
+        self._prepared_msg = None
+        self._forget_waiting_save()
         self._carry = None
         self._sheet_cache.clear()
         self._visited.clear()
         self._changed_sheets = None
+        self._nav_pos = None
+        self._sheet_counts.clear()
+        self._pending_sheet_diff = None
+        self._set_sheet_check("")
         self._open_conf.clear()
         self._sheet_in.clear()
         self._auto_risk = ""
@@ -780,6 +798,7 @@ class Diff3View(QWidget):
         self._key_row = 0
         self._key_col = 0
         self._key_base = 0
+        self._key_auto = False
         for p in self.panels.values():
             p.table.set_key_col(0)
             p.table.set_key_row(self._key_row)
@@ -812,6 +831,8 @@ class Diff3View(QWidget):
         if missing:
             self.status.showMessage("파일을 찾을 수 없습니다: " + ", ".join(missing))
             return
+        # 읽기 **전에** 뜬다 — 사본을 뜨는 사이에 바뀌어도 저장할 때 다르게 잡힌다(2파일과 같다)
+        self._out_stats = {role: _stat(self._out_path_of(role)) for role in _ROLES}
         try:
             self._drop_template()
             self._tmpdir = tempfile.mkdtemp(prefix="em3_")
@@ -841,7 +862,6 @@ class Diff3View(QWidget):
                     return
                 self._snap[role] = copy
         self._session_paths = (l, b, r)
-        self._out_stats = {role: _stat(self._out_path_of(role)) for role in _ROLES}
         self._rebuild_sheet_tabs()
         self._run_compare()
 
@@ -877,6 +897,7 @@ class Diff3View(QWidget):
             self.sheet_tabs.blockSignals(blocked)
         self.sheet_tabs.setVisible(len(names) > 1)
         self._pending_sheet_diff = list(names) if len(names) > 1 else None
+        self._set_sheet_check("busy" if len(names) > 1 else "")
 
     def _flush_sheet_diff(self):
         names, self._pending_sheet_diff = self._pending_sheet_diff, None
@@ -887,8 +908,10 @@ class Diff3View(QWidget):
         token = self._sheet_token
         w = Sheet3DiffWorker((l, self._template, r), names)
         connect_read(self, w, lambda: self._sheet_token == token,
-                     lambda changed: self._on_sheet_diff_done(changed, token, names))
+                     lambda changed: self._on_sheet_diff_done(changed, token, names),
+                     error=lambda _msg: self._set_sheet_check("failed"))
         self._sheet_worker = w
+        self._set_sheet_check("busy")
         w.start(QThread.LowestPriority)
 
     def _on_sheet_diff_done(self, changed, token, names):
@@ -896,6 +919,7 @@ class Diff3View(QWidget):
             return
         self._changed_sheets = set(changed)
         self.sheet_tabs.set_changed_indices([i for i, n in enumerate(names) if n in changed])
+        self._set_sheet_check("done")
 
     # ── 시트 ───────────────────────────────────────────────────────────────
     def _on_sheet_tab_changed(self, index: int):
@@ -913,6 +937,8 @@ class Diff3View(QWidget):
                 self.sheet_tabs.blockSignals(blocked)
             return
         self._stash_sheet()
+        if not self._count_holds():
+            self._drop_sheet_count(self._current_sheet)
         self._forget_inflight()
         self._current_sheet = name
         save_last_sheet(self.panel_b.get_path(), name)
@@ -930,29 +956,45 @@ class Diff3View(QWidget):
                                     or any(self._saved[r].get(name) for r in _ROLES)):
             self._sheet_cache.pop(name, None)
             return
+        self._keep_nav_pos()
         # 키는 **지금 매트릭스를 만든 키**로 둔다. 키를 바꿔 다시 비교하는 중에 떠나면
         # _key_col 은 이미 새 키인데 매트릭스·결정은 옛 키 것이다(검토 실측).
         self._sheet_cache[name] = {
-            "raw": self._raw, "key": self._matrix_key,
+            "raw": self._raw, "key": self._matrix_key, "key_auto": self._key_auto,
             "excluded": set(self._excluded_cols), "col_match": self._matrix_col_match,
             "col_meta3": self._col_meta3, "matrix": self._matrix,
             "row_meta": self._row_meta, "row_masks": self._row_masks,
-            "risk": self._auto_risk, "ambiguous": self._ambiguous, "moved": self._moved,
+            "risk": self._auto_risk, "risk_note": self._risk_note,
+            "ambiguous": self._ambiguous, "moved": self._moved,
             "conf_masks": self._conf_masks,
             "staged": dict(self._staged), "merged": dict(self._merged),
             # 왼쪽·오른쪽이 대상인 결정 {역할: (staged, merged)}
             "side": {role: (dict(self._targets[role][0]), dict(self._targets[role][1]))
                      for role in (ROLE_LEFT, ROLE_RIGHT)},
+            "nav_pos": self._nav_pos,
         }
+
+    def _count_holds(self) -> bool:
+        """지금 시트를 떠났다가 다시 열어도 변경된 셀 수가 같은가(탭 툴팁).
+        다시 비교하는 중이면 화면의 수는 옛 키 것이다. 결정이 있어 둔 시트는 그대로 되살아나고, 나머지는 제외 열이
+        풀린 채 기억해 둔 키로 연다 — 키는 가운데 파일의 열로 기억하므로 거기 없는 열은 다른 열로 열린다."""
+        if self._computing or not self._matrix:
+            return False
+        if self._current_sheet in self._sheet_cache:
+            return True
+        cm, kc = self._col_match, self._key_col
+        return not self._excluded_cols and not (cm and 0 <= kc < len(cm) and cm[kc][1] is None)
 
     def _restore_sheet(self, snap):
         self._raw = snap["raw"]
         self._key_col, self._key_row = snap["key"]
         self._matrix_key = snap["key"]
+        self._key_auto = snap["key_auto"]
         self._matrix_col_match = snap["col_match"]
         # 자동 병합 위험·내용으로 짝지은 행도 그 매트릭스 것으로 — 안 되돌리면 막아 둔 자동
         # 병합이 어긋난 열로 돌았다(검토 실측).
         self._auto_risk = snap.get("risk", "")
+        self._risk_note = snap["risk_note"]
         self._ambiguous = snap.get("ambiguous", set())
         self._moved = snap.get("moved", (0, 0))
         # 키 기준 열(가운데 파일의 몇 번째 열)도 이 시트 것으로 — 열을 위치로 맞춘 시트(cm 없음)에서 앞
@@ -970,6 +1012,7 @@ class Diff3View(QWidget):
         self._col_meta3 = snap["col_meta3"]
         self._matrix = snap["matrix"]
         self._compared = True
+        self._nav_pos = snap["nav_pos"]    # 매트릭스가 그대로라 자리도 그대로
         self._row_meta = snap["row_meta"]
         self._row_masks = snap["row_masks"]
         self._conf_masks = snap["conf_masks"]
@@ -986,7 +1029,10 @@ class Diff3View(QWidget):
             p.table.set_excluded_cols(self._excluded_cols)
         self._refresh_tables()
         self._set_buttons_enabled(True)
-        self.status.showMessage(self._summary())
+        # 처음 열 때와 같은 안내 — 자동 병합 제외나 저절로 찾은 머리글 행을 시트를 옮겨 다녀도 알 수 있게
+        self.status.showMessage(self._summary() + order_notes(
+            self._risk_note, self._header_note(), self._uncached_label(), self._sheet_note(),
+            self._decode_notes_label()))
 
     def _sheets_to_write(self, role: str = ROLE_BASE, *, staged_only: bool = False) -> list:
         """role 파일에 쓸 [(시트, matrix, row_meta3, col_meta3, 결정)] — 모두 그 파일을 가운데에 둔
@@ -1038,6 +1084,7 @@ class Diff3View(QWidget):
         self._row_meta = []
         self._row_masks = []
         self._conf_masks = []
+        self._nav_pos = None
         self._clear_decisions()
         self._undo.clear()
         self._excluded_cols.clear()
@@ -1109,12 +1156,16 @@ class Diff3View(QWidget):
                 if kk is not None:
                     mem = (kk[0], kk[1], load_last_key_name(p) or "")
                     break
-        if mem is None:
+        found_none = mem is None
+        if found_none:
             # 기억이 없는 시트는 1행·A열로 — 앞 시트의 키 행이 남으면 첫 데이터 행을 머리글로 써서 열을
             # 맞췄고, 한쪽이 열 하나만 끼워도 P4V 자동 병합이 열을 한 칸씩 밀어 썼다(검토 실측). 앞 시트에서
             # 고른 '행 순서'도 넘어오지 않게 한다.
-            mem = (0, 0, "")
+            # 제목 줄 아래에 머리글이 있으면 그 행으로 연다(기억하지 않고 읽을 때마다 다시 찾는다).
+            kr, kb = auto_key3(*self._raw)
+            mem = (kr, kb, "")
         kr, kc, name = mem
+        self._key_auto = found_none and kr > 0
         kr = kr if 0 <= kr < max(1, nrows) else 0
         if kr != self._key_row:
             self._key_row = kr
@@ -1139,6 +1190,7 @@ class Diff3View(QWidget):
         base = self._raw[1]
         kr, kb = self._key_row, self._key_base
         name = ""
+        self._key_auto = False
         if self._key_col >= 0 and kr < len(base) and 0 <= kb < len(base[kr]):
             name = name_text(base[kr][kb])
         l, b, r = self.paths()
@@ -1211,6 +1263,9 @@ class Diff3View(QWidget):
                 heads.add(tuple(h))
             if len(heads) > 1:
                 return _RISK_HEADS
+            # 키 행이 빈 줄이거나 제목 한 칸이면 머리글은 같아 보인다 — 위치로 맞춘 열이 밀렸을 수 있다
+            if any(columns_may_shift(base, d, kr) for d in (left, right)):
+                return _RISK_TAIL
         else:
             if any(unnamed_tail_differs(base, d, kr) for d in (left, right)):
                 return _RISK_TAIL
@@ -1230,6 +1285,7 @@ class Diff3View(QWidget):
         self._compared = True
         self.status.end_progress(owner=self._read_owner)
         self._matrix, self._row_meta, self._col_meta3 = matrix, row_meta, col_meta
+        self._nav_pos = None               # 키를 바꾸면 같은 (행, 열) 이 다른 칸이다
         self._row_masks, self._conf_masks = masks, cmasks
         # 이 매트릭스의 위험 — 결과가 도착해야 확정
         self._auto_risk = self._pending_risk or (_RISK_NUMBERS if renumbered else "")
@@ -1240,6 +1296,7 @@ class Diff3View(QWidget):
         note = self._apply_carry() if self._carry is not None else ""
         self._refresh_tables()
         note += self._sheet_note()
+        ready = tail = ""
         if mode == "load":
             first = self._current_sheet not in self._visited
             self._visited.add(self._current_sheet)
@@ -1247,22 +1304,34 @@ class Diff3View(QWidget):
                 plan = auto_merge_plan(matrix, row_meta, self._ambiguous)
                 n, skipped = self._stage_plan(plan, undo=False)
                 if n:
-                    note += (f"  | 충돌 없는 변경 셀 {n}개 자동 병합 준비됨"
-                             + self._effects_note(ROLE_BASE, self._staged))
+                    ready = f"  | 충돌 없는 변경 셀 {n}개 자동 병합 준비됨"
                 if skipped:
-                    note += f"  | 병합할 수 없는 셀 {skipped}개"
+                    tail = f"  | 병합할 수 없는 셀 {skipped}개"
             if self.diff_only_btn.isChecked():
                 self._apply_diff_filter()
             else:
                 self.diff_only_btn.setChecked(True)
         self._set_buttons_enabled(True)
-        warn = f"  | ⚠ {self._auto_risk}(자동 병합 제외)" if self._auto_risk else ""
+        self._risk_note = f"  | ⚠ {self._auto_risk}(자동 병합 제외)" if self._auto_risk else ""
         if dropped:
-            warn += f"  | ⚠ 키가 중복되거나 비어 있는 행 {dropped}개는 내용 기준으로 비교함(자동 병합 제외)"
-        self.status.showMessage(self._summary() + order_notes(warn, self._uncached_label(), note,
-                                                                 self._decode_notes_label()))
+            self._risk_note += f"  | ⚠ 키가 중복되거나 비어 있는 행 {dropped}개는 내용 기준으로 비교함(자동 병합 제외)"
+        warn = self._risk_note
+        summary, uncached, decoded = self._summary(), self._uncached_label(), self._decode_notes_label()
+        header = self._header_note()
+        cells = dict(self._staged) if ready else {}
+
+        def compose():
+            effects = self._effects_note(ROLE_BASE, cells) if ready else ""
+            return summary + order_notes(warn, header, uncached, note + ready + effects + tail, decoded)
+        if ready:
+            self._show_prepared(compose)
+        else:
+            self.status.showMessage(compose())
         self._flush_sheet_diff()
         self._focus_grid()
+
+    def _header_note(self) -> str:
+        return auto_header_note(self._key_row) if self._key_auto else ""
 
     def _decode_notes_label(self) -> str:
         """CSV · JSON 을 읽은 방법 안내(2파일과 같다). 가운데는 사본을 읽으므로 파일 이름 대신 자리로 적는다."""
@@ -1353,11 +1422,14 @@ class Diff3View(QWidget):
                 c += 1
         return conf, open_conf
 
+    def _count_changed(self) -> int:
+        return count_changed_masked(self._row_masks, self._keep_mask())
+
     def _summary(self) -> str:
         rows = len(self._matrix)
         cols = len(self._matrix[0]) if self._matrix else 0
         keep = self._keep_mask()
-        changed = count_changed_masked(self._row_masks, keep)
+        changed = self._count_changed()
         conf, open_conf = self._count_conflicts(keep)
         if self._matrix:
             self._open_conf[self._current_sheet] = self._count_open()
@@ -1549,10 +1621,12 @@ class Diff3View(QWidget):
     def _apply_diff_filter(self):
         """2파일 _apply_diff_filter 와 같은 규칙. 결정이 걸린 칸은 언제나 바뀐 칸이라
         (저장해도 비교 기준이 그대로) 병합한 행이 필터에 숨는 일이 없다."""
+        self._drop_stops()
         if not self._matrix:
             self._update_minimap()
             self._refresh_freeze()
             return
+        self._note_sheet_count()
         desired = set(range(min(self._key_row + 1, len(self._matrix))))
         if self._diff_only:
             keep = self._keep_mask()
@@ -1670,6 +1744,7 @@ class Diff3View(QWidget):
             self._syncing_split = False
 
     def _silent_clear_selection(self):
+        self._keep_nav_pos()             # 다음/이전 변경 · 충돌은 서 있던 칸에서 이어 간다
         for p in self.panels.values():
             tbl = p.table
             tbl._populating = True
@@ -1704,7 +1779,7 @@ class Diff3View(QWidget):
 
     def _iter_find_matches(self, match):
         """검색어와 맞는 (r, c) 를 행 우선 순서로. **화면에 보이는 글자**로 판정한다 — 세 패널 중
-        하나라도 맞으면 그 칸이고, 숨은 행·검사 제외 열은 뺀다(2파일과 같은 규칙).
+        하나라도 맞으면 그 칸이고, 숨은 행·검사 제외 열은 뺀다(2파일과 같은 규칙 — 고정 행은 보이므로 넣는다).
 
         값을 받기로 한 패널은 그 칸에서 가져올 값을 보인다(Diff3TableModel.display_text). 그 칸의 제
         원본 값은 화면 어디에도 없으므로 판정에서 뺀다 — 넣으면 '보이지 않는 글자를 찾는' 오동작이 된다.
@@ -1712,9 +1787,9 @@ class Diff3View(QWidget):
         excl = self._excluded_cols
         targets = self._targets
         decided = self._has_decisions()
-        hidden = self.panel_b.table.isRowHidden
+        hidden, frozen = self.panel_b.table.isRowHidden, self.panel_b.table.frozen_rows()
         for r, row in enumerate(self._matrix):
-            if hidden(r):
+            if r >= frozen and hidden(r):
                 continue
             for c, cell in enumerate(row):
                 if c in excl:
@@ -1772,58 +1847,27 @@ class Diff3View(QWidget):
         idx = cells.index(target) + 1
         self.status.showMessage(f'찾기: "{term}" {idx}/{len(cells)}개 일치{wrapped}')
 
-    def _current_anchor(self) -> tuple:
-        """이동(변경·충돌·찾기)의 출발 칸 — 가운데, 왼쪽, 오른쪽 순으로 현재 칸이 있는 패널."""
-        for p in (self.panel_b, self.panel_l, self.panel_r):
-            r, c = p.table._current_cell()
-            if r >= 0 and c >= 0:
-                return (r, c)
-        return (0, -1)
-
-    def _land_on(self, r: int, c: int):
-        """세 패널을 같은 칸으로 옮기고 화면 가운데로 스크롤."""
-        for p in self.panels.values():
-            p.table._move_current_cell(r, c)
-            if p.table.model().is_data_cell(r, c):
-                p.table.scrollTo(p.table.model().index(r, c), QAbstractItemView.PositionAtCenter)
-
     # ── 이동 ───────────────────────────────────────────────────────────────
     def _goto_btn(self, btn, direction, conflicts):
         if btn.isEnabled():
             self._goto(direction, conflicts)
 
+    def _nav_tables(self) -> tuple:
+        return (self.panel_b.table, self.panel_l.table, self.panel_r.table)
+
+    def _nav_data(self) -> tuple:
+        return (self._matrix, self._row_masks, self._conf_masks, self._row_meta, self._col_meta3,
+                self._raw)
+
     def _goto(self, direction: int, conflicts: bool):
         if not self._matrix:
             return
-        masks = self._conf_masks if conflicts else self._row_masks
-        keep = self._keep_mask()
-        hidden = self.panel_b.table.isRowHidden
-        cells = []
-        for r, m in enumerate(masks):
-            m &= keep
-            if not m or hidden(r):
-                continue
-            c = 0
-            while m:
-                if m & 1 and not (conflicts and ((r, c) in self._staged
-                                                 or (r, c) in self._merged)):
-                    cells.append((r, c))
-                m >>= 1
-                c += 1
-        what = "미해결 충돌" if conflicts else "변경된 셀"
-        if not cells:
-            self.status.showMessage(f"{what}이 없습니다." if conflicts else "변경된 셀이 없습니다.")
-            return
-        anchor = self._current_anchor()
-        if direction > 0:
-            target = next((x for x in cells if x > anchor), None)
+        if conflicts:
+            self._goto_stop(self._open_conflicts(), direction, "미해결 충돌", "미해결 충돌",
+                            "미해결 충돌이 없습니다.")
         else:
-            target = next((x for x in reversed(cells) if x < anchor), None)
-        if target is None:
-            self.status.showMessage(f"{'마지막' if direction > 0 else '첫'} {what}입니다.")
-            return
-        self._land_on(*target)
-        self.panel_b.table.setFocus()
+            self._goto_stop(self._change_stops(), direction, "변경 셀", "변경",
+                            "변경된 셀이 없습니다.")
 
     # ── 병합 준비 ──────────────────────────────────────────────────────────
     def _selected_cells(self) -> set:
@@ -1977,9 +2021,6 @@ class Diff3View(QWidget):
         self._set_buttons_enabled(True)
         ready = {k for k in plan.put if k in p.staged}
         head = []
-        if plan.put:
-            head.append(f"{sname} → {tname} 병합 준비: 셀 {len(ready)}개"
-                        + self._effects_note(target, dict.fromkeys(ready, src)))
         if plan.release:
             rows = []
             if plan.kept_rows:
@@ -2004,7 +2045,13 @@ class Diff3View(QWidget):
             note += f"  | 값이 같은 셀 {len(plan.noop)}개 제외됨"
         if plan.bad:
             note += f"  | 열 구성이 다른 셀 {len(plan.bad)}개 제외됨"
-        self.status.showMessage("  | ".join(head) + note + f"  | {self._summary()}")
+        summary = self._summary()
+
+        def compose():
+            put = ([f"{sname} → {tname} 병합 준비: 셀 {len(ready)}개"
+                    + self._effects_note(target, dict.fromkeys(ready, src))] if plan.put else [])
+            return "  | ".join(put + head) + note + f"  | {summary}"
+        self._show_prepared(compose)
 
     def _rows_text(self, rows) -> str:
         """'행 2개(5, 9)' — 키 값(없으면 화면 행 번호) 세 개까지."""
@@ -2018,27 +2065,73 @@ class Diff3View(QWidget):
 
     def _effects_note(self, role: str, cells: dict) -> str:
         """이 결정들이 받는 파일에서 덮는 것 — 수식이 값으로 · 값이 빈칸으로 · 시트 끝에 붙는 새 행.
-        수식 좌표를 아직 읽지 못했으면 수식 수는 뺀다."""
+        수식 좌표를 아직 읽지 못했으면 수식 수는 뺀다(읽히면 _on_formulas_read 가 안내를 고쳐 쓴다). 배열 수식은
+        첫 칸을 앞서 준비했는지에 따라 결과가 달라 이 시트의 결정 전체로 센다."""
         p = self._persp(role)
         flags = self._formulas.get(self._current_sheet) or {}
         perm = TARGET_PERM[role]
         text = _dot(effects_text(merge_effects(p.matrix, p.row_meta, p.col_meta, cells, layout3(),
                                                flags.get(role), {SRC_LEFT: flags.get(perm[0]),
                                                                  SRC_RIGHT: flags.get(perm[2])})),
+                    array_text(array_effects(
+                        p.matrix, p.row_meta, p.col_meta, {**p.merged, **p.staged}, layout3(),
+                        array_ranges(self._read_path_of(role), self._current_sheet, scan=False))),
                     tail_rows_text(misplaced_new_rows(p.row_meta, cells, layout3())))
         return f"  | {text}" if text else ""
 
+    def _read_path_of(self, role: str) -> str:
+        return dict(zip(_ROLES, self._read_paths()))[role]
+
+    def _show_prepared(self, compose):
+        """병합 준비 안내 — 수식 위치를 아직 모르면 뒤에서 읽고, 읽히면 떠 있는 안내를 고쳐 쓴다."""
+        text = compose()
+        self._prepared_msg = (self._current_sheet, compose, text)
+        self.status.showMessage(text)
+        self._maybe_load_formulas()
+
+    def _on_formulas_read(self, sheet, flags):
+        self._formulas[sheet] = flags
+        msg = self._prepared_msg
+        # 그 사이 다른 안내가 떴거나 다른 시트 · 탭을 보고 있으면 덮지 않는다(2파일과 같다)
+        if (msg and msg[0] == sheet == self._current_sheet and self._matrix and self.isVisible()
+                and self.status.currentMessage() == msg[2]):
+            self._show_prepared(msg[1])
+        role = self._save_waiting
+        if role is not None and not self._closing and self._formula_count(role) is not None:
+            self._save_waiting = None
+            self.status.discard_progress(self._save_owner)
+            self._set_buttons_enabled(True)
+            self._save(role)
+
+    def _formula_count(self, role: str):
+        """role 파일에 저장하면 값으로 바뀌는 수식 수(모든 시트, 저장 완료 창과 같은 수). 수식 위치를 읽지 못한
+        시트가 있으면 뒤에서 읽기 시작하고 None."""
+        sheets = [s for s in self._sheets_to_write(role) if s[4]]
+        for name, *_rest in sheets:
+            self._load_formulas(name)
+        if any(self._formulas.get(s[0]) is None for s in sheets):
+            return None
+        perm, n = TARGET_PERM[role], 0
+        for name, matrix, row_meta, col_meta, decisions in sheets:
+            flags = self._formulas[name]
+            n += merge_effects(matrix, row_meta, col_meta, decisions, layout3(), flags[role],
+                               {SRC_LEFT: flags[perm[0]], SRC_RIGHT: flags[perm[2]]}).formulas
+        return n
+
     def _maybe_load_formulas(self):
-        """칸을 처음 고를 때 받는 파일의 수식 칸 좌표를 뒤에서 읽는다(2파일과 같은 지연 읽기)."""
-        sheet = self._current_sheet
-        if not self._matrix or self._computing or sheet in self._formulas or not self._template:
+        """칸을 처음 고르거나 병합을 준비하면 세 파일의 수식 칸 좌표를 뒤에서 읽는다(보기만 하는 시트는 읽지 않는다)."""
+        if self._matrix and not self._computing:
+            self._load_formulas(self._current_sheet)
+
+    def _load_formulas(self, sheet):
+        if sheet in self._formulas or not self._template:
             return
         self._formulas[sheet] = None
         reads = dict(zip(_ROLES, self._read_paths()))
         w = Formula3Worker(reads, sheet)
         session = self._session
         connect_read(self, w, lambda: self._session == session,
-                     lambda flags: self._formulas.__setitem__(sheet, flags))
+                     lambda flags: self._on_formulas_read(sheet, flags))
         w.start(QThread.LowestPriority)
 
     def _unstage_selected(self):
@@ -2095,8 +2188,8 @@ class Diff3View(QWidget):
         if not n:
             self.status.showMessage("자동 병합할 변경 내용이 없습니다." + note)
             return
-        note = self._effects_note(ROLE_BASE, self._staged) + note
-        self.status.showMessage(f"자동 병합 준비: 셀 {n}개{note}  | {self._summary()}")
+        summary, cells = self._summary(), dict(self._staged)
+        self._show_prepared(lambda: f"자동 병합 준비: 셀 {n}개{self._effects_note(ROLE_BASE, cells)}{note}  | {summary}")
 
     def _undo_last(self):
         if self._computing or self._refuse_if_saving():
@@ -2120,7 +2213,7 @@ class Diff3View(QWidget):
 
     # ── 저장 ───────────────────────────────────────────────────────────────
     def _saving_now(self) -> bool:
-        if self._save_in_flight:
+        if self._save_in_flight or self._save_waiting is not None:
             return True
         w = self._merge_worker
         if w is None:
@@ -2230,11 +2323,9 @@ class Diff3View(QWidget):
             self.refresh_read_only()
             return
         if _stat(out) != self._out_stats.get(role):
-            QMessageBox.warning(
-                self, "저장 중단",
-                "저장할 파일이 외부에서 변경되어 저장을 중단했습니다.\n"
-                "새로고침(F5)한 후 다시 병합하세요.\n\n" + out)
+            save_guard.warn_changed_outside(self, out)
             return
+        left_out = None
         if role == ROLE_BASE and self._result_path:
             pending = self._unvisited_changed_sheets()
             if pending is None:
@@ -2249,29 +2340,44 @@ class Diff3View(QWidget):
                 return
             # P4V 는 이 결과를 '해결됨'으로 받는다 — 결과에 들어가지 않는 것을 모두 보여 주고 묻는다.
             left_out = None if allow_ref_breaks else self._left_out_report()
-            if left_out:
-                ans = QMessageBox.question(
-                    self, "포함되지 않는 변경 내용",
-                    "다음 항목은 결과 파일에 반영되지 않습니다. 해당 항목은 가운데 파일의 내용으로 저장됩니다.\n\n"
-                    + "\n".join(left_out) + "\n\n계속 저장하시겠습니까?",
-                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-                if ans != QMessageBox.Yes:
-                    self.status.showMessage(
-                        "저장이 취소되었습니다.  | 다음 충돌: Alt+Shift+↓  | 다음 변경: Alt+↓")
-                    return
         # 값·서식을 가져올 파일 — 대상을 가운데에 둔 모양의 왼쪽·오른쪽 자리 파일(읽는 사본)
         reads = dict(zip(_ROLES, self._read_paths()))
         perm = TARGET_PERM[role]
         sources = {SRC_LEFT: reads[perm[0]], SRC_RIGHT: reads[perm[2]]}
         # 결과가 없는 수식은 빈 셀로 저장된다 — 쓰기 전에 묻는다(2파일과 같다). 이미 저장한 병합은 다시 묻지 않는다
-        if not allow_ref_breaks and not save_guard.confirm_uncached(self, save_guard.uncached_sources(
-                self._sheets_to_write(role, staged_only=True), layout3(), sources)):
+        uncached = [] if allow_ref_breaks else save_guard.uncached_sources(
+            self._sheets_to_write(role, staged_only=True), layout3(), sources)
+        note = ""
+        if left_out or uncached:
+            # 어차피 묻는 창에 값으로 바뀌는 수식 수를 함께 적는다. 위치를 아직 읽는 중이면 읽힌 뒤 이어서 저장한다.
+            n = self._formula_count(role)
+            if n is None:
+                self._save_waiting = role
+                self._set_buttons_enabled(False)
+                self.status.showMessage("저장할 내용을 확인하는 중...", owner=self._save_owner)
+                self.status.begin_busy(owner=self._save_owner)
+                return
+            note = save_guard.formulas_text(n) if n else ""
+        if left_out:
+            ans = QMessageBox.question(
+                self, "포함되지 않는 변경 내용",
+                "다음 항목은 결과 파일에 반영되지 않습니다. 해당 항목은 가운데 파일의 내용으로 저장됩니다.\n\n"
+                + "\n".join(left_out) + (f"\n\n{note}" if note else "") + "\n\n계속 저장하시겠습니까?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if ans != QMessageBox.Yes:
+                self.status.showMessage(
+                    "저장이 취소되었습니다.  | 다음 충돌: Alt+Shift+↓  | 다음 변경: Alt+↓")
+                return
+            note = ""                        # 이미 알렸다
+        if not save_guard.confirm_uncached(self, uncached, note):
             return
         self._set_buttons_enabled(False)
         self.status.showMessage("저장 중...", owner=self._save_owner)
         self.status.begin_busy(owner=self._save_owner)
         w = Merge3Worker(template, out, self._sheets_to_write(role), sources,
-                         allow_ref_breaks=allow_ref_breaks)
+                         allow_ref_breaks=allow_ref_breaks,
+                         # 비교할 때의 상태 — 질문 창이 떠 있거나 쓰는 동안 바뀌면 워커가 멈춘다
+                         expect={out: self._out_stats.get(role)})
         w.ref_breaks.connect(self._on_ref_breaks)
         self._save_context = (out, self._session, role)
         w.done.connect(self._on_save_done)
@@ -2293,7 +2399,14 @@ class Diff3View(QWidget):
     @pyqtSlot(str)
     def _on_save_error(self, msg: str):
         self._save_in_flight = False
-        self._on_error(msg, saving=True)
+        changed = getattr(self._merge_worker, "changed_path", None)
+        if changed:
+            # 저장하는 동안 외부에서 바뀌었다 — 파일은 쓰지 않았고 준비는 그대로다
+            self.status.end_progress(owner=self._save_owner)
+            self._set_buttons_enabled(True)
+            save_guard.warn_changed_outside(self, changed)
+        else:
+            self._on_error(msg, saving=True)
         if self._session_after_save and not self._closing:
             self._start_session()
 
@@ -2303,7 +2416,7 @@ class Diff3View(QWidget):
         note = "".join(f"\n{t}" for t in (made, _side_effects_text(counts)) if t)
         if note:
             note = "\n" + note
-        note += save_guard.recalc_note(self._merge_worker)
+        note += save_guard.unmoved_note(self._merge_worker) + save_guard.recalc_note(self._merge_worker)
         self._save_in_flight = False
         if role == ROLE_BASE:
             self._result_saved = True      # 결과 파일을 썼다(P4V 병합 닫기 확인)
@@ -2334,7 +2447,8 @@ class Diff3View(QWidget):
         self._lost[role] = set()
         if role == ROLE_BASE:
             self._result_synced = True
-        self._out_stats[role] = _stat(out)
+        # 워커가 파일을 바꾼 직후에 뜬 상태 — 그 뒤에 외부에서 바뀐 것까지 앱이 쓴 것으로 보지 않는다
+        self._out_stats[role] = getattr(self._merge_worker, "saved_stat", None) or _stat(out)
         self.refresh_read_only()
         self._notify(moved)
         self._set_buttons_enabled(True)
@@ -2344,6 +2458,8 @@ class Diff3View(QWidget):
 
     def _on_error(self, msg: str, *, saving=False):
         self._computing = False
+        if self._pending_sheet_diff and self._sheet_check == "busy":
+            self._set_sheet_check("failed")      # 첫 비교가 끝나야 시작하는 판정 — 아직 돌지 않았다
         self.status.end_progress(owner=self._save_owner if saving else self._read_owner)
         self._set_buttons_enabled(True)
         self.status.showMessage(f"오류: {msg}")

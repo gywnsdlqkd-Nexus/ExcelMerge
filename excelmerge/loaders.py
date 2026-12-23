@@ -350,6 +350,31 @@ def _fill_errors(rows: list, path: str, sheet_name=None) -> list:
     return rows
 
 
+def _escaped_results(path: str, sheet_name=None) -> list:
+    """글자 결과가 _x000D_ 꼴로 적힌 수식 칸 [(행, 열, 실제 글자)](cell_scan.escaped_results)."""
+    data = _sheet_xml(path, sheet_name)
+    try:
+        return cell_scan.escaped_results(data) if data else []
+    except Exception:
+        log.warning("수식 결과의 글자를 풀지 못했습니다: %s", path, exc_info=True)
+        return []
+
+
+def _decode_results(rows: list, path: str, sheet_name=None) -> list:
+    """Excel 은 수식 결과의 CR 등을 _x000D_ 로 적는데 읽는 도구(네이티브 · calamine · openpyxl)는 그대로 준다. 두면
+    같은 글자가 변경으로 보이고, 병합하면 '_x000D_' 라는 글자가 저장된다. 그런 글자가 보일 때만 시트를 다시 본다."""
+    if any(cell_scan.has_escape("\x00".join(r)) for r in rows):
+        for r, c, text in _escaped_results(path, sheet_name):
+            if r < len(rows) and c < len(rows[r]):
+                rows[r][c] = text
+    return rows
+
+
+def has_escaped_results(path: str, sheet_name=None) -> bool:
+    """네이티브 비교는 적힌 글자로 견준다 — 이런 칸이 있는 시트의 '다름' 은 값으로 다시 판정해야 한다."""
+    return bool(path) and bool(_escaped_results(path, sheet_name))
+
+
 # 통합문서의 시트 위치 — 시트마다 통합문서 목록을 다시 읽으면 시트가 수백 개인 파일의 폴더 비교가 몇 배 느려진다.
 _SHEET_INFO_MAX = 64          # 폴더 비교는 여러 파일쌍을 동시에 읽는다
 _sheet_info_cache: "OrderedDict[tuple, list]" = OrderedDict()
@@ -449,7 +474,7 @@ def load_pairs_same_way(before_path: str, after_path: str, sheet_name=None):
     except Exception:
         pass
     try:
-        pair = tuple(_load_values_pass_openpyxl(p, None, sheet_name) for p in paths)
+        pair = tuple(_decode_results(_load_values_pass_openpyxl(p, None, sheet_name), p, sheet_name) for p in paths)
     except Exception:
         log.debug("저장 전 · 뒤를 같은 도구로 읽지 못했습니다", exc_info=True)
         return
@@ -1004,7 +1029,7 @@ def _load_values_uncached(path: str, progress=None, sheet_name=None) -> list[lis
         return load_uasset_as_matrix(path)
     if ext in _CSV_EXTS:
         return load_csv_as_matrix(path, progress)
-    return _load_values_pass(path, progress, sheet_name)
+    return _decode_results(_load_values_pass(path, progress, sheet_name), path, sheet_name)
 
 
 def _store_values(key, data, provenance, only_if_absent=False) -> None:
@@ -1072,17 +1097,18 @@ def _load_values_front(path: str, progress=None, sheet_name=None, native_scope=N
         reason = "ext"
     if reason is not None:
         scope.bypass("load_values", reason)
-        return _load_values_pass(path, progress, sheet_name), PROV_PY
+        return _load_values_uncached(path, progress, sheet_name), PROV_PY
     vals = scope.dispatch("load_values", _native_load, path, sheet_name, requires="load_values")
     if vals is native.FALLBACK:
-        return _load_values_pass(path, progress, sheet_name), PROV_PY
+        return _load_values_uncached(path, progress, sheet_name), PROV_PY
+    vals = _decode_results(vals, path, sheet_name)
     try:
         if progress is not None:
             progress(len(vals), len(vals))
         return vals, PROV_NATIVE
     except Exception:
         log.debug("calamine 로드 실패, openpyxl 폴백: %s", path, exc_info=True)
-        return _load_values_pass_openpyxl(path, progress, sheet_name), PROV_PY
+        return _decode_results(_load_values_pass_openpyxl(path, progress, sheet_name), path, sheet_name), PROV_PY
 
 
 def load_values_any(path: str, progress=None, sheet_name=None, *, native_scope=None) -> list[list]:
@@ -1168,39 +1194,70 @@ def load_formula_flags_any(path: str, sheet_name=None) -> set:
                 return set()
     except Exception:
         return set()
+    # 행 경계로 끊어 읽고 <f 가 없는 토막은 건너뛴다. 시트 전체를 한 번에 훑으면 수식이 없는 큰 시트에서 정규식이
+    # 0.2초 넘게 실행권을 쥐어 화면이 멈춘다(3파일은 자동 병합을 준비하자마자 뒤 스레드에서 읽는다).
     flags = set()
-    for m in _FORMULA_CELL_RE.finditer(data):
-        row0 = int(m.group(2)) - 1
-        col0 = _col_letters_to_idx(m.group(1))
-        if row0 >= 0 and col0 >= 0:
-            flags.add((row0, col0))
+    pos, size = 0, len(data)
+    while pos < size:
+        end = data.find(b"</row>", pos + (1 << 19))
+        end = size if end < 0 else end
+        if data.find(b"<f", pos, end) >= 0:
+            for m in _FORMULA_CELL_RE.finditer(data, pos, end):
+                row0 = int(m.group(2)) - 1
+                col0 = _col_letters_to_idx(m.group(1))
+                if row0 >= 0 and col0 >= 0:
+                    flags.add((row0, col0))
+        pos = end
     return flags
 
 
-# 결과가 저장되지 않은 수식 — 비교를 읽을 때(백그라운드) 채우고 화면 · 저장 확인이 다시 쓴다.
+# 결과가 저장되지 않은 수식과 배열 수식의 범위 — 비교를 읽을 때(백그라운드) 채우고 화면 · 저장 확인이 다시 쓴다.
 _UNCACHED_MAX = 32
-_uncached_cache: "OrderedDict[tuple, dict]" = OrderedDict()
+_uncached_cache: "OrderedDict[tuple, tuple]" = OrderedDict()
+# 배열 수식의 범위는 저장한 뒤(clear_values_cache)나 여러 시트를 연 뒤에도 준비 안내가 쓴다 — 거의 빈 목록이라 따로
+# 오래 둔다. 열쇠에 수정 시각이 있어 바뀐 파일은 다시 읽는다.
+_ARRAY_MAX = 1024
+_array_cache: "OrderedDict[tuple, list]" = OrderedDict()
 
 
 def uncached_formulas(path: str, sheet_name=None, *, scan: bool = True) -> dict:
     """계산 결과가 저장되지 않은 수식 칸 {(행0, 열0): 수식} (cell_scan.uncached_formulas). 없거나 못 읽으면 {}.
     값으로는 빈 셀로 보인다. scan=False 면 이미 읽어 둔 것만 본다(화면 스레드용)."""
+    return _scanned_formulas(path, sheet_name, scan)[0]
+
+
+def array_ranges(path: str, sheet_name=None, *, scan: bool = True) -> list:
+    """여러 칸을 채우는 배열 수식의 범위(cell_scan.array_ranges). 없거나 못 읽으면 []. scan 은 위와 같다."""
+    key = _values_cache_key(path, sheet_name) if path else None
+    with _values_cache_lock:
+        found = _array_cache.get(key)
+    return _scanned_formulas(path, sheet_name, scan)[1] if found is None else found
+
+
+def _scanned_formulas(path: str, sheet_name, scan: bool) -> tuple:
+    """(결과가 저장되지 않은 수식, 배열 수식의 범위) — 시트 XML 은 한 번만 푼다."""
     if not path or os.path.splitext(path)[1].lower() not in _EXCEL_EXTS:
-        return {}
+        return {}, []
     key = _values_cache_key(path, sheet_name)
     with _values_cache_lock:
         if key in _uncached_cache:
             _uncached_cache.move_to_end(key)
             return _uncached_cache[key]
     if not scan:
-        return {}
+        return {}, []
+    uncached, arrays, read = {}, [], False
     try:
-        data = _sheet_xml(path, sheet_name)
-        found = cell_scan.uncached_formulas(data) if data else {}
+        data = _sheet_xml(path, sheet_name) or b""
+        arrays, read = cell_scan.array_ranges(data), bool(data)
+        uncached = cell_scan.uncached_formulas(data)
     except Exception:
         log.warning("결과가 없는 수식을 찾지 못했습니다: %s", path, exc_info=True)
-        found = {}
+    found = (uncached, arrays)
     with _values_cache_lock:
+        if read:
+            _array_cache[key] = arrays
+        while len(_array_cache) > _ARRAY_MAX:
+            _array_cache.popitem(last=False)
         _uncached_cache[key] = found
         while len(_uncached_cache) > _UNCACHED_MAX:
             _uncached_cache.popitem(last=False)

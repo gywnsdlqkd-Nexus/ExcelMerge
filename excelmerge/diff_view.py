@@ -19,11 +19,12 @@ from PyQt5.QtCore import Qt, pyqtSignal, QThread, pyqtSlot
 from PyQt5.QtGui import QIcon, QKeySequence
 from .colref import get_column_letter
 
-from .diff_engine import (column_tags, count_changed_masked, keep_mask, match_columns,
+from .diff_engine import (ContentPairs, column_tags, count_changed_masked, keep_mask, match_columns,
                           match_key, name_text, usable_col_meta,
                           row_change_masks)
+from .header_row import auto_key
 from .loaders import (
-    SAVABLE_EXTS, list_sheet_names, clear_values_cache, json_section_note, text_decode_note,
+    SAVABLE_EXTS, array_ranges, list_sheet_names, clear_values_cache, json_section_note, text_decode_note,
     uncached_formulas, with_extra_keys,
 )
 from .panels import FilePanel
@@ -40,6 +41,8 @@ from . import save_guard
 from . import confirm
 from . import merge_notes
 from .constants import STATUS_SAME, DIR_A2B, DIR_B2A, ErrorText
+from .change_nav import ChangeNav
+from .file_replace import file_stat as _file_stat
 from .compare_toolbar import build_find_box, add_legend, make_find_matcher
 from .widgets import (
     ExcelTableView, MinimapScrollBar, SheetTabBar, FreezeController,
@@ -50,23 +53,6 @@ from .workers import (
     DiffWorker,
 )
 from .xlsx_writer import _is_file_locked
-
-
-def _file_stat(path: str):
-    """(수정 시각 ns, 크기) — 비교 뒤 화면 밖에서 파일이 바뀌었는지 볼 때 쓴다. 없으면 None."""
-    if not path:
-        return None
-    try:
-        st = os.stat(path)
-        return (st.st_mtime_ns, st.st_size)
-    except OSError:
-        return None
-
-
-_CHANGED_OUTSIDE = ("저장할 파일이 외부에서 변경되어 저장을 중단했습니다.\n"
-                    "새로고침(F5)한 후 다시 병합하세요.\n\n")
-_SRC_CHANGED_OUTSIDE = ("원본 값을 가져올 파일이 외부에서 변경되어 저장을 중단했습니다.\n"
-                        "새로고침(F5)한 후 다시 병합하세요.\n\n")
 
 
 class _RowNames:
@@ -146,8 +132,32 @@ def _col_name(col_meta, c: int) -> tuple:
     return tuple(col_meta[c]) if (col_meta and 0 <= c < len(col_meta)) else ("pos", c)
 
 
+_NAV_BACK = 200      # 저장으로 지워진 행 앞에서 남은 행을 찾아볼 범위
+
+
 def _released_note(n: int) -> str:
     return f"  | ⚠ 대상을 찾을 수 없는 병합 준비 {n}개 해제됨" if n else ""
+
+
+def _nav_idents(rows: _RowNames, col_meta, pos) -> dict | None:
+    """저장한 뒤 이어 갈 자리 — 서 있던 칸의 이름. 그 행이 저장으로 지워지면 바로 앞에 남은 행 다음부터 잇는다."""
+    if pos is None:
+        return None
+    r, c = pos
+    return {"pos": pos, "col": _col_name(col_meta, c),
+            "rows": [rows.name(k) for k in range(r, max(-1, r - _NAV_BACK), -1)]}
+
+
+def _find_nav_pos(nav, rows: _RowNames, cols: dict):
+    if nav is None:
+        return None
+    if rows.kc < 0:
+        return nav["pos"]                # 행 순서로 맞춘 표는 저장해도 자리가 그대로다(한쪽 행은 끝에만 있다)
+    for back, name in enumerate(nav["rows"]):
+        r = rows.find(name)
+        if r is not None:
+            return (r, len(cols) if back else cols.get(nav["col"], nav["pos"][1]))
+    return None
 
 
 def _carry_from_snap(name, snap, saved: dict) -> dict:
@@ -173,16 +183,18 @@ def _carry_from_snap(name, snap, saved: dict) -> dict:
     return {
         "ctx": (pa, pb, name, kc, kr),
         "key": (kr, kc),
+        "key_auto": snap.get("key_auto", False),
         "keep": keep,
         "excluded": {_col_name(cm, c) for c in snap["excluded"]},
         "merged": {i for i in merged if i is not None},
         "staged": [(i, d) for i, d in rest if i is not None],
         "lost": sum(1 for i, _d in rest if i is None),
+        "nav": _nav_idents(rows, cm, snap["nav_pos"]),
         "diff_only": snap["diff_only"],
     }
 
 
-class DiffView(QWidget):
+class DiffView(QWidget, ChangeNav):
     # 패널에 폴더가 드롭/선택됨 → MainWindow가 이 탭을 폴더 비교로 전환 (side, path)
     folder_requested = pyqtSignal(str, str)
     # 저장을 마쳤다(쓴 파일 경로) — MainWindow 가 그 파일이 든 폴더 비교 탭에 알린다
@@ -261,6 +273,9 @@ class DiffView(QWidget):
         # 처음 본 순간에 정해 둔다(시트를 옮기면 마지막 시트 기억이 바뀌어 기억이 따라 번진다).
         self._legacy_targets: dict = {}
         self._key_mem_name = ""                 # 이 시트 키 기억의 헤더 이름(_apply_remembered_key)
+        # 지금 키 행은 제목 줄 아래에서 저절로 찾은 것인가(_apply_auto_key) — 기억하지 않고 읽을 때마다 다시 찾는다.
+        self._key_auto = False
+        self._key_chosen = None                 # 사용자가 키를 고른 (파일들, 시트) — 기억을 못 남겨도 그 선택이 먼저다
         # 병합 준비가 있는 시트를 떠날 때 그 상태 그대로(3파일 _sheet_cache 와 같다). 예전엔 시트를
         # 옮기면 준비가 조용히 사라졌다(검수 sheets-01). 저장은 이 시트들의 준비도 함께 쓴다.
         self._sheet_cache: dict = {}
@@ -268,6 +283,7 @@ class DiffView(QWidget):
         # 다시 찾는다(_post_save_carry 와 같은 모양 + "key").
         self._sheet_carry: dict = {}
         self._saving_jobs: list = []            # 이번 저장이 함께 쓰는 다른 시트 [(이름, snap, 준비)]
+        self._init_nav()
 
         self._build_ui()
         for _panel in (self.panel_a, self.panel_b):
@@ -296,6 +312,11 @@ class DiffView(QWidget):
         next_diff_sc = QShortcut(QKeySequence("Alt+Down"), self)
         next_diff_sc.setContext(Qt.WidgetWithChildrenShortcut)
         next_diff_sc.activated.connect(self._on_next_diff_shortcut)
+        # Alt+PgDn / Alt+PgUp — 다음/이전 변경 시트(탭 전환은 Ctrl+PgDn/PgUp — MainWindow)
+        for seq, step in (("Alt+PgDown", +1), ("Alt+PgUp", -1)):
+            sheet_sc = QShortcut(QKeySequence(seq), self)
+            sheet_sc.setContext(Qt.WidgetWithChildrenShortcut)
+            sheet_sc.activated.connect(lambda s=step: self._goto_changed_sheet(s))
         # Ctrl+F — 찾기 입력란으로 포커스 이동
         find_sc = QShortcut(QKeySequence("Ctrl+F"), self)
         find_sc.setContext(Qt.WidgetWithChildrenShortcut)
@@ -517,6 +538,7 @@ class DiffView(QWidget):
         self._row_masks = []
         self._diff_row_meta = []
         self._diff_col_meta = None
+        self._nav_pos = None
         self._merged_cells.clear()   # 제자리 비우기 — 선언부 주석 참조
         self._staged.clear()         # 〃
         self._undo_stack.clear()     # 매트릭스가 사라지면 좌표가 무의미
@@ -582,6 +604,9 @@ class DiffView(QWidget):
         # 잡는다. 첫 비교/미리보기 로드와 동시에 돌리면 그 로드를 2배 가까이 늦춘다(실측).
         # → 색칠은 첫 결과가 화면에 뜬 뒤로 미룬다(_flush_sheet_diff). 색은 부가 정보라 무해.
         self.sheet_tabs.clear_changed()
+        self._sheet_counts.clear()
+        self._sheet_diff_token += 1      # 돌고 있던 판정은 옛 시트 목록 것이다
+        self._set_sheet_check("busy" if path_a and path_b and len(names) > 1 else "")
         self._pending_sheet_diff = (path_a, path_b, names)
 
     def _flush_sheet_diff(self):
@@ -630,8 +655,10 @@ class DiffView(QWidget):
         w = SheetDiffWorker(path_a, path_b, names)
         names = list(names)
         connect_read(self, w, lambda: self._sheet_diff_token == token,
-                     lambda changed: self._on_sheet_diff_done(changed, token, ctx, names))
+                     lambda changed: self._on_sheet_diff_done(changed, token, ctx, names),
+                     error=lambda _msg: self._set_sheet_check("failed"))
         self._sheet_diff_worker = w
+        self._set_sheet_check("busy")
         w.start(QThread.LowestPriority)
 
     def _on_sheet_diff_done(self, changed_names, token, ctx, names):
@@ -639,9 +666,11 @@ class DiffView(QWidget):
         if token != self._sheet_diff_token:
             return
         if ctx != (self.panel_a.get_path(), self.panel_b.get_path()):
+            self._set_sheet_check("failed")
             return
         idx = [i for i, n in enumerate(names) if n in changed_names]
         self.sheet_tabs.set_changed_indices(idx)
+        self._set_sheet_check("done")
 
     def _on_sheet_tab_changed(self, index: int):
         """시트 탭 클릭 — 선택 시트로 비교/미리보기를 재실행한다."""
@@ -661,6 +690,8 @@ class DiffView(QWidget):
         name = self._sheet_names[index]
         if name != self._current_sheet:
             self._stash_sheet()
+            if not self._count_holds():
+                self._drop_sheet_count(self._current_sheet)
         self._current_sheet = name
         path_a = self.panel_a.get_path()
         path_b = self.panel_b.get_path()
@@ -695,10 +726,12 @@ class DiffView(QWidget):
             self._post_save_carry = None
             if carry["staged"] or carry["merged"]:
                 carry.setdefault("key", (carry["ctx"][4], carry["ctx"][3]))
+                carry.setdefault("key_auto", self._key_auto)
                 self._sheet_carry[name] = carry
             return
         if not self._staged or not self._diff_matrix:
             return
+        self._keep_nav_pos()
         # 키는 지금 매트릭스를 만든 키다 — 키를 바꾸면 준비가 비므로(_recompute_diff) 준비가 있는
         # 동안 둘은 어긋나지 않는다.
         self._sheet_cache[name] = {
@@ -706,6 +739,7 @@ class DiffView(QWidget):
             "stats": getattr(self, "_compared_stats", None),
             "raw": (self._raw_data["a"], self._raw_data["b"]),
             "key": (self._key_row, self._key_col), "key_mem_name": self._key_mem_name,
+            "key_auto": self._key_auto,
             "excluded": set(self._excluded_cols), "raw_col_match": self._raw_col_match,
             "col_meta": self._diff_col_meta, "matrix": self._diff_matrix,
             "row_meta": self._diff_row_meta, "row_masks": self._row_masks,
@@ -714,7 +748,18 @@ class DiffView(QWidget):
             "undo": list(self._undo_stack),
             "display": (dict(self.panel_a._staged_display), dict(self.panel_b._staged_display)),
             "diff_only": self.diff_only_btn.isChecked(), "flags": dict(self._formula_flags),
+            "nav_pos": self._nav_pos,
         }
+
+    def _count_holds(self) -> bool:
+        """지금 시트를 떠났다가 다시 열어도 변경된 셀 수가 같은가(탭 툴팁).
+        읽거나 다시 비교하는 중이면 화면의 수는 옛 키 것이다. 준비가 있어 둔 시트는 그대로 되살아나고, 나머지는
+        기억해 둔 제외 열로 연다 — 키를 바꾸면 화면의 제외만 풀리고 기억은 남아 둘이 다를 수 있다."""
+        if not self._diff_matrix or self._shown_token != self._diff_token:
+            return False
+        return (self._current_sheet in self._sheet_cache
+                or (self._remembered_excluded_cols(len(self._diff_matrix[0])) or set())
+                == self._excluded_cols)
 
     def _restore_sheet(self, snap):
         """_stash_sheet 으로 둔 시트를 파일을 다시 읽지 않고 그대로 되살린다(3파일과 같다).
@@ -732,6 +777,7 @@ class DiffView(QWidget):
         self._key_row, self._key_col = snap["key"]
         self._key_ctx = (*self._memory_paths(), self._current_sheet)
         self._key_mem_name = snap["key_mem_name"]
+        self._key_auto = snap.get("key_auto", False)
         self._raw_col_match = snap["raw_col_match"]
         self._excluded_cols.clear()
         self._excluded_cols.update(snap["excluded"])
@@ -744,6 +790,7 @@ class DiffView(QWidget):
         self._diff_row_meta = snap["row_meta"]
         self._by_content, self._dropped = snap["by_content"], snap["dropped"]
         self._diff_col_meta = snap["col_meta"]
+        self._nav_pos = snap["nav_pos"]  # 매트릭스가 그대로라 자리도 그대로
         self.panel_a._row_meta = snap["row_meta"]
         self.panel_b._row_meta = snap["row_meta"]
         self._merged_cells.clear()       # 제자리 — 모델이 참조로 든다
@@ -970,6 +1017,7 @@ class DiffView(QWidget):
         self._row_masks = []
         self._diff_row_meta = []   # 미리보기 잠금 해제
         self._diff_col_meta = None
+        self._nav_pos = None
         self._excluded_cols.clear()
         self.panel_a.table.set_excluded_cols(self._excluded_cols)
         self.panel_b.table.set_excluded_cols(self._excluded_cols)
@@ -1004,11 +1052,13 @@ class DiffView(QWidget):
         # 이 파일에 기억해 둔 키가 있으면 먼저 적용한다 — 전역 키 하나로 모든 파일을 비교하면
         # 그 열이 키가 아닌 파일에서 대부분의 행이 키로 맞춰지지 않는다.
         self._apply_remembered_key()
+        mem_found = self._key_remembered
         carry = self._post_save_carry
         if (carry is not None and "key" in carry and ctx is not None
                 and tuple(carry["ctx"])[:3] == tuple(ctx)):
             # 저장 뒤 다시 여는 시트 — 그 준비·병합 표시를 잡은 키로 연다(되살릴 때 키가 같아야 한다).
             self._key_row, self._key_col = carry["key"]
+            self._key_auto = carry.get("key_auto", False)
             self._key_mem_name = ""
             for p in (self.panel_a, self.panel_b):
                 p.table.set_key_row(self._key_row)
@@ -1034,8 +1084,8 @@ class DiffView(QWidget):
             self.panel_b.table.set_key_row(0)
             self.status.showMessage("키 행이 시트 범위를 벗어나 1행으로 초기화되었습니다.")
         # 열 매칭은 **여기서 한 번만** 계산한다(키와 무관). 워커도 이 값을 받아 쓰므로
-        # 화면과 계산이 어긋날 여지가 없다.
-        self._raw_col_match = match_columns(a_data, b_data, self._key_row)
+        # 화면과 계산이 어긋날 여지가 없다. 기억한 키가 없으면 머리글 행도 여기서 찾는다.
+        self._raw_col_match = self._apply_auto_key(a_data, b_data, mem_found)
         # 기억해 둔 키를 이름으로 되찾는다 — 번호 기억(_apply_remembered_key)보다 우선.
         self._apply_remembered_key_name()
         # 기억해 둔 제외 열 복원 — **키가 확정된 뒤**여야 한다(키 열은 제외 불가라
@@ -1081,6 +1131,7 @@ class DiffView(QWidget):
         self._row_masks = row_masks   # 매트릭스와 같은 시점의 파생 상태 — 항상 함께 갱신
         self._diff_row_meta = row_meta
         self._diff_col_meta = col_meta
+        self._nav_pos = None             # 다시 비교하는 동안 옛 표에서 기억한 자리일 수 있다
         self._by_content, self._dropped = by_content or set(), dropped
         self.panel_a._row_meta = row_meta
         self.panel_b._row_meta = row_meta
@@ -1187,6 +1238,8 @@ class DiffView(QWidget):
         names = self._display_header_names(self._effective_col_meta())
         name = names[self._key_col] if 0 <= self._key_col < len(names) else ""
         single = len(self._sheet_names) <= 1
+        self._key_auto = False
+        self._key_chosen = (*self._memory_paths(), self._current_sheet)
         for path in self._memory_paths():
             save_sheet_key2(path, self._current_sheet, self._key_row, self._key_col, name)
             if single:
@@ -1208,10 +1261,13 @@ class DiffView(QWidget):
         self._key_mem_name = mem[2] if mem else ""
         here = (*self._memory_paths(), self._current_sheet)
         last, self._key_ctx = getattr(self, "_key_ctx", None), here
-        if mem is None and (last is None or last == here):
+        self._key_remembered = mem is not None
+        stale = self._key_auto and self._post_save_carry is None    # 저절로 찾은 키는 다시 찾는다
+        if mem is None and (last is None or last == here) and not stale:
             # 같은 시트를 다시 읽는 것(F5·저장 뒤 다시 비교)이면 지금 키 그대로 — 처음 읽는 것이면
             # 지금 키가 곧 전역 기본(생성 때 읽음)이다. 다른 시트·파일로 왔을 때만 기본으로 되돌린다.
             return False
+        self._key_auto = False
         row, col = (mem[0], mem[1]) if mem else load_key_prefs()
         if (row, col) == (self._key_row, self._key_col):
             return False
@@ -1220,6 +1276,29 @@ class DiffView(QWidget):
             p.table.set_key_row(row)
             p.table.set_key_col(col)
         return True
+
+    def _apply_auto_key(self, a_data, b_data, remembered: bool):
+        """기억하거나 고른 키가 없는 시트는 머리글 행을 찾아 키로 쓴다(header_row) → 그 키 행의 열 짝.
+
+        저장 뒤 다시 읽을 때는 키 행을 그대로 둔다 — 되살릴 준비 · 병합 표시가 그 키로 붙인 이름이다.
+        저장으로 열이 지워져 키 열의 화면 자리만 바뀌었으면 자리를 고친다."""
+        was_auto, self._key_auto = self._key_auto, False
+        if (remembered or self._key_chosen == self._key_ctx or load_key_prefs() != (0, 0)
+                or (not was_auto and (self._key_row, self._key_col) != (0, 0))):
+            return match_columns(a_data, b_data, self._key_row)
+        row, col, pairs = auto_key(a_data, b_data)
+        carry = self._post_save_carry
+        if carry is not None and tuple(carry["ctx"])[:3] == self._carry_ctx()[:3]:
+            if row != self._key_row:
+                self._key_auto = was_auto
+                return match_columns(a_data, b_data, self._key_row)
+            carry["ctx"] = (*tuple(carry["ctx"])[:3], col, row)
+        self._key_auto = (row, col) != (0, 0)
+        self._key_row, self._key_col = row, col
+        for p in (self.panel_a, self.panel_b):
+            p.table.set_key_row(row)
+            p.table.set_key_col(col)
+        return pairs
 
     def _key_anchor_label(self) -> str:
         """상태바에 쓸 키 위치 — 열을 맞춘 비교에서는 두 파일의 키 열 번호가 다르다.
@@ -1245,7 +1324,8 @@ class DiffView(QWidget):
         같이 쓴다. 내용으로 맞춘 짝은 틀릴 수 있고, 기억해 둔 제외 열이 되살아나면 변경 셀 수가 줄어 보인다."""
         by_content = (f"  | ⚠ 키가 중복되거나 비어 있는 행 {self._dropped}개는 내용 기준으로 비교함(확인 필요)"
                       if self._dropped else "")
-        return merge_notes.order_notes(extra, by_content, self._matched_cols_label(),
+        header = merge_notes.auto_header_note(self._key_row) if self._key_auto and self._key_row else ""
+        return merge_notes.order_notes(extra, by_content, header, self._matched_cols_label(),
                                        self._excluded_cols_label(), self._decode_notes_label(),
                                        self._uncached_label())
 
@@ -1268,7 +1348,8 @@ class DiffView(QWidget):
             if only_b:
                 parts.append(f"B에만 있는 열 {only_b}개")
             tail = " (" + ", ".join(parts) + ")"
-        return f"  | 열 이름 기준 비교{tail}"
+        how = "내용" if isinstance(cm, ContentPairs) else "이름"
+        return f"  | 열 {how} 기준 비교{tail}"
 
     def _decode_notes_label(self) -> str:
         """CSV · JSON 을 읽은 방법 안내(추정한 인코딩 · 손상된 바이트 · 서로 다른 표 항목) — 칸만 보아서는
@@ -1428,25 +1509,31 @@ class DiffView(QWidget):
           · 지금 화면에 없는 열 — 식별자를 못 찾거나 폭을 벗어나면 버린다.
           · 키 열 — 키는 제외할 수 없다(excludable_cols 와 같은 규칙).
         """
+        cols = self._remembered_excluded_cols(ncols)
+        if cols is None:
+            return False
+        self._excluded_cols.clear()
+        self._excluded_cols.update(cols)
+        for p in (self.panel_a, self.panel_b):
+            p.table.set_excluded_cols(self._excluded_cols)
+        return bool(cols)
+
+    def _remembered_excluded_cols(self, ncols: int = 0) -> set | None:
+        """이 시트에 기억된 제외 열의 화면 열 번호(_apply_remembered_excluded 의 규칙). 기억이 없으면 None."""
         meta = self._effective_col_meta()
         ids = self._display_col_ids(meta, ncols)
         where = {ident: c for c, ident in enumerate(ids)}
         width = len(meta) if meta else ncols
         remembered = self._sheet_excluded_memory()
         if remembered is None:              # [] 는 "전부 해제" 라는 선택이다
-            return False
+            return None
         if remembered and all(isinstance(x, int) for x in remembered):
             # 아주 옛 형식 — 화면 열 번호
             cols = [c for c in remembered if not width or c < width]
         else:
             idents = ((x, 0) if isinstance(x, str) else tuple(x) for x in remembered)
             cols = [where[i] for i in idents if i in where]
-        cols = staging.excludable_cols(cols, self._key_col, set())
-        self._excluded_cols.clear()
-        self._excluded_cols.update(cols)
-        for p in (self.panel_a, self.panel_b):
-            p.table.set_excluded_cols(self._excluded_cols)
-        return bool(cols)
+        return set(staging.excludable_cols(cols, self._key_col, set()))
 
     def _on_key_col_changed(self, col: int):
         if col == self._key_col:
@@ -1529,8 +1616,9 @@ class DiffView(QWidget):
     def _recompute_diff(self):
         self._merged_cells.clear()   # 제자리 비우기 — 선언부 주석 참조
         self._staged.clear()         # 〃
-        # 키가 바뀌면 같은 (r, c) 가 다른 셀을 뜻한다 — 취소 스택도 무효.
+        # 키가 바뀌면 같은 (r, c) 가 다른 셀을 뜻한다 — 취소 스택 · 이동 위치도 무효.
         self._undo_stack.clear()
+        self._nav_pos = None
         # 키 열이 바뀌면 동일 인덱스가 다른 의미가 될 수 있으므로 제외 상태도 리셋.
         self._excluded_cols.clear()
         self.panel_a.table.set_excluded_cols(self._excluded_cols)
@@ -1553,10 +1641,12 @@ class DiffView(QWidget):
     def _apply_diff_filter(self):
         # 숨김 행이 바뀌면 찾기 결과 목록도 달라진다 — 캐시를 버린다.
         self._invalidate_find_cache()
+        self._drop_stops()
         if not self._diff_matrix:
             self._update_minimap()
             self._refresh_freeze()
             return
+        self._note_sheet_count()
         # 목표 숨김 집합(desired)을 계산하고, 각 행의 '실제' 뷰 숨김 상태와 다를 때만
         # setRowHidden을 호출한다. 캐시(과거 _hidden_rows) 대신 isRowHidden으로 실제
         # 상태를 조회하므로, 모델 리셋이 숨김 상태를 초기화하는 플랫폼(실 Windows)에서도
@@ -1654,64 +1744,18 @@ class DiffView(QWidget):
         if self.next_diff_btn.isEnabled():
             self._goto_changed(+1)
 
-    def _iter_changed_cells(self):
-        """변경된 (r, c) 셀을 행 우선 순서로 yield. 숨겨진 행/제외 열은 제외."""
-        if not self._diff_matrix:
-            return
-        # 마스크로 '변경 없는 행'을 통째로 건너뛴 뒤, 켜진 비트만 훑는다.
-        masks = self._row_masks_checked()
-        keep = self._keep_mask()
-        is_hidden = self.panel_a.table.isRowHidden
-        for r in range(len(self._diff_matrix)):
-            m = masks[r] & keep
-            if not m or is_hidden(r):
-                continue
-            c = 0
-            while m:
-                if m & 1:
-                    yield (r, c)
-                m >>= 1
-                c += 1
+    def _nav_tables(self) -> tuple:
+        return (self.panel_a.table, self.panel_b.table)
 
-    def _current_anchor(self):
-        """현재 선택 셀(우선순위: panel_a → panel_b).
-        없으면 (0, -1) 반환 — A1부터 검사하기 위한 sentinel."""
-        for tbl in (self.panel_a.table, self.panel_b.table):
-            r, c = tbl._current_cell()
-            if r >= 0 and c >= 0:
-                return (r, c)
-        return (0, -1)
+    def _nav_data(self) -> tuple:
+        return (self._diff_matrix, self._row_masks_checked(), None, self._diff_row_meta or [],
+                self._diff_col_meta, (self._raw_data["a"], self._raw_data["b"]))
 
     def _goto_changed(self, direction: int):
         """direction=+1: 다음 변경 셀, -1: 이전 변경 셀."""
-        if not self._diff_matrix:
-            return
-        cells = list(self._iter_changed_cells())
-        if not cells:
-            self.status.showMessage("변경된 셀이 없습니다.")
-            return
-        anchor = self._current_anchor()
-        if direction > 0:
-            target = next((p for p in cells if p > anchor), None)
-            if target is None:
-                self.status.showMessage("마지막 변경 셀입니다.")
-                return
-        else:
-            target = next((p for p in reversed(cells) if p < anchor), None)
-            if target is None:
-                self.status.showMessage("첫 변경 셀입니다.")
-                return
-        r, c = target
-        # 양쪽 패널 동기 선택 + 화면 중앙으로 스크롤.
-        # 프로그램적 이동(변경점/찾기)은 주변 선택·수정자 상태와 무관하게 항상 깨끗한
-        # 단일 선택으로 착지해야 한다 → ClearAndSelect. setCurrentIndex는 호출 시점의
-        # 키보드 수정자에 따라 선택을 확장/토글해 이동 결과가 비결정적이 될 수 있다.
-        for tbl in (self.panel_a.table, self.panel_b.table):
-            tbl._move_current_cell(r, c)
-            if tbl.model().is_data_cell(r, c):
-                tbl.scrollTo(tbl.model().index(r, c), QAbstractItemView.PositionAtCenter)
-        # 이동 후 테이블에 키보드 포커스를 줘 방향키로 이어서 탐색 가능하게 한다
-        self.panel_a.table.setFocus()
+        if self._diff_matrix:
+            self._goto_stop(self._change_stops(), direction, "변경 셀", "변경",
+                            "변경된 셀이 없습니다.")
 
     def _focus_grid(self):
         """비교가 끝나면 키보드 포커스를 A 표로 넘긴다.
@@ -1744,7 +1788,7 @@ class DiffView(QWidget):
 
     def _iter_find_matches(self, match):
         """검색어와 일치하는 (r, c) 셀을 행 우선 순서로 yield.
-        diff 모드: 숨겨진 행/제외 열 제외, A/B 표시 텍스트 중 한쪽이라도 일치하면 매치.
+        diff 모드: 숨겨진 행/제외 열 제외(고정 행은 띠에 보이므로 포함), A/B 표시 텍스트 중 한쪽이라도 일치하면 매치.
         미리보기 모드(파일 1개만 로드)에서도 로드된 패널의 데이터를 검색한다.
 
         diff 모드는 _diff_matrix 튜플을 직접 읽는다(_iter_find_matches_diff) —
@@ -1776,10 +1820,10 @@ class DiffView(QWidget):
         dm = self._diff_matrix
         excl = self._excluded_cols
         staged = self._staged
-        is_hidden = self.panel_a.table.isRowHidden
+        hidden, frozen = self.panel_a.table.isRowHidden, self.panel_a.table.frozen_rows()
         cols = len(dm[0])
         for r in range(len(dm)):
-            if is_hidden(r):
+            if r >= frozen and hidden(r):
                 continue
             row = dm[r]
             for c in range(cols):
@@ -1849,15 +1893,7 @@ class DiffView(QWidget):
             if target is None:
                 target = cells[-1]
                 wrapped = "  | 끝에서부터 다시 검색함"
-        r, c = target
-        # 양쪽 패널 동기 선택 + 화면 중앙으로 스크롤.
-        # 프로그램적 이동(변경점/찾기)은 주변 선택·수정자 상태와 무관하게 항상 깨끗한
-        # 단일 선택으로 착지해야 한다 → ClearAndSelect. setCurrentIndex는 호출 시점의
-        # 키보드 수정자에 따라 선택을 확장/토글해 이동 결과가 비결정적이 될 수 있다.
-        for tbl in (self.panel_a.table, self.panel_b.table):
-            tbl._move_current_cell(r, c)
-            if tbl.model().is_data_cell(r, c):
-                tbl.scrollTo(tbl.model().index(r, c), QAbstractItemView.PositionAtCenter)
+        self._land_on(*target)
         idx = cells.index(target) + 1
         self.status.showMessage(f'찾기: "{term}" {idx}/{len(cells)}개 일치{wrapped}')
 
@@ -1968,10 +2004,11 @@ class DiffView(QWidget):
 
     def _notes_of(self, jobs) -> str:
         """이대로 저장하면 덮이는 수식·빈칸, 시트 끝에 붙는 새 행 — jobs = [(매트릭스, 행 메타, 열 메타,
-        준비, 수식 플래그)]. 방향마다 받는 파일이 달라 따로 세어 합친다. 플래그를 아직 못 읽은 파일의
-        수식은 세지 않는다(0 이라고 말하지도 않는다)."""
+        준비, 수식 플래그, 시트)]. 방향마다 받는 파일이 달라 따로 세어 합친다. 플래그를 아직 못 읽은 파일의
+        수식은 세지 않는다(0 이라고 말하지도 않는다). 배열 수식의 범위는 비교할 때 읽어 둔 것을 쓴다."""
         formulas, blanks, errors, tail = None, 0, 0, 0
-        for matrix, row_meta, col_meta, staged, flags in jobs:
+        lost, heads, rest = (), 0, 0
+        for matrix, row_meta, col_meta, staged, flags, sheet in jobs:
             dirs = set(staged.values())
             for side, direction in (("a", DIR_B2A), ("b", DIR_A2B)):
                 if direction not in dirs:
@@ -1984,14 +2021,18 @@ class DiffView(QWidget):
                 blanks += eff.blanks
                 errors += eff.errors
                 tail += merge_notes.misplaced_new_rows(row_meta, staged, layout)
+                arr = merge_notes.array_effects(matrix, row_meta, col_meta, staged, layout, array_ranges(
+                    self.panels[side].get_path(), sheet, scan=False))
+                lost, heads, rest = lost + arr.lost, heads + arr.heads, rest + arr.rest
         return " · ".join(t for t in (
             merge_notes.effects_text(merge_notes.Effects(formulas, blanks, errors)),
+            merge_notes.array_text(merge_notes.ArrayEffects(lost, heads, rest)),
             merge_notes.tail_rows_text(tail)) if t)
 
     def _show_staged(self, head: str, tail: str = ""):
         """준비 칸 수를 말하는 상태바 문구 — 지금 준비 전체가 덮는 것을 함께 적는다."""
         notes = self._notes_of([(self._diff_matrix, self._diff_row_meta, self._diff_col_meta,
-                                 self._staged, self._formula_flags)])
+                                 self._staged, self._formula_flags, self._current_sheet)])
         text = head + (f"  | ⚠ {notes}" if notes else "") + tail
         self._staged_msg = (head, tail, text)
         self.status.showMessage(text)
@@ -2275,8 +2316,7 @@ class DiffView(QWidget):
             # 비교 뒤 화면 밖에서 바뀐 파일(P4 sync·다른 사람 편집·폴더 병합)에 비교 때의 행 번호로
             # 쓰면 다른 행을 덮는다(검수 실측: ID 3 을 준비했는데 행이 밀려 ID 2 가 덮임). 3파일과 같은 가드.
             # 함께 쓸 다른 시트도 그 시트를 읽을 때의 상태와 같아야 한다.
-            self.status.showMessage("파일이 외부에서 변경되었습니다. 새로고침(F5)하세요.")
-            QMessageBox.warning(self, "저장 중단", _CHANGED_OUTSIDE + path)
+            save_guard.warn_changed_outside(self, path)
             return
         # 값을 가져올 쪽(소스)도 — 쓰기는 소스 파일을 비교 때의 행 번호로 다시 열어 값의 종류·서식을 가져온다.
         # 소스에 행이 끼면 다른 행의 종류가 붙어 숫자 30 이 글자 '30' 으로 조용히 저장되거나, 원인을 알 수 없는
@@ -2287,8 +2327,7 @@ class DiffView(QWidget):
         if self._changed_outside(src_side) or any(
                 snap["stats"] is not None and snap["stats"][1 - i_side] != src_stat
                 for _n, snap, _st in jobs):
-            self.status.showMessage("파일이 외부에서 변경되었습니다. 새로고침(F5)하세요.")
-            QMessageBox.warning(self, "저장 중단", _SRC_CHANGED_OUTSIDE + src_file)
+            save_guard.warn_changed_outside(self, src_file, source=True)
             return
 
         # 결과가 없는 수식은 빈 셀로 저장된다 — 쓰기 전에 묻는다(#REF! 를 묻고 다시 온 저장은 이미 물었다)
@@ -2322,9 +2361,9 @@ class DiffView(QWidget):
         # 저장 완료 창에 적을 숫자 — 끝난 뒤에는 화면 값이 이미 바뀌어 셀 수 없다
         self._saving_notes = self._notes_of(
             [(self._diff_matrix, self._diff_row_meta, self._diff_col_meta, staged_for_side,
-              self._formula_flags)]
-            + [(snap["matrix"], snap["row_meta"], snap["col_meta"], st, snap["flags"])
-               for _name, snap, st in jobs])
+              self._formula_flags, self._current_sheet)]
+            + [(snap["matrix"], snap["row_meta"], snap["col_meta"], st, snap["flags"], name)
+               for name, snap, st in jobs])
         self._set_buttons_enabled(False)
         self.status.showMessage("저장 중...", owner=self._save_owner)
         self.status.begin_busy(owner=self._save_owner)
@@ -2343,6 +2382,8 @@ class DiffView(QWidget):
             extra_jobs=[(list(snap["matrix"]), list(snap["row_meta"]), st, name, snap["col_meta"])
                         for name, snap, st in jobs],
             allow_ref_breaks=allow_ref_breaks,
+            # 위에서 비교 때와 같다고 확인한 상태 — 질문 창이 떠 있거나 쓰는 동안 바뀌면 워커가 멈춘다
+            expect={p: st for p, st in ((src_file, src_stat), (path, now_stat)) if p},
         )
         self._save_in_flight = True
         self._staged_merge_worker.ref_breaks.connect(self._on_ref_breaks)
@@ -2414,7 +2455,14 @@ class DiffView(QWidget):
         self._save_in_flight = False
         self._saving_jobs = []
         self._saving_rebase = []
-        self._on_error(msg, saving=True)
+        changed = getattr(self._staged_merge_worker, "changed_path", None)
+        if changed:
+            # 저장하는 동안 외부에서 바뀌었다 — 파일은 쓰지 않았고 준비는 그대로다
+            self.status.end_progress(owner=self._save_owner)
+            self._set_buttons_enabled(True)
+            save_guard.warn_changed_outside(self, changed, source=changed != self._saving_path)
+        else:
+            self._on_error(msg, saving=True)
         if getattr(self, "_compare_after_save", False) and not self._closing:
             self._run_compare()
 
@@ -2426,6 +2474,7 @@ class DiffView(QWidget):
     def _on_staged_saved(self, count: int):
         notes, self._saving_notes = self._saving_notes, ""
         done_msg = (f"셀 {count}개를 저장했습니다." + (f"\n{notes}" if notes else "")
+                    + save_guard.unmoved_note(self._staged_merge_worker)
                     + save_guard.recalc_note(self._staged_merge_worker))
         self._save_in_flight = False
         self.status.discard_progress(self._save_owner)
@@ -2519,7 +2568,9 @@ class DiffView(QWidget):
         rebase, self._saving_rebase = getattr(self, "_saving_rebase", []), []
         side = getattr(self, "_saving_side", "a")
         i_side = 0 if side == "a" else 1
-        now = _file_stat(path) if path else None
+        # 워커가 파일을 바꾼 직후에 뜬 상태 — 그 뒤에 외부에서 바뀐 것까지 앱이 쓴 것으로 보지 않는다
+        saved = getattr(self._staged_merge_worker, "saved_stats", None) or {}
+        now = (saved.get(path) or _file_stat(path)) if path else None
         for snap in rebase:
             stats = list(snap["stats"])
             stats[i_side] = now
@@ -2527,9 +2578,11 @@ class DiffView(QWidget):
         names = []
         for name, snap, saved in jobs:
             names.append(name)
+            self._sheet_counts.pop(name, None)       # 저장으로 바뀌었다 — 다시 열 때 센다
             if self._sheet_cache.get(name) is snap:
                 del self._sheet_cache[name]
                 self._sheet_carry[name] = _carry_from_snap(name, snap, saved)
+        self._sync_sheet_tips()
         note = f" (다른 시트 {len(names)}개 포함: {', '.join(names)})" if names else ""
         carried, self._saving_carried = getattr(self, "_saving_carried", []), []
         if carried:
@@ -2573,6 +2626,7 @@ class DiffView(QWidget):
 
         def ident(r, c):
             return None if names[r] is None else (names[r], _col_name(self._diff_col_meta, c))
+        self._keep_nav_pos()
         merged = {ident(r, c) for (r, c) in self._merged_cells}
         staged = [(ident(r, c), d) for (r, c), d in self._staged.items()]
         self._post_save_carry = {
@@ -2588,6 +2642,7 @@ class DiffView(QWidget):
             "merged": {i for i in merged if i is not None},
             "staged": [(i, d) for i, d in staged if i is not None],
             "lost": sum(1 for i, _d in staged if i is None),
+            "nav": _nav_idents(rows, self._diff_col_meta, self._nav_pos),
             "diff_only": self.diff_only_btn.isChecked(),
         }
         clear_values_cache()
@@ -2613,6 +2668,7 @@ class DiffView(QWidget):
             rc = where(ident)
             if rc is not None:
                 self._merged_cells.add(rc)
+        self._nav_pos = _find_nav_pos(carry.get("nav"), rows, cols)
         if "excluded" in carry:
             self._excluded_cols.clear()
             self._excluded_cols.update(cols[i] for i in carry["excluded"]
@@ -2637,6 +2693,8 @@ class DiffView(QWidget):
 
     def _on_error(self, msg: str, *, saving=False):
         self._post_save_carry = None   # 다시 읽기가 실패했다 — 다음 비교에 옛 결정을 걸지 않는다
+        if self._pending_sheet_diff and self._sheet_check == "busy":
+            self._set_sheet_check("failed")      # 첫 비교가 끝나야 시작하는 판정 — 아직 돌지 않았다
         self.status.end_progress(owner=self._save_owner if saving else self._read_owner)
         self._set_buttons_enabled(True)
         self.status.showMessage(f"오류: {msg}")
@@ -2735,8 +2793,11 @@ class DiffView(QWidget):
         """기존 populate가 선택을 조용히 초기화하던 동작 재현.
         _populating 플래그로 selectionChanged 핸들러(자동 편집 적용)를 차단한다.
         선택 범위뿐 아니라 현재 인덱스(포커스 셀 테두리)까지 지워 완전 초기화한다 —
-        병합 준비/저장/취소 후 해당 셀이 여전히 선택된 것처럼 보이던 문제 방지."""
-        for tbl in (self.panel_a.table, self.panel_b.table):
+        병합 준비/저장/취소 후 해당 셀이 여전히 선택된 것처럼 보이던 문제 방지.
+        서 있던 칸은 기억해 다음/이전 변경이 거기서 이어 간다."""
+        self._keep_nav_pos()
+        for p in (self.panel_a, self.panel_b):
+            tbl = p.table
             tbl._populating = True
             try:
                 tbl.clearSelection()
@@ -2745,6 +2806,7 @@ class DiffView(QWidget):
                     sm.clearCurrentIndex()
             finally:
                 tbl._populating = False
+            p._refresh_cell_edit_from_selection()     # 고른 셀이 없으면 셀값란도 비운다(3파일과 같다)
 
     def _on_columns_exclude_set(self, cols: list, exclude: bool):
         """헤더 우클릭 → cols 일괄 제외/해제.
@@ -2844,6 +2906,7 @@ class DiffView(QWidget):
         보기'가 잘못된 행을 숨기거나 상태바 변경 셀 수가 어긋난다.
         """
         masks = self._row_masks_checked()
+        self._drop_stops()
         self._diff_matrix[r][c] = cell
         bit = 1 << c
         if cell[0] != STATUS_SAME:

@@ -2,7 +2,7 @@
 """Save safety through the real save paths (design memo v4 section 7.2, step 6).
 
 Two-way: StagedMergeWorker.run. Three-way: write_merge3. On every failure: the target and
-any preexisting output are unchanged, verification ran before os.replace, the staging
+any preexisting output are unchanged, verification ran before the replace, the staging
 file (.tmp_merge / .em3_*) is gone, no .bak. N2 and N3 fault injection runs separately in
 modes 1 and strict (R3-02); strict refusal and a genuine ZIP read error are distinct
 branches. Each mode runs only where the fixture reaches the port (R3-06). Synthetic only.
@@ -275,9 +275,9 @@ def test_replace_failure_leaves_target_unchanged(mode, tmp_path, monkeypatch):
     a, b = _pair(tmp_path)
     before = _bytes(b)
 
-    def boom(src, dst):
+    def boom(src, dst, **kw):
         raise OSError("replace refused (test)")
-    monkeypatch.setattr(xw.os, "replace", boom)
+    monkeypatch.setattr(xw, "replace_file", boom)
     done, err = S.run_two_way(a, b)
     assert done == [] and len(err) == 1 and "replace refused" in err[0]
     assert _bytes(b) == before

@@ -490,6 +490,7 @@ def test_three_way_status_and_question(win, ask, tmp_path, side):
     _select(v.panel_b.table, [(1, 2), (3, 0)])
     v._stage_selected("l>b" if side == "left" else "r>b")
     v._save()
+    assert _wait(lambda: ask.of())                 # 수식 위치를 뒤에서 읽은 다음 묻는다
     q, = ask.of()
     assert "수식 2개" in q and "Data!C2 =B2*10" in q
     assert not v._saving_now()

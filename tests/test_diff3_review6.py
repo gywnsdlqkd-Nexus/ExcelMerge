@@ -140,6 +140,7 @@ def test_reordering_duplicate_key_groups_is_reported(win, tmp_path):
                       __import__("excelmerge.diff3_engine", fromlist=["x"]).auto_merge_plan(
                           view._matrix).items()}, undo=False)
     view._save()
+    _wait(lambda: any(q[0] == "question" for q in win.shown))     # 수식 위치를 뒤에서 읽은 다음 묻는다
     asked = [q for q in win.shown if q[0] == "question"]
     assert asked and "행 순서" in asked[0][2], asked
 

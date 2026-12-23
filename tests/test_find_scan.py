@@ -106,7 +106,7 @@ def _oracle(dv, match):
     cols = max(m.data_cols for m in models)
     out = []
     for r in range(rows):
-        if tbl_a.isRowHidden(r):
+        if tbl_a.isRowHidden(r) and r > dv._key_row:      # 고정 행은 띠에 보인다
             continue
         for c in range(cols):
             if c in dv._excluded_cols:

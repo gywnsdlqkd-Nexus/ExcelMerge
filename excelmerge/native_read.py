@@ -15,8 +15,8 @@ import logging
 import os
 
 from . import native
-from .loaders import (EXCEL_EXTS, list_sheet_names, python_cache_misses, same_uncached_formulas,
-                      watch_sheet_loads)
+from .loaders import (EXCEL_EXTS, has_escaped_results, list_sheet_names, python_cache_misses,
+                      same_uncached_formulas, watch_sheet_loads)
 
 log = logging.getLogger("excelmerge.native")
 
@@ -109,6 +109,8 @@ def content_equal(path_a, path_b, oracle, native_scope=None) -> bool:
             result = compare(name)
             if result is native.FALLBACK:
                 break
+            if not result and any(has_escaped_results(p, name) for p in (path_a, path_b)):
+                break
             if not result or not same_uncached_formulas(path_a, path_b, name):
                 return False
         else:
@@ -137,7 +139,7 @@ def changed_sheets(paths, names, scope, ref, sheet_changed):
     with _comparison([p or None for p in paths], names, scope, ref, whole_book=False) as compare:
         for name in names:
             result = compare(name)
-            if result is native.FALLBACK:
+            if result is native.FALLBACK or not result and any(has_escaped_results(p, name) for p in paths):
                 with python_cache_misses():
                     result = not sheet_changed(name)
             if not result or not same_formulas(name):

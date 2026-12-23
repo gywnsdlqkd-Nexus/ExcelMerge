@@ -69,6 +69,7 @@ class MainWindow(QMainWindow):
         # 확인해 확인 창 없이 교체했는데, 그 강제 업데이트가 불편하다는 피드백을 받았다.
         self._update_manifest = None     # 마지막 조회에서 알아낸 새 버전 정보
         self._update_available = None    # True=받을 게 있음 / False=최신 / None=모름
+        self._close_confirmed = False    # 닫아도 되는지 이미 물었다(업데이트 설치)
         self.update_btn = QPushButton("업데이트 확인")
         self.update_btn.setObjectName("update_btn")
         self.update_btn.setFont(ui_font(9))
@@ -478,9 +479,13 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         """앱 종료 시 모든 탭의 실행 중 워커를 정리한 뒤 닫는다(QThread 파괴 크래시 방지)."""
         views = [self.tabs.widget(i) for i in range(self.tabs.count())]
-        if not self._confirm_close(views, window=True):
+        if not self._close_confirmed and not self._confirm_close(views, window=True):
             event.ignore()             # 아니요 — 창을 닫지 않는다
             return
+        self._close_confirmed = False
+        timer = getattr(self, "_update_wait_timer", None)
+        if timer is not None:
+            timer.stop()               # 저장이 끝나길 기다리던 업데이트 설치는 하지 않는다
         # 한 탭의 저장 결과 대화상자가 다른 탭의 대기 신호를 처리할 수 있다.
         for w in views:
             if hasattr(w, "_closing"):
@@ -500,7 +505,19 @@ class MainWindow(QMainWindow):
                     pass
         super().closeEvent(event)
 
-    def _confirm_close(self, views, window: bool = False) -> bool:
+    def is_writing(self) -> bool:
+        """어느 탭이든 파일을 쓰는 중인가(저장 · 폴더 병합). 저장 질문에 적을 내용을 읽고 있는 3파일 저장도 센다 —
+        사용자는 이미 [저장]을 눌렀는데 저장하지 않고 설치할지 묻게 된다."""
+        return any(getattr(w, "_save_in_flight", False) or getattr(w, "_merging", False)
+                   or getattr(w, "_save_waiting", None) is not None
+                   for w in (self.tabs.widget(i) for i in range(self.tabs.count())))
+
+    def confirm_update(self) -> bool:
+        """업데이트를 설치하려면 앱을 닫아야 한다 — 창을 닫을 때와 같이 묻는다."""
+        return self._confirm_close([self.tabs.widget(i) for i in range(self.tabs.count())],
+                                   window=True, update=True)
+
+    def _confirm_close(self, views, window: bool = False, update: bool = False) -> bool:
         """저장하지 않은 병합 준비(시트를 옮겨 둔 것 포함)나 P4V 결과가 있으면 닫기 전에 묻는다.
         예전엔 Ctrl+W·✕·창 닫기가 묻지 않고 버렸다(검수 tabs_loading-01). 창을 닫을 땐 한 번만 묻는다."""
         cells = tabs = 0
@@ -527,9 +544,10 @@ class MainWindow(QMainWindow):
         if unmerged:
             lines.append(f"병합을 취소한 셀 {unmerged}개가 아직 파일에 저장되지 않았습니다. "
                          "저장된 파일에는 병합된 값이 유지됩니다.")
-        lines.append("저장하지 않고 닫으시겠습니까?")
+        lines.append("업데이트를 설치하면 프로그램이 다시 시작됩니다.\n저장하지 않고 설치하시겠습니까?" if update
+                     else "저장하지 않고 닫으시겠습니까?")
         return confirm.ask_discard(self, "\n".join(lines),
-                                   title="창 닫기" if window else "탭 닫기")
+                                   title="업데이트 설치" if update else "창 닫기" if window else "탭 닫기")
 
     def _update_tab_title(self, view: QWidget):
         # 탭 스트립의 라벨만 갱신 (타이틀바는 'ExcelMerge v<버전>'으로 고정).

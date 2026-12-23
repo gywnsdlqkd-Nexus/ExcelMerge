@@ -562,10 +562,11 @@ def _land_on_a_value(view, table):
     table.setFocus()
     _pump()
     before = None
-    for rc in view._iter_changed_cells():                    # Alt+Down 과 같은 순서·같은 거름
+    for rc in view._change_stops():                          # Alt+Down 이 멈추는 그 목록
         if has_value(rc):
             for t in (view.panel_a.table, view.panel_b.table):   # 다음 변경의 기준은 A → B 순
                 t.selectionModel().clear()
+            view._nav_pos = None
             if before is not None:
                 table._move_current_cell(*before)
             _pump()

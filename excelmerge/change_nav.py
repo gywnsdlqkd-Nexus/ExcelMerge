@@ -1,0 +1,222 @@
+"""변경 이동 — 2파일 · 3파일 화면이 함께 쓴다(다음/이전 변경 · 미해결 충돌 · 변경된 시트).
+
+정차할 곳(stops)의 목록 하나로 이동과 '변경 3/18' 표시를 함께 만든다 — 따로 세면 번호가 실제 정차와 어긋난다.
+"""
+import bisect
+
+from PyQt5.QtWidgets import QAbstractItemView
+
+NEXT_SHEET_KEY, PREV_SHEET_KEY = "Alt+PgDn", "Alt+PgUp"
+_SHEET_KEYS_TIP = (f"다음 변경 시트로 이동 ({NEXT_SHEET_KEY})\n"
+                   f"이전 변경 시트로 이동 ({PREV_SHEET_KEY})")
+_CHECKING = "다른 시트의 변경 여부를 확인하는 중입니다."
+
+
+def one_sided_cols(col_meta, raws, n_cols: int) -> int:
+    """어느 파일에는 없는 열의 마스크. 위치로 맞춘 비교(col_meta 없음)는 가장 좁은 파일의 폭 밖이 그 열이다."""
+    if col_meta:
+        return sum(1 << c for c, t in enumerate(col_meta[:n_cols]) if None in t)
+    widths = [max(map(len, d), default=0) for d in raws]
+    if not widths or not all(widths):
+        return 0                     # 빈 파일(시트) — 한쪽 행으로만 나온다
+    return sum(1 << c for c in range(min(widths), n_cols))
+
+
+def change_stops(masks, keep: int, row_meta, one_cols: int, table, conf_masks=None) -> list:
+    """변경 이동이 멈출 칸 [(행, 열)] — 행 우선 순서. table 에서 볼 수 있는 행만(고정 행 포함).
+
+      · 어느 파일에 없는 행(추가 · 삭제)은 한 번 — 그 행의 첫 변경 칸.
+      · 어느 파일에 없는 열도 한 번 — 그 열이 처음 나오는 칸(대개 머리글). 열 하나를 더했다고 모든 행에서
+        멈추면 다른 변경을 찾을 수 없다.
+      · 3파일의 충돌은 사람이 골라야 하므로 위의 둘과 상관없이 칸마다. 단 한쪽이 지운 행은 행째로만 고르므로 한 번.
+    """
+    out = []
+    hidden, frozen = table.isRowHidden, table.frozen_rows()
+    todo = one_cols & keep                       # 아직 멈추지 않은 한쪽 열
+    for r, m in enumerate(masks):
+        m &= keep
+        if not m or (r >= frozen and hidden(r)):
+            continue
+        conf = conf_masks[r] & keep if conf_masks else 0
+        meta = row_meta[r] if r < len(row_meta) else ()
+        if None in meta:
+            first = m & ~one_cols or m
+            m = first & -first
+            if len(meta) == 3 and meta[1] is None and None not in (meta[0], meta[2]):
+                m |= conf                        # 양쪽이 같은 키로 만든 새 행 — 다르게 쓴 칸은 하나씩 고른다
+        else:
+            new = m & todo
+            todo &= ~new
+            m = (m & ~one_cols) | new | (conf & m)
+        while m:
+            low = m & -m
+            out.append((r, low.bit_length() - 1))
+            m ^= low
+    return out
+
+
+def step(stops: list, anchor: tuple, direction: int):
+    """anchor 다음(+1) · 이전(-1) 정차의 번호. 더 없으면 None."""
+    i = (bisect.bisect_right(stops, anchor) if direction > 0
+         else bisect.bisect_left(stops, anchor) - 1)
+    return i if 0 <= i < len(stops) else None
+
+
+class ChangeNav:
+    """DiffView · Diff3View 에 섞는 이동 기능. 뷰는 _nav_tables() 와 _nav_data() 를 준다."""
+
+    def _init_nav(self):
+        self._nav_pos = None             # 선택을 지울 때 서 있던 칸 — 준비 · 취소 · 저장 뒤 여기서 이어 간다
+        self._stops = None               # 정차 목록 캐시 (열쇠, 마스크 ref, 목록) — _change_stops
+        self._conf_cells = None          # 충돌 칸 캐시(〃) — _open_conflicts
+        self._sheet_check = ""           # 시트 변경 판정: "" 하지 않음 · "busy" · "done" · "failed"
+        self._sheet_counts: dict = {}    # 이번에 비교해 본 시트 → 변경된 셀 수(상태바와 같은 값)
+
+    # ── 정차 목록 ─────────────────────────────────────────────────────────────
+
+    def _nav_key(self) -> tuple:
+        return (self._key_row, tuple(sorted(self._excluded_cols)))
+
+    def _change_stops(self) -> list:
+        matrix, masks, conf, row_meta, col_meta, raws = self._nav_data()
+        if not matrix:
+            return []
+        key, hit = self._nav_key(), self._stops
+        if hit is None or hit[0] != key or hit[1] is not masks:
+            stops = change_stops(masks, self._keep_mask(), row_meta,
+                                 one_sided_cols(col_meta, raws, len(matrix[0])),
+                                 self._nav_tables()[0], conf)
+            hit = self._stops = (key, masks, stops)
+        return hit[2]
+
+    def _open_conflicts(self) -> list:
+        """아직 고르지 않은 충돌 칸(3파일). 칸 목록은 한 번 만들고 결정은 물을 때마다 뺀다 — 결정은 여러 곳에서
+        바뀌므로 캐시하면 낡는다(10만 칸에 약 10 ms)."""
+        _m, _masks, conf, *_rest = self._nav_data()
+        key, hit = self._nav_key(), self._conf_cells
+        if hit is None or hit[0] != key or hit[1] is not conf:
+            cells = change_stops(conf, self._keep_mask(), (), 0, self._nav_tables()[0])
+            hit = self._conf_cells = (key, conf, cells)
+        done = (self._staged, self._merged)
+        return [x for x in hit[2] if x not in done[0] and x not in done[1]] if any(done) else hit[2]
+
+    def _drop_stops(self):
+        """매트릭스 · 필터 · 제외 열이 바뀌었다 — 다음에 이동할 때 다시 만든다."""
+        self._stops = self._conf_cells = None
+
+    # ── 지금 위치 ─────────────────────────────────────────────────────────────
+
+    def _current_anchor(self) -> tuple:
+        """이동(변경 · 충돌 · 찾기)의 출발 칸 — 현재 셀, 없으면 선택을 지울 때 서 있던 칸, 그것도 없으면
+        A1 부터 보라는 (0, -1).
+
+        선택은 패널끼리 맞추지만 현재 셀은 누른 패널만 바뀐다 — 선택 안에 있는 현재 셀이 사용자가 있는 곳이다.
+        여러 칸을 골랐으면 다른 패널의 옛 현재 셀도 선택 안에 들 수 있으므로 포커스가 있는 표를 먼저 본다."""
+        cells, here = [], self.focusWidget()
+        for t in sorted(self._nav_tables(), key=lambda t: t is not here):
+            idx = t.currentIndex()
+            if idx.isValid():
+                if t.selectionModel().isSelected(idx):
+                    return (idx.row(), idx.column())
+                cells.append((idx.row(), idx.column()))
+        return cells[0] if cells else (self._nav_pos or (0, -1))
+
+    def _keep_nav_pos(self):
+        """선택을 지우기 직전에 부른다 — 서 있던 칸을 기억한다."""
+        pos = self._current_anchor()
+        self._nav_pos = pos if pos != (0, -1) else None
+
+    def _land_on(self, r: int, c: int):
+        """모든 패널을 같은 칸으로 옮기고 화면 가운데로 스크롤한다.
+
+        프로그램적 이동(변경점/찾기)은 주변 선택·수정자 상태와 무관하게 항상 깨끗한 단일 선택으로 착지해야
+        한다 → _move_current_cell(ClearAndSelect). setCurrentIndex 는 눌린 수정자에 따라 선택을 확장/토글한다.
+        고정 행(머리글)은 늘 보이므로 세로로는 스크롤하지 않고, 화면 밖의 열만 가로로 맞춘다."""
+        for t in self._nav_tables():
+            t._move_current_cell(r, c)
+            if not t.model().is_data_cell(r, c):
+                continue
+            if t.isRowHidden(r):
+                t.scroll_column_into_view(c)
+            else:
+                t.scrollTo(t.model().index(r, c), QAbstractItemView.PositionAtCenter)
+
+    def _goto_stop(self, stops: list, direction: int, what: str, label: str, none_text: str):
+        tail = "" if label != "변경" else self._more_sheets_note()
+        if not stops:
+            self.status.showMessage(none_text + tail)
+            return
+        i = step(stops, self._current_anchor(), direction)
+        if i is None:
+            self.status.showMessage(f"마지막 {what}입니다.{tail}" if direction > 0 else f"첫 {what}입니다.")
+            return
+        self._land_on(*stops[i])
+        # 이동 후 표에 키보드 포커스를 줘 방향키로 이어서 탐색할 수 있게 한다
+        self._nav_tables()[0].setFocus()
+        last = tail if i == len(stops) - 1 else ""
+        self.status.showMessage(f"{label} {i + 1}/{len(stops)}{last}")
+
+    # ── 시트 ──────────────────────────────────────────────────────────────────
+
+    def _next_changed_sheet(self, direction: int):
+        """지금 시트 다음(+1) · 이전(-1)의 변경된 시트 번호. 없으면 None.
+        비교해 보니 변경된 셀이 남지 않은 시트(병합했거나 그 열을 제외함)는 건너뛴다."""
+        here = self._sheet_names.index(self._current_sheet) if self._current_sheet in self._sheet_names else -1
+        found = [i for i in self.sheet_tabs.changed_indices()
+                 if self._sheet_counts.get(self._sheet_names[i]) != 0
+                 and (i > here if direction > 0 else i < here)]
+        if not found:
+            return None
+        return min(found) if direction > 0 else max(found)
+
+    def _more_sheets_note(self) -> str:
+        """시트의 마지막 변경에 섰을 때 붙일 말 — 다음에 볼 시트와 가는 키."""
+        if self._sheet_check == "busy":
+            return f"  | {_CHECKING}"
+        i = self._next_changed_sheet(+1) if self._sheet_check == "done" else None
+        return "" if i is None else f"  | 다음 변경 시트: {self._sheet_names[i]} ({NEXT_SHEET_KEY})"
+
+    def _goto_changed_sheet(self, direction: int):
+        if self._sheet_check == "busy":
+            self.status.showMessage(f"{_CHECKING} 잠시 후 다시 시도하세요.")
+        elif self._sheet_check == "failed":
+            self.status.showMessage("다른 시트의 변경 여부를 확인하지 못했습니다. 새로고침(F5)하세요.")
+        else:
+            i = self._next_changed_sheet(direction) if self._sheet_check == "done" else None
+            if i is None:
+                self.status.showMessage(f"{'다음' if direction > 0 else '이전'} 변경 시트가 없습니다.")
+            else:
+                self.sheet_tabs.setCurrentIndex(i)
+
+    def _set_sheet_check(self, state: str):
+        self._sheet_check = state
+        self._sync_sheet_tips()
+
+    def _note_sheet_count(self):
+        """지금 시트의 변경된 셀 수를 탭 툴팁에 — 상태바와 같은 함수로 센다."""
+        name = self._current_sheet
+        if name in self._sheet_names:
+            self._sheet_counts[name] = self._count_changed()
+            self._sync_sheet_tips([self._sheet_names.index(name)])
+
+    def _drop_sheet_count(self, name):
+        """떠난 시트를 다시 열면 다르게 비교된다 — 옛 수를 적거나 그 수로 시트를 건너뛰지 않는다."""
+        if self._sheet_counts.pop(name, None) is not None and name in self._sheet_names:
+            self._sync_sheet_tips([self._sheet_names.index(name)])
+
+    def _sync_sheet_tips(self, indices=None):
+        """탭 툴팁 — 변경된 셀 수와 시트 이동 단축키.
+
+        시트 판정은 '다른가' 만 안다. 정확한 수는 그 시트의 키 · 열 맞춤 · 제외 열로 비교해야 나오므로(시트마다
+        다시 읽고 비교 — 시트 30개에서 판정의 두 배 가까이 걸린다) 열어 본 시트만 적는다. 탭 글자에는 붙이지
+        않는다: 열 때마다 탭 폭이 달라져 누르려던 탭이 밀린다."""
+        changed = self.sheet_tabs.changed_indices()
+        for i in range(self.sheet_tabs.count()) if indices is None else indices:
+            n = self._sheet_counts.get(self._sheet_names[i])
+            if n is not None:
+                head = f"변경된 셀: {n}개\n"
+            elif i in changed:
+                head = "변경된 시트입니다. 시트를 열면 변경된 셀 수를 표시합니다.\n"
+            else:
+                head = ""
+            self.sheet_tabs.setTabToolTip(i, head + _SHEET_KEYS_TIP)

@@ -1,8 +1,10 @@
 """시트 XML 에서 값 읽기 도구가 알려 주지 않는 칸만 찾는다(Qt · 파일 접근 없음).
 
 · error_cells       : 오류 칸(t="e")의 글자 — calamine 은 빈 글자로 준다.
+· escaped_results   : 글자 결과(t="str") 가운데 _x000D_ 처럼 적힌 것의 실제 글자 — 두 도구 모두 적힌 그대로 준다.
 · uncached_formulas : 계산 결과가 저장되지 않은 수식(<f> 만 있고 <v> 가 비어 있음) — 보고서 생성 도구가 쓴 파일에
                       흔하다. 값 읽기로는 빈 셀과 구분되지 않는다. 결과가 빈 글자인 수식(t="str")은 넣지 않는다.
+· array_ranges      : 여러 칸을 채우는 배열 수식의 범위. 첫 칸에만 <f> 가 있어 나머지는 일반 값처럼 보인다.
 
 큰 시트에서도 싸야 한다(비교마다 돈다). 칸을 모두 풀지 않고 해당 칸의 자리만 찾아 앞뒤를 읽는다. 셀에 좌표(r)가
 없는 등 그 방법으로 확신할 수 없는 시트만 XML 로 다시 읽는다. 좌표는 모두 0부터 센다.
@@ -17,7 +19,10 @@ _REF = re.compile(rb"""\sr\s*=\s*["']([A-Za-z]{1,3})(\d+)["']""")
 _IS_STR = re.compile(rb"""\st\s*=\s*["']str["']""")
 _SHARED = re.compile(rb"""\st\s*=\s*["']shared["']""")
 _SI = re.compile(rb"""\ssi\s*=\s*["'](\d+)["']""")
+_ARRAY = re.compile(rb"""\st\s*=\s*["'](?:array|dataTable)["']""")
+_SPAN = re.compile(rb"""\sref\s*=\s*["']([A-Za-z]{1,3})(\d+):([A-Za-z]{1,3})(\d+)["']""")
 _V = re.compile(rb"<(?:[A-Za-z_][\w.-]*:)?v(?:\s[^<>]*)?>([^<]*)<")
+_ESCAPED = re.compile(r"_x00([0-9A-Fa-f]{2})_")
 _SHEET_DATA = re.compile(rb"<((?:[A-Za-z_][\w.-]*:)?)sheetData[\s>/]")
 
 
@@ -74,6 +79,47 @@ def _scan_errors(data) -> list:
     return out
 
 
+def has_escape(text: str) -> bool:
+    return "_x00" in text and _ESCAPED.search(text) is not None
+
+
+def unescape(text: str) -> str:
+    """_x000D_ 꼴로 적힌 글자를 실제 글자로 — 보통 글자 칸을 읽는 도구(calamine)와 같은 범위 _x00HH_ 만 푼다. Excel 은
+    제어 문자와 '_' 만 이렇게 적는다. 더 풀면 다른 도구가 적은 'item_x1234_y' 가 칸 종류에 따라 다르게 읽힌다."""
+    return _ESCAPED.sub(lambda m: chr(int(m.group(1), 16)), text)
+
+
+def escaped_results(data: bytes) -> list:
+    """글자 결과(t="str")에 _x00HH_ 가 든 칸 [(행, 열, 실제 글자)]. Excel 은 수식 결과의 CR 등을 이렇게 적는다."""
+    try:
+        return _scan_escaped(data)
+    except _Irregular:
+        return [(r, c, unescape(v)) for r, c, el in _cells(data)
+                if el.get("t") == "str" and has_escape(v := _child(el, "v"))]
+
+
+def _scan_escaped(data) -> list:
+    out = []
+    at = data.find(b"_x00")
+    while at >= 0:
+        start, end = data.rfind(b"<", 0, at), data.find(b"<", at)
+        v = _V.match(data, start) if start >= 0 else None
+        if v is None:
+            if data.startswith(b"<!", start):
+                raise _Irregular                    # CDATA · 주석
+        else:
+            prefix = data[start + 1:data.index(b"v", start)]
+            c_at = data.rfind(b"<" + prefix + b"c", 0, start)      # 없는 글자를 찾으면 매번 시트 처음까지 훑는다
+            tag = _TAG_C.match(data, c_at) if c_at >= 0 else None
+            if tag is None:
+                raise _Irregular
+            text = _text(v.group(1).replace(b"\r\n", b"\n").replace(b"\r", b"\n"))
+            if _IS_STR.search(tag.group(1)) and has_escape(text):
+                out.append((*_pos(tag.group(1)), unescape(text)))
+        at = data.find(b"_x00", end) if end >= 0 else -1
+    return out
+
+
 @functools.lru_cache(maxsize=8)
 def _blank_formula_res(p: bytes) -> tuple:
     """(닫는 </f>, 홑 <f/>) 뒤에 값 없이 칸이 끝나는 자리. p = 이름공간 접두."""
@@ -127,6 +173,23 @@ def _scan_uncached(data, p, begin, end) -> dict:
         for pos, si in followers.items():
             body, r, c = masters.get(si, ("", *pos))
             out[pos] = (body, pos[0] - r, pos[1] - c)
+    return out
+
+
+def array_ranges(data: bytes) -> list:
+    """여러 칸을 채우는 배열 수식 [(첫 행, 첫 열, 끝 행, 끝 열)] — 예전 배열 수식 · 동적 배열 · 데이터 표(TABLE).
+
+    Excel 은 파일을 열 때 이 범위를 첫 칸의 수식으로 다시 채운다. 한 칸짜리는 보통 수식과 같아 넣지 않는다."""
+    if b"array" not in data and b"dataTable" not in data:
+        return []
+    out = []
+    for m in _TAG_F.finditer(data):
+        at = _SPAN.search(m.group(1)) if _ARRAY.search(m.group(1)) else None
+        if at is not None:
+            c1, c2 = sorted((_col(at.group(1)), _col(at.group(3))))
+            r1, r2 = sorted((int(at.group(2)) - 1, int(at.group(4)) - 1))
+            if (r1, c1) != (r2, c2):
+                out.append((r1, c1, r2, c2))
     return out
 
 

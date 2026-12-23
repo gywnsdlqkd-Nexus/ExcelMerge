@@ -504,6 +504,7 @@ def test_p4v_unmerge_same_cell_on_two_sheets_counts_both(win, tmp_path, discard_
     view = win.open_merge3(l, b, r, res)
     assert _wait(lambda: _compared3(view))
     _goto3(view, "S2")
+    assert _wait(lambda: view._unvisited_changed_sheets() is not None)   # 시트 판정이 끝나야 저장이 시작된다
     view._save()
     assert _wait(lambda: not view._saving_now())
     assert _vals(res, "S2")[1] == ["1", "L", "x"]
