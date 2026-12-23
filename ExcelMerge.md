@@ -171,6 +171,8 @@ main_window·folder_compare·folder_view·workers·cell_scan·xlsx_writer·value
     자리를 정할 수 없으면(빈 열 · 늘 같은 값인 열 옆) 위치 그대로 둔다.
 - **틀 고정(엑셀식, 항상 켜짐)** — 앵커까지의 행/열(0..키행 상단, 0..키열 좌측)을 스크롤해도 고정 표시.
   본체가 고정 행/열을 숨겨 스크롤 영역만 렌더(가림 없음), 좌상단 corner 뷰가 고정 눈금('2'/'B')을 정확히 표시.
+  고정 행이 많아 본문이 다섯 행도 남지 않으면 위쪽 행(제목 줄)부터 접는다(창을 키우면 다시 보인다) — 예전엔 창이
+  낮으면 고정 띠를 감춘 채 자리만 비워 표가 빈 화면이었다.
   구현: `FreezeController`(widgets.py) + `ExcelTableView.updateGeometries()` 여백 예약 + `ScrollPerItem`(정렬용).
 - 셀 색 — 🟢신규(값 있는 쪽 패널만 초록, 반대쪽 해치) / 🟡변경 / 🟠준비 / 🔵병합(저장 후에도 유지).
 - "변경점만 보기"(Ctrl+D, 기본 ON), 새로고침(F5), 이전/다음 변경(Alt+Up/Down).

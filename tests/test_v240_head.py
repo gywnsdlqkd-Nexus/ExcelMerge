@@ -203,6 +203,10 @@ def win(qapp, monkeypatch):
     qapp.processEvents()
 
 
+def _edit_last():
+    return ORDERS[:-1] + [[*ORDERS[-1][:-1], "1"]]
+
+
 def _msg(view):
     return view.status.currentMessage()
 
@@ -311,6 +315,26 @@ def test_the_header_is_looked_for_again_when_the_file_changes(win, tmp_path):
         _xlsx(p, S=ORDERS)
     _reload(view)
     assert view._key_row == 0 and "머리글:" not in _msg(view)
+
+
+@pytest.mark.parametrize("notes, height", [(0, 400), (14, 400), (14, 640), (14, 1000)])
+def test_the_table_is_visible_below_many_title_lines(win, tmp_path, notes, height):
+    """고정 행(제목 줄 ~ 머리글)이 창보다 크면 표가 빈 화면이었다 — 위쪽 제목 줄부터 접는다."""
+    above = [["Survey"]] + [[f"Note {i}"] for i in range(notes)] + [[]]
+    win.resize(1200, height)
+    view = _open(win, _xlsx(tmp_path / "a.xlsx", S=above + ORDERS), _xlsx(tmp_path / "b.xlsx", S=above + _edit_last()))
+    kr = len(above)
+    assert view._key_row == kr
+    view.diff_only_btn.setChecked(False)
+    _wait(lambda: False, 0.3)
+    t = view.panel_a.table
+    fc = t._freeze
+    assert fc.top.isVisible() and t.viewport().height() >= 44
+    y = fc.top.rowViewportPosition(kr)
+    assert 0 <= y and y + fc.top.rowHeight(kr) <= fc.top.viewport().height()       # 머리글이 다 보인다
+    assert fc.corner.rowViewportPosition(kr) - fc.corner.rowViewportPosition(kr - 1) == fc.corner.rowHeight(kr - 1)
+    if height == 1000:
+        assert fc.top.rowAt(0) == 0                                                # 자리가 있으면 모두 보인다
 
 
 def test_csv_reports_are_matched_too(win, tmp_path):

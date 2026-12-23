@@ -618,6 +618,7 @@ class FreezeController(QObject):
         self._n_cols = 1          # 고정 열 수 = key_col + 1 (key_col<0 → 0)
         self._fw = 0              # 고정 열 폭합(refresh에서 캡처 — 본체 숨김과 무관하게 안정)
         self._fh = 0              # 고정 행 높이합
+        self._first_row = 0       # 띠에 보이는 첫 고정 행(낮은 창에서는 위쪽 행을 접는다 — frozen_px)
         self._active = False
         # left 오버레이의 행 숨김이 본체와 일치하는지. False 면 다음 미러를 전 행으로
         # 돌린다(델타 미러의 전제 조건). 모델 리셋/freeze 해제로 무너진다.
@@ -851,6 +852,21 @@ class FreezeController(QObject):
 
     def frozen_px(self) -> tuple:
         # 본체가 고정 행/열을 숨기면 폭·높이가 0이 되므로, refresh에서 캡처한 값을 쓴다.
+        # 고정 행이 많아 본문이 다섯 행도 남지 않으면 위쪽 행(제목 줄)부터 접어 키 행과 본문을 보인다.
+        host, fh, self._first_row = self.host, self._fh, 0
+        head = host.horizontalHeader()
+        room = (host.height() - 2 * host.frameWidth() - self._MIN_BODY_H
+                - (head.natural_size() if isinstance(head, _BandHeaderView) else head.sizeHint()).height())
+        sizes, default = getattr(host, "_user_row_heights", {}), host.verticalHeader().defaultSectionSize()
+        want = room - max(0, 5 * default - self._MIN_BODY_H)
+        if fh > want and self._n_rows > 1:
+            first = 0
+            while fh > want and first < self._n_rows - 1:
+                fh -= sizes.get(first, default)
+                first += 1
+            if 0 < fh <= room:
+                self._first_row = first
+                return self._fw, fh
         return self._fw, self._fh
 
     # ── 외부 API ─────────────────────────────────────────────────────────────
@@ -1008,11 +1024,11 @@ class FreezeController(QObject):
         if not self._alive():
             return
         self._sync_top_h()
-        self.top.verticalScrollBar().setValue(0)
+        self.top.verticalScrollBar().setValue(self._first_row)
         self._sync_left_v()
         self.left.horizontalScrollBar().setValue(0)
         self.corner.horizontalScrollBar().setValue(0)
-        self.corner.verticalScrollBar().setValue(0)
+        self.corner.verticalScrollBar().setValue(self._first_row)
 
     def _sync_top_h(self):
         """상단(고정 행) 오버레이의 가로 위치를 본체와 픽셀 단위로 정렬한다.
@@ -1101,6 +1117,9 @@ class FreezeController(QObject):
         self.corner.setVisible(True)
         self.top.setGeometry(fr + hdrW + fw, fr + hdrH, max(0, body_w - vbar_w), fh)
         self.top.setVisible(True)
+        for v in (self.corner, self.top):
+            if v.verticalScrollBar().value() != self._first_row:
+                v.verticalScrollBar().setValue(self._first_row)
         if self._n_cols > 0:
             self.left.setGeometry(fr + hdrW, fr + hdrH + fh, fw, max(0, body_h - hbar_h))
             self.left.setVisible(True)
