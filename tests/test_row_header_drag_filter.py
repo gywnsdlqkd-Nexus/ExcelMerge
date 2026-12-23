@@ -47,7 +47,7 @@ def view(qapp):
         a = [["ID", "V", "W"]] + [[str(i), "a%d" % i, "p"] for i in range(30)]
         b = [row[:] for row in a]
         b[3][1] = "CH"          # 변경 행 1개만 → 나머지는 필터 ON 에서 숨김
-        dv._on_loaded(a, b); _wait(win)
+        dv._on_loaded(a, b); _wait(dv)
         qapp.processEvents()
         yield dv
     finally:

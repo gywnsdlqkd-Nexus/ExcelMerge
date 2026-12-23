@@ -48,7 +48,7 @@ def dv(qapp):
             [[str(i), "a%d" % i, "p", "q"] for i in range(15)]
         b = [row[:] for row in a]
         b[5][2] = "CH"
-        view._on_loaded(a, b); _wait(win)
+        view._on_loaded(a, b); _wait(view)
         qapp.processEvents(); view._freeze["a"].refresh(); qapp.processEvents()
         yield view
     finally:

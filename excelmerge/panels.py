@@ -50,7 +50,7 @@ class FilePanel(QWidget):
         self.title_label = title
         header.addWidget(title)
         # 쓰기 속성이 꺼진 파일(체크아웃 전) 표시 — 저장을 눌러 봐야 알던 것을 미리 보인다.
-        self.read_only_label = QLabel("읽기 전용")
+        self.read_only_label = QLabel("읽기 전용", self)
         self.read_only_label.setObjectName("read_only_label")
         self.read_only_label.setFont(ui_font(9, bold=True))
         self.read_only_label.setStyleSheet(
@@ -62,7 +62,8 @@ class FilePanel(QWidget):
         self.read_only_label.setVisible(False)
         header.addWidget(self.read_only_label)
         self._want_drop_hint = drop_hint
-        self._drop_hint = QLabel("  Excel, CSV, JSON, uasset 파일 또는 폴더를 끌어다 놓으세요")
+        # 부모를 먼저 준다 — 부모 없이 setVisible(True) 하면 탭을 열 때마다 이 글이 별도 창으로 잠깐 떴다
+        self._drop_hint = QLabel("  Excel, CSV, JSON, uasset 파일 또는 폴더를 끌어다 놓으세요", self)
         self._drop_hint.setStyleSheet("color: #888; font-size: 9pt;")
         self._drop_hint.setFont(ui_font(9))
         header.addWidget(self._drop_hint)
