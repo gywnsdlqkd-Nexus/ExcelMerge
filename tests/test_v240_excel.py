@@ -12,7 +12,7 @@ import openpyxl
 import pytest
 from lxml import etree
 
-from excelmerge import row_shift
+from excelmerge import cell_scan, folder_compare, loaders, row_shift
 from excelmerge.xlsx_writer import RefBreaksError, _write_patches_to_file
 from tests.test_v240_book import NS, _array, _edit, _merge2, _merge3, _part, _rows, _table, _xlsx, fresh  # noqa: F401
 
@@ -46,6 +46,51 @@ def test_text_is_escaped_like_excel(tmp_path, text, stored):
     got = {c.get("r"): c.findtext("m:is/m:t", namespaces=NS) for c in root.iter(f"{{{NS['m']}}}c")}
     assert got["B2"] == got["B7"] == stored
     assert _rows(out)[1][1] == _rows(out)[6][1] == text
+
+
+# Excel 이 적는 수식 결과 — ="a"&CHAR(13)&CHAR(10)&"b" 와 ="_x0041_"
+RESULTS = {"a_x000D_\nb": "a\r\nb", "_x005F_x0041_": "_x0041_", "x_x000B_y": "x\x0by"}
+
+
+def _results_book(path):
+    src = _xlsx(path, [["Code", "Name"]] + [[f"K{i}", "x"] for i in range(3)])
+    for r, v in enumerate(RESULTS, 2):
+        cell = re.search(rf'<c r="B{r}".*?</c>', _part(src, SHEET).decode()).group(0)
+        _edit(src, {SHEET: (cell, f'<c r="B{r}" t="str"><f>_xlfn.CONCAT(D{r})</f><v>{v}</v></c>')})
+    return src
+
+
+@pytest.mark.parametrize("native", [True, False])
+def test_control_characters_in_a_formula_result(tmp_path, native):
+    a = _results_book(tmp_path / "a.xlsx")
+    b = _xlsx(tmp_path / "b.xlsx", [["Code", "Name"]] + [[f"K{i}", "old"] for i in range(3)])
+
+    def values(path):
+        if native:
+            return loaders.load_values_any(path, sheet_name="Data")
+        with loaders.python_only_reads():
+            return loaders.load_values_any(path, sheet_name="Data")
+    assert [r[1] for r in values(a)[1:]] == list(RESULTS.values())
+    assert _merge2(a, b)[0][0] == "done"                    # '_x000D_' 라는 글자가 저장되지 않는다
+    root = etree.fromstring(_part(b, SHEET))
+    got = {c.get("r"): c.findtext("m:is/m:t", namespaces=NS) for c in root.iter(f"{{{NS['m']}}}c")}
+    assert [got[f"B{r}"] for r in (2, 3, 4)] == list(RESULTS)
+    assert values(a) == values(b)
+    assert folder_compare.content_equal(a, b)
+
+
+@pytest.mark.parametrize("cell", [
+    '<c t="str" r="B2"><v>a_x000D_b</v></c>',
+    "<c r='B2' t='str'><f>1</f><v xml:space='preserve'>a_x000D_b</v></c>",
+    '<c r="B2" t="str"><v><![CDATA[a_x000D_b]]></v></c>',
+])
+def test_escaped_results_are_found(cell):
+    xml = f'<worksheet xmlns="{NS["m"]}"><sheetData><row r="2"><c r="A2" t="inlineStr"><is><t>_x000D_</t></is></c>' \
+          f'{cell}<c r="C2" t="str"><f>_xlfn.X(1)</f><v>icon_x1</v></c></row></sheetData></worksheet>'
+    assert cell_scan.escaped_results(xml.encode()) == [(1, 1, "a\rb")]
+    if "CDATA" not in cell:
+        xml = re.sub(r"<(/?)(?=\w)", r"<\1x:", xml.replace("xmlns=", "xmlns:x="))
+        assert cell_scan.escaped_results(xml.encode()) == [(1, 1, "a\rb")]
 
 
 def test_header_text_that_looks_escaped(tmp_path):
@@ -97,6 +142,14 @@ def test_new_rows_are_not_hidden_by_a_merged_cell(tmp_path, merge, delete, row, 
     assert ws.cell(want, 2).value == "new"
     if row[0]:
         assert ws.cell(want, 1).value == "K9"
+
+
+@pytest.mark.parametrize("merge", ["A6:A1048576", "D1:E1048576"])
+def test_a_column_merged_to_the_last_row_does_not_stop_a_save(tmp_path, merge):
+    src = _edit(_xlsx(tmp_path / "b.xlsx", ROWS), {
+        SHEET: ("</sheetData>", f'</sheetData><mergeCells count="1"><mergeCell ref="{merge}"/></mergeCells>')})
+    out = _save(src, tmp_path, insert_rows=_new(["K9", "new", None, None, "memo"]))
+    assert _rows(out)[6][1] == "new"
 
 
 # 수식 범위 E2:E9 의 끝 결과는 빈 글자라 마지막 값은 6행이다

@@ -1,6 +1,7 @@
 """시트 XML 에서 값 읽기 도구가 알려 주지 않는 칸만 찾는다(Qt · 파일 접근 없음).
 
 · error_cells       : 오류 칸(t="e")의 글자 — calamine 은 빈 글자로 준다.
+· escaped_results   : 글자 결과(t="str") 가운데 _x000D_ 처럼 적힌 것의 실제 글자 — 두 도구 모두 적힌 그대로 준다.
 · uncached_formulas : 계산 결과가 저장되지 않은 수식(<f> 만 있고 <v> 가 비어 있음) — 보고서 생성 도구가 쓴 파일에
                       흔하다. 값 읽기로는 빈 셀과 구분되지 않는다. 결과가 빈 글자인 수식(t="str")은 넣지 않는다.
 · array_ranges      : 여러 칸을 채우는 배열 수식의 범위. 첫 칸에만 <f> 가 있어 나머지는 일반 값처럼 보인다.
@@ -21,6 +22,7 @@ _SI = re.compile(rb"""\ssi\s*=\s*["'](\d+)["']""")
 _ARRAY = re.compile(rb"""\st\s*=\s*["'](?:array|dataTable)["']""")
 _SPAN = re.compile(rb"""\sref\s*=\s*["']([A-Za-z]{1,3})(\d+):([A-Za-z]{1,3})(\d+)["']""")
 _V = re.compile(rb"<(?:[A-Za-z_][\w.-]*:)?v(?:\s[^<>]*)?>([^<]*)<")
+_ESCAPED = re.compile(r"_x([0-9A-Fa-f]{4})_")
 _SHEET_DATA = re.compile(rb"<((?:[A-Za-z_][\w.-]*:)?)sheetData[\s>/]")
 
 
@@ -74,6 +76,49 @@ def _scan_errors(data) -> list:
                 elif b"<!" in data[tag.end():end]:
                     raise _Irregular
             at = data.find(quoted, at + 3)
+    return out
+
+
+def has_escape(text: str) -> bool:
+    return "_x" in text and _ESCAPED.search(text) is not None
+
+
+def unescape(text: str) -> str:
+    """_x000D_ 꼴로 적힌 글자를 실제 글자로. 짝이 있어야 하는 글자(서로게이트)는 값 읽기 도구처럼 그대로 둔다."""
+    def one(m):
+        code = int(m.group(1), 16)
+        return m.group(0) if 0xD800 <= code <= 0xDFFF else chr(code)
+    return _ESCAPED.sub(one, text)
+
+
+def escaped_results(data: bytes) -> list:
+    """글자 결과(t="str")에 _xHHHH_ 가 든 칸 [(행, 열, 실제 글자)]. Excel 은 수식 결과의 CR 등을 이렇게 적는다."""
+    try:
+        return _scan_escaped(data)
+    except _Irregular:
+        return [(r, c, unescape(v)) for r, c, el in _cells(data)
+                if el.get("t") == "str" and has_escape(v := _child(el, "v"))]
+
+
+def _scan_escaped(data) -> list:
+    out = []
+    at = data.find(b"_x")
+    while at >= 0:
+        start, end = data.rfind(b"<", 0, at), data.find(b"<", at)
+        v = _V.match(data, start) if start >= 0 else None
+        if v is None:
+            if data.startswith(b"<!", start):
+                raise _Irregular                    # CDATA · 주석
+        else:
+            prefix = data[start + 1:data.index(b"v", start)]
+            c_at = max(data.rfind(b"<" + prefix + b"c" + gap, 0, start) for gap in (b" ", b"\t", b"\r", b"\n"))
+            tag = _TAG_C.match(data, c_at) if c_at >= 0 else None
+            if tag is None:
+                raise _Irregular
+            text = _text(v.group(1).replace(b"\r\n", b"\n").replace(b"\r", b"\n"))
+            if _IS_STR.search(tag.group(1)) and has_escape(text):
+                out.append((*_pos(tag.group(1)), unescape(text)))
+        at = data.find(b"_x", end) if end >= 0 else -1
     return out
 
 
