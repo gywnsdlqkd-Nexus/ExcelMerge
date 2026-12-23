@@ -1,0 +1,164 @@
+# -*- coding: utf-8 -*-
+"""v240 의 새 기능을 함께 쓸 때 — 자동 머리글 · 변경 이동 · 저장 질문 · 외부 변경 · 업데이트. 합성 데이터만 쓴다."""
+import copy
+import os
+import re
+import threading
+import time
+import zipfile
+
+import openpyxl
+import pytest
+from PyQt5.QtCore import QItemSelection, QItemSelectionModel, Qt
+from PyQt5.QtGui import QKeySequence
+from PyQt5.QtTest import QTest
+from PyQt5.QtWidgets import QApplication, QMessageBox, QShortcut
+
+from excelmerge.constants import DIR_A2B
+from excelmerge.loaders import clear_values_cache, load_values_any
+from excelmerge.main_window import MainWindow
+
+
+def _wait(pred, sec=20):
+    end = time.time() + sec
+    while time.time() < end:
+        QApplication.processEvents()
+        if pred():
+            return True
+        time.sleep(0.005)
+    return bool(pred())
+
+
+def _book(path, sheets, formulas=None):
+    """formulas = {(시트 번호, 셀): 수식} — 저장된 계산 결과는 그 칸의 값이다."""
+    wb = openpyxl.Workbook()
+    wb.remove(wb.active)
+    for name, rows in (sheets if isinstance(sheets, dict) else {"Sheet": sheets}).items():
+        ws = wb.create_sheet(name)
+        for r in rows:
+            ws.append(r)
+    wb.save(str(path))
+    if formulas:
+        with zipfile.ZipFile(path) as z:
+            parts = {n: z.read(n) for n in z.namelist()}
+        for (i, ref), f in formulas.items():
+            n = f"xl/worksheets/sheet{i}.xml"
+            parts[n] = re.sub(rf'(<c r="{ref}"[^>]*>)'.encode(), rf"\1<f>{f}</f>".encode(), parts[n], count=1)
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+            for n, d in parts.items():
+                z.writestr(n, d)
+    return str(path)
+
+
+def _values(path, sheet="Sheet"):
+    clear_values_cache()
+    return load_values_any(str(path), None, sheet)
+
+
+class _Ask:
+    """질문 창의 답(yes)과 뜬 창의 기록. during 을 두면 창이 떠 있는 동안 한 번 부른다."""
+
+    def __init__(self):
+        self.yes, self.log, self.during = True, [], None
+
+    def show(self, _p, title, text, *_a, **_k):
+        self.log.append((title, text))
+        call, self.during = self.during, None
+        if call:
+            call()
+        return QMessageBox.Yes if self.yes else QMessageBox.No
+
+    def titles(self):
+        return [t for t, _x in self.log]
+
+
+@pytest.fixture
+def ask(monkeypatch):
+    a = _Ask()
+    for kind in ("question", "information", "warning", "critical"):
+        monkeypatch.setattr(QMessageBox, kind, staticmethod(a.show))
+    return a
+
+
+@pytest.fixture
+def win(qapp, ask):
+    w = MainWindow()
+    w.resize(1100, 700)
+    w.show()
+    yield w
+    ask.yes, ask.during = True, None
+    w.close()
+    w.deleteLater()
+    qapp.processEvents()
+
+
+@pytest.fixture
+def held(monkeypatch):
+    """3파일의 수식 위치 읽기를 시험이 풀어 줄 때까지 붙든다."""
+    from excelmerge import diff3_workers
+    gate, real = threading.Event(), diff3_workers.load_formula_flags_any
+    monkeypatch.setattr(diff3_workers, "load_formula_flags_any", lambda *a: (gate.wait(20), real(*a))[1])
+    yield gate
+    gate.set()
+
+
+def _msg(v):
+    return v.status.currentMessage()
+
+
+def _key(v, seq):
+    hit, = [s for s in v.findChildren(QShortcut) if s.parent() is v and s.key() == QKeySequence(seq)]
+    hit.activated.emit()
+    QApplication.processEvents()
+    return _msg(v)
+
+
+def _pick(table, cells):
+    sel = QItemSelection()
+    for r, c in cells:
+        i = table.model().index(r, c)
+        sel.select(i, i)
+    table._move_current_cell(*cells[-1])
+    table.selectionModel().select(sel, QItemSelectionModel.ClearAndSelect)
+
+
+ORDERS = [["Order", "Customer", "Qty", "Amount"]] + [[f"o{i}", f"C{i}", i, i * 10] for i in range(1, 13)]
+
+
+# ── 접힌 제목 줄로 이동 ──────────────────────────────────────────────────────
+
+def _band_rows(v):
+    """패널마다 고정 띠에 실제로 보이는 행."""
+    out = []
+    for fc in v._freeze.values():
+        view = fc.corner
+        out.append([r for r in range(fc._n_rows)
+                    if view.visualRect(view.model().index(r, 0)).intersects(view.viewport().rect())])
+    return out
+
+
+@pytest.mark.parametrize("files", [2, 3])
+def test_a_change_in_a_folded_title_row_is_shown(win, tmp_path, files):
+    """낮은 창에서는 제목 줄이 접힌다 — 변경 이동 · 찾기가 그 줄에 서도 화면에는 아무 표시가 없었다."""
+    a = [[f"Note {i}"] for i in range(12)] + ORDERS
+    b = copy.deepcopy(a)
+    b[1][0], b[5][0], b[12][2], b[20][3] = "Note 1b", "Note 5b", "Count", 5
+    win.resize(1100, 460)
+    pa, pb = _book(tmp_path / "a.xlsx", a), _book(tmp_path / "b.xlsx", b)
+    v = win.open_file_compare(pa, pb) if files == 2 else win.open_merge3(pb, pa, pa, "")
+    assert _wait(lambda: _msg(v).startswith("비교 완료"))
+    folded = _band_rows(v)
+    assert all(12 in rows and 5 not in rows for rows in folded), folded
+    for r in (1, 5):
+        _key(v, "Alt+Down")
+        assert all(r in rows for rows in _band_rows(v)), _band_rows(v)
+    v._stage_selected(DIR_A2B if files == 2 else "l>b")
+    assert all(5 in rows for rows in _band_rows(v)), "준비한 색이 보여야 한다"
+    for r in (12, 20):                                       # 머리글 · 본문으로 가면 머리글이 다시 보인다
+        _key(v, "Alt+Down")
+        assert _band_rows(v) == folded
+    v.find_edit.setText("Note 3")
+    v._goto_find(+1)
+    assert all(3 in rows for rows in _band_rows(v))
+    QTest.keyClick(v._nav_tables()[0], Qt.Key_Down, Qt.ControlModifier)
+    assert _band_rows(v) == folded, "한 패널에서 방향키로 나가도 두 패널이 함께 돌아온다"

@@ -624,6 +624,7 @@ class FreezeController(QObject):
         self._fw = 0              # 고정 열 폭합(refresh에서 캡처 — 본체 숨김과 무관하게 안정)
         self._fh = 0              # 고정 행 높이합
         self._first_row = 0       # 띠에 보이는 첫 고정 행(낮은 창에서는 위쪽 행을 접는다 — frozen_px)
+        self._shown_row = None    # 접힌 행 중 지금 고른 행 — 고른 동안 띠를 그 행까지 올린다(_on_selection)
         self._active = False
         # left 오버레이의 행 숨김이 본체와 일치하는지. False 면 다음 미러를 전 행으로
         # 돌린다(델타 미러의 전제 조건). 모델 리셋/freeze 해제로 무너진다.
@@ -650,6 +651,7 @@ class FreezeController(QObject):
         # 다르다 — 본체와 left 가 서로 다른 상태에서 출발할 수 있으므로 델타 미러를
         # 금지하고 다음 1회를 전 행 스캔으로 돌린다. (모델 객체는 교체되지 않는다.)
         host.model().modelReset.connect(self._on_model_reset)
+        host.selectionModel().selectionChanged.connect(self._on_selection)
         # corner(고정 눈금) 헤더 우클릭 → 키 열/행 설정·해제 메뉴.
         # ★ 반드시 popup()(비모달)로 띄운다. 자식 오버레이 헤더 이벤트 처리 중 모달 메뉴(exec_ 중첩
         #   이벤트루프)를 쓰면 Qt 상태가 깨져 access violation(Windows fatal exception)이 난다.
@@ -835,6 +837,7 @@ class FreezeController(QObject):
 
     def _on_model_reset(self):
         self._rows_synced = False
+        self._shown_row = None
 
     def _alive(self) -> bool:
         """teardown 중(헬퍼 C++ 객체 삭제됨) 시그널이 도착해도 크래시하지 않도록 가드.
@@ -872,7 +875,7 @@ class FreezeController(QObject):
                 fh -= sizes.get(first, default)
                 first += 1
             if 0 < fh <= room:
-                self._first_row = first
+                self._first_row = first if self._shown_row is None else min(first, self._shown_row)
                 return self._fw, fh
         return self._fw, self._fh
 
@@ -1138,6 +1141,19 @@ class FreezeController(QObject):
         self._sync_scroll()
 
     # ── 시그널 핸들러 (teardown 가드 필수) ───────────────────────────────────
+    def _on_selection(self, *_):
+        """접어 둔 고정 행을 고르면(변경 이동 · 찾기 · 방향키) 띠를 그 행까지 올려 보이고, 다른 곳을 고르면 되돌린다.
+        선택은 패널끼리 맞추므로 두 띠가 함께 움직인다. 선택을 지우기만 했으면(병합 준비) 그 행의 색이 보이게 둔다."""
+        if not self._alive() or not self._active or (not self._first_row and self._shown_row is None):
+            return
+        sel = self.host.selectionModel().selection()
+        if not len(sel):
+            return
+        inside = all(rng.bottom() < self._n_rows for rng in sel)
+        self._shown_row = min(rng.top() for rng in sel) if inside else None
+        self.frozen_px()
+        self._sync_scroll()
+
     def _on_h_scroll(self, value):
         if self._alive() and self._active:
             self._sync_top_h()
