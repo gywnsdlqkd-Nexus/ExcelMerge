@@ -19,9 +19,10 @@ from PyQt5.QtCore import Qt, pyqtSignal, QThread, pyqtSlot
 from PyQt5.QtGui import QIcon, QKeySequence
 from .colref import get_column_letter
 
-from .diff_engine import (column_tags, count_changed_masked, keep_mask, match_columns,
+from .diff_engine import (ContentPairs, column_tags, count_changed_masked, keep_mask, match_columns,
                           match_key, name_text, usable_col_meta,
                           row_change_masks)
+from .header_row import auto_key
 from .loaders import (
     SAVABLE_EXTS, array_ranges, list_sheet_names, clear_values_cache, json_section_note, text_decode_note,
     uncached_formulas, with_extra_keys,
@@ -173,6 +174,7 @@ def _carry_from_snap(name, snap, saved: dict) -> dict:
     return {
         "ctx": (pa, pb, name, kc, kr),
         "key": (kr, kc),
+        "key_auto": snap.get("key_auto", False),
         "keep": keep,
         "excluded": {_col_name(cm, c) for c in snap["excluded"]},
         "merged": {i for i in merged if i is not None},
@@ -261,6 +263,9 @@ class DiffView(QWidget):
         # 처음 본 순간에 정해 둔다(시트를 옮기면 마지막 시트 기억이 바뀌어 기억이 따라 번진다).
         self._legacy_targets: dict = {}
         self._key_mem_name = ""                 # 이 시트 키 기억의 헤더 이름(_apply_remembered_key)
+        # 지금 키 행은 제목 줄 아래에서 저절로 찾은 것인가(_apply_auto_key) — 기억하지 않고 읽을 때마다 다시 찾는다.
+        self._key_auto = False
+        self._key_chosen = None                 # 사용자가 키를 고른 (파일들, 시트) — 기억을 못 남겨도 그 선택이 먼저다
         # 병합 준비가 있는 시트를 떠날 때 그 상태 그대로(3파일 _sheet_cache 와 같다). 예전엔 시트를
         # 옮기면 준비가 조용히 사라졌다(검수 sheets-01). 저장은 이 시트들의 준비도 함께 쓴다.
         self._sheet_cache: dict = {}
@@ -695,6 +700,7 @@ class DiffView(QWidget):
             self._post_save_carry = None
             if carry["staged"] or carry["merged"]:
                 carry.setdefault("key", (carry["ctx"][4], carry["ctx"][3]))
+                carry.setdefault("key_auto", self._key_auto)
                 self._sheet_carry[name] = carry
             return
         if not self._staged or not self._diff_matrix:
@@ -706,6 +712,7 @@ class DiffView(QWidget):
             "stats": getattr(self, "_compared_stats", None),
             "raw": (self._raw_data["a"], self._raw_data["b"]),
             "key": (self._key_row, self._key_col), "key_mem_name": self._key_mem_name,
+            "key_auto": self._key_auto,
             "excluded": set(self._excluded_cols), "raw_col_match": self._raw_col_match,
             "col_meta": self._diff_col_meta, "matrix": self._diff_matrix,
             "row_meta": self._diff_row_meta, "row_masks": self._row_masks,
@@ -732,6 +739,7 @@ class DiffView(QWidget):
         self._key_row, self._key_col = snap["key"]
         self._key_ctx = (*self._memory_paths(), self._current_sheet)
         self._key_mem_name = snap["key_mem_name"]
+        self._key_auto = snap.get("key_auto", False)
         self._raw_col_match = snap["raw_col_match"]
         self._excluded_cols.clear()
         self._excluded_cols.update(snap["excluded"])
@@ -1004,11 +1012,13 @@ class DiffView(QWidget):
         # 이 파일에 기억해 둔 키가 있으면 먼저 적용한다 — 전역 키 하나로 모든 파일을 비교하면
         # 그 열이 키가 아닌 파일에서 대부분의 행이 키로 맞춰지지 않는다.
         self._apply_remembered_key()
+        mem_found = self._key_remembered
         carry = self._post_save_carry
         if (carry is not None and "key" in carry and ctx is not None
                 and tuple(carry["ctx"])[:3] == tuple(ctx)):
             # 저장 뒤 다시 여는 시트 — 그 준비·병합 표시를 잡은 키로 연다(되살릴 때 키가 같아야 한다).
             self._key_row, self._key_col = carry["key"]
+            self._key_auto = carry.get("key_auto", False)
             self._key_mem_name = ""
             for p in (self.panel_a, self.panel_b):
                 p.table.set_key_row(self._key_row)
@@ -1034,8 +1044,8 @@ class DiffView(QWidget):
             self.panel_b.table.set_key_row(0)
             self.status.showMessage("키 행이 시트 범위를 벗어나 1행으로 초기화되었습니다.")
         # 열 매칭은 **여기서 한 번만** 계산한다(키와 무관). 워커도 이 값을 받아 쓰므로
-        # 화면과 계산이 어긋날 여지가 없다.
-        self._raw_col_match = match_columns(a_data, b_data, self._key_row)
+        # 화면과 계산이 어긋날 여지가 없다. 기억한 키가 없으면 머리글 행도 여기서 찾는다.
+        self._raw_col_match = self._apply_auto_key(a_data, b_data, mem_found)
         # 기억해 둔 키를 이름으로 되찾는다 — 번호 기억(_apply_remembered_key)보다 우선.
         self._apply_remembered_key_name()
         # 기억해 둔 제외 열 복원 — **키가 확정된 뒤**여야 한다(키 열은 제외 불가라
@@ -1187,6 +1197,8 @@ class DiffView(QWidget):
         names = self._display_header_names(self._effective_col_meta())
         name = names[self._key_col] if 0 <= self._key_col < len(names) else ""
         single = len(self._sheet_names) <= 1
+        self._key_auto = False
+        self._key_chosen = (*self._memory_paths(), self._current_sheet)
         for path in self._memory_paths():
             save_sheet_key2(path, self._current_sheet, self._key_row, self._key_col, name)
             if single:
@@ -1208,10 +1220,13 @@ class DiffView(QWidget):
         self._key_mem_name = mem[2] if mem else ""
         here = (*self._memory_paths(), self._current_sheet)
         last, self._key_ctx = getattr(self, "_key_ctx", None), here
-        if mem is None and (last is None or last == here):
+        self._key_remembered = mem is not None
+        stale = self._key_auto and self._post_save_carry is None    # 저절로 찾은 키는 다시 찾는다
+        if mem is None and (last is None or last == here) and not stale:
             # 같은 시트를 다시 읽는 것(F5·저장 뒤 다시 비교)이면 지금 키 그대로 — 처음 읽는 것이면
             # 지금 키가 곧 전역 기본(생성 때 읽음)이다. 다른 시트·파일로 왔을 때만 기본으로 되돌린다.
             return False
+        self._key_auto = False
         row, col = (mem[0], mem[1]) if mem else load_key_prefs()
         if (row, col) == (self._key_row, self._key_col):
             return False
@@ -1220,6 +1235,29 @@ class DiffView(QWidget):
             p.table.set_key_row(row)
             p.table.set_key_col(col)
         return True
+
+    def _apply_auto_key(self, a_data, b_data, remembered: bool):
+        """기억하거나 고른 키가 없는 시트는 머리글 행을 찾아 키로 쓴다(header_row) → 그 키 행의 열 짝.
+
+        저장 뒤 다시 읽을 때는 키 행을 그대로 둔다 — 되살릴 준비 · 병합 표시가 그 키로 붙인 이름이다.
+        저장으로 열이 지워져 키 열의 화면 자리만 바뀌었으면 자리를 고친다."""
+        was_auto, self._key_auto = self._key_auto, False
+        if (remembered or self._key_chosen == self._key_ctx or load_key_prefs() != (0, 0)
+                or (not was_auto and (self._key_row, self._key_col) != (0, 0))):
+            return match_columns(a_data, b_data, self._key_row)
+        row, col, pairs = auto_key(a_data, b_data)
+        carry = self._post_save_carry
+        if carry is not None and tuple(carry["ctx"])[:3] == self._carry_ctx()[:3]:
+            if row != self._key_row:
+                self._key_auto = was_auto
+                return match_columns(a_data, b_data, self._key_row)
+            carry["ctx"] = (*tuple(carry["ctx"])[:3], col, row)
+        self._key_auto = (row, col) != (0, 0)
+        self._key_row, self._key_col = row, col
+        for p in (self.panel_a, self.panel_b):
+            p.table.set_key_row(row)
+            p.table.set_key_col(col)
+        return pairs
 
     def _key_anchor_label(self) -> str:
         """상태바에 쓸 키 위치 — 열을 맞춘 비교에서는 두 파일의 키 열 번호가 다르다.
@@ -1245,7 +1283,8 @@ class DiffView(QWidget):
         같이 쓴다. 내용으로 맞춘 짝은 틀릴 수 있고, 기억해 둔 제외 열이 되살아나면 변경 셀 수가 줄어 보인다."""
         by_content = (f"  | ⚠ 키가 중복되거나 비어 있는 행 {self._dropped}개는 내용 기준으로 비교함(확인 필요)"
                       if self._dropped else "")
-        return merge_notes.order_notes(extra, by_content, self._matched_cols_label(),
+        header = merge_notes.auto_header_note(self._key_row) if self._key_auto and self._key_row else ""
+        return merge_notes.order_notes(extra, by_content, header, self._matched_cols_label(),
                                        self._excluded_cols_label(), self._decode_notes_label(),
                                        self._uncached_label())
 
@@ -1268,7 +1307,8 @@ class DiffView(QWidget):
             if only_b:
                 parts.append(f"B에만 있는 열 {only_b}개")
             tail = " (" + ", ".join(parts) + ")"
-        return f"  | 열 이름 기준 비교{tail}"
+        how = "내용" if isinstance(cm, ContentPairs) else "이름"
+        return f"  | 열 {how} 기준 비교{tail}"
 
     def _decode_notes_label(self) -> str:
         """CSV · JSON 을 읽은 방법 안내(추정한 인코딩 · 손상된 바이트 · 서로 다른 표 항목) — 칸만 보아서는

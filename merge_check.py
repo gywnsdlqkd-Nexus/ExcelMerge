@@ -48,8 +48,9 @@ os.environ["APPDATA"] = _APPDATA_TMP
 atexit.register(lambda: shutil.rmtree(_APPDATA_TMP, ignore_errors=True))
 
 from excelmerge.constants import DIR_A2B                       # noqa: E402
-from excelmerge.diff_engine import (compute_diff, match_columns,  # noqa: E402
+from excelmerge.diff_engine import (compute_diff,  # noqa: E402
                                     usable_col_meta)
+from excelmerge.header_row import auto_key                   # noqa: E402
 from excelmerge.loaders import clear_values_cache, load_values_any  # noqa: E402
 from excelmerge.merge_build import build_side_patches           # noqa: E402
 from excelmerge.staging import stageable_cells                  # noqa: E402
@@ -85,8 +86,9 @@ def merge_one(name, a_dir, b_dir, out_dir):
         os.remove(dst)
         return None
 
-    col_meta = usable_col_meta(match_columns(a, b, 0), 0)
-    matrix, row_meta = compute_diff(a, b, key_col=0, key_row=0, col_meta=col_meta)
+    key_row, key_col, pairs = auto_key(a, b)          # 화면과 같은 머리글 행 판정
+    col_meta = usable_col_meta(pairs, key_col)
+    matrix, row_meta = compute_diff(a, b, key_col=key_col, key_row=key_row, col_meta=col_meta)
     cells = stageable_cells(matrix, [(r, c) for r in range(len(matrix))
                                      for c in range(len(matrix[r]))])
     staged = {rc: DIR_A2B for rc in cells}
