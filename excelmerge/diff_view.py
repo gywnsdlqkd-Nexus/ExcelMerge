@@ -762,7 +762,8 @@ class DiffView(QWidget):
         self.status.showMessage(
             f"비교 완료: {rows}행 × {cols}열 | 변경된 셀: {self._count_changed()}개"
             f"{self._matched_cols_label()}{self._excluded_cols_label()}"
-            f"  | 병합 준비 셀 {len(self._staged)}개 유지됨{self._uncached_label()}")
+            f"  | 병합 준비 셀 {len(self._staged)}개 유지됨"
+            f"{self._decode_notes_label()}{self._uncached_label()}")
         self._flush_sheet_diff()
         self._focus_grid()
 
@@ -1051,10 +1052,10 @@ class DiffView(QWidget):
         self._diff_token += 1
         token = self._diff_token
         col_meta = self._effective_col_meta()
-        if self._key_col >= 0:           # JSON 의 표 밖 항목은 경로가 키 열에 있어야 짝지어진다
-            keys = col_meta[self._key_col] if col_meta else (self._key_col,) * 2
-            for side, col in zip("ab", keys):
-                self._raw_data[side] = with_extra_keys(self._raw_data[side], col)
+        # JSON 의 표 밖 항목은 경로를 키 열에 보인다(행 순서로 비교하면 첫 열)
+        keys = col_meta[self._key_col] if col_meta else (max(self._key_col, 0),) * 2
+        for side, col in zip("ab", keys):
+            self._raw_data[side] = with_extra_keys(self._raw_data[side], col)
         w = DiffWorker(
             self._raw_data["a"], self._raw_data["b"],
             self._key_col, self._key_row, set(self._excluded_cols),

@@ -32,7 +32,7 @@ from difflib import SequenceMatcher
 from operator import eq, itemgetter
 
 from .constants import STATUS_SAME
-from .diff_engine import (_last_value_col, body_keys, match_columns, name_text, row_key,
+from .diff_engine import (_last_value_col, body_keys, match_columns, name_text, row_key, row_order,
                           split_case_keys)
 
 S3_SAME = STATUS_SAME          # 'same' — 마스크·필터 공용 함수가 그대로 동작하도록 같은 값
@@ -210,13 +210,9 @@ def compute_diff3(left: list, base: list, right: list, key_col: int = 0, key_row
     cols = cm if cm else [(c, c, c) for c in range(wide)]
 
     if key_col == -1:
-        n = max(len(left), len(base), len(right))
-        matrix, meta = [], []
-        for i in range(n):
-            rows = [d[i] if i < len(d) else None for d in (left, base, right)]
-            matrix.append(_make_row(cols, *rows))
-            meta.append(tuple(i if i < len(d) else None for d in (left, base, right)))
-        return matrix, meta
+        meta = row_order(left, base, right)
+        return [_make_row(cols, *(d[i] if i is not None else None for d, i in zip((left, base, right), m)))
+                for m in meta], meta
 
     kr = key_row if (key_row and key_row > 0) else 0
     n_head = kr + 1
