@@ -233,6 +233,21 @@ def test_file_that_appeared_after_the_comparison_is_not_overwritten(tmp_path):
     assert dst.read_bytes() == b"ours"
 
 
+@windows
+@pytest.mark.parametrize("code", [1175, 1176, 1177])
+def test_location_that_always_refuses_replacefile_does_not_wait_long(tmp_path, monkeypatch, code):
+    """ReplaceFileW 를 늘 거절하는 파일 서버에서 파일마다 3초씩 기다리면 폴더 병합이 몇 분씩 걸린다."""
+    from excelmerge import file_replace
+    src, dst = tmp_path / "new.tmp", tmp_path / "orders.xlsx"
+    src.write_bytes(b"new")
+    dst.write_bytes(b"old")
+    monkeypatch.setattr(file_replace, "_replace_file_w", _fake_replace(code, 10_000, moved=code == 1177))
+    started = time.monotonic()
+    file_replace.replace_file(str(src), str(dst))
+    assert time.monotonic() - started < 2
+    assert dst.read_bytes() == b"new" and _names(tmp_path) == ["appdata", "orders.xlsx"]
+
+
 # ── 2) 폴더 병합 ──────────────────────────────────────────────────────────────
 
 @windows
@@ -327,6 +342,44 @@ def test_source_that_changes_during_the_copy_is_a_failure(tmp_path, monkeypatch)
     done, fails, _ = copy_pairs([(str(src), str(dst), "b.csv")])
     assert done == 0 and "원본 파일이 변경" in fails[0]
     assert dst.read_text() == "old" and _names(tmp_path) == ["a.csv", "appdata", "b.csv"]
+
+
+@windows
+@pytest.mark.parametrize("fail", [False, True])
+def test_new_file_in_a_folder_where_nothing_can_be_renamed_or_deleted(tmp_path, monkeypatch, fail):
+    """새 파일을 만들 수만 있는 폴더(제출함)에는 임시 파일을 두지 않는다 — 이름도 못 바꾸고 지우지도 못한다."""
+    from excelmerge import file_replace
+    src, box = tmp_path / "Réponse.csv", tmp_path / "dépôt"
+    box.mkdir()
+    src.write_bytes(b"new" * 1000)
+    _icacls(box, "/inheritance:r", "/grant", "*S-1-1-0:(RX,WD,AD,WEA,WA,RC,S,WDAC)",
+            "/grant", "*S-1-1-0:(OI)(IO)(RX,W)")
+    if fail:
+        monkeypatch.setattr(file_replace, "_digest", lambda _p: b"")
+        monkeypatch.setattr(file_replace, "_remove", lambda _p: None)      # 지울 수 없다 — 기다리지 않는다
+    try:
+        done, fails, _ = copy_pairs([(str(src), str(box / "r.csv"), "r.csv")])
+        assert _names(box) == ["r.csv"], "임시 파일이 남았다"
+    finally:
+        _icacls(box, "/reset")
+        _icacls(box, "/grant", "*S-1-1-0:(OI)(CI)F")
+        for p in box.iterdir():
+            _icacls(p, "/reset")
+    assert (done, len(fails)) == ((0, 1) if fail else (1, 0))
+    if not fail:
+        assert (box / "r.csv").read_bytes() == src.read_bytes()
+
+
+def test_new_file_whose_temporary_name_is_too_long_is_still_copied(tmp_path, monkeypatch):
+    """경로 길이 제한에 가까우면 임시 이름이 대상 이름보다 길어 만들 수 없다."""
+    from excelmerge import file_replace
+    src, dst = tmp_path / "s.csv", tmp_path / "a.csv"
+    src.write_text("x,1")
+    monkeypatch.setattr(file_replace, "_side_path", lambda p: str(tmp_path / ("n" * 300)))
+    monkeypatch.setattr(file_replace.sys, "platform", "win32")
+    monkeypatch.setattr(file_replace, "_open_to_delete", lambda p, probe=False: 206)
+    assert copy_pairs([(str(src), str(dst), "a.csv")]) == (1, [], ["a.csv"])
+    assert dst.read_text() == "x,1" and _names(tmp_path) == ["a.csv", "appdata", "s.csv"]
 
 
 @windows
@@ -496,6 +549,31 @@ def test_two_file_save_stops_when_the_source_changes_while_saving(win, tmp_path,
     assert _wait(lambda: not view._save_in_flight and dialogs)
     assert _values(b, "Orders") == before and view._staged
     assert _stopped(dialogs, a) and "원본 값을 가져올 파일" in dialogs[-1][2]
+
+
+@pytest.mark.parametrize("views", ["two", "three"])
+def test_where_the_original_was_kept_is_shown(win, tmp_path, dialogs, monkeypatch, views):
+    """원래 파일을 다른 이름으로 남긴 채 멈추면 그 위치를 알린다 — '외부에서 변경' 으로 가리면 파일을 잃어버린다."""
+    from excelmerge import diff3_workers, file_replace
+    if views == "two":
+        view, _a, target = _open_pair(win, tmp_path)
+        view._staged[(1, 2)] = DIR_A2B
+    else:
+        view, target = _open3(win, tmp_path, "")
+        view._auto_merge()
+    kept = target + ".kept"
+
+    def replace(_src, dst, **_k):
+        os.rename(dst, kept)
+        raise file_replace.OriginalMovedError("원래 파일은 다음 위치에 보관되어 있습니다.\n" + kept)
+    monkeypatch.setattr(xlsx_writer, "replace_file", replace)
+    monkeypatch.setattr(diff3_workers, "replace_file", replace)
+    if views == "two":
+        view._save_staged("b")
+    else:
+        view._save()
+    assert _wait(lambda: not view._save_in_flight and dialogs)
+    assert [d for d in dialogs if kept in d[2]], dialogs
 
 
 def test_error_caused_by_an_outside_change_is_reported_as_such(win, tmp_path, dialogs, monkeypatch):
@@ -803,6 +881,36 @@ def test_update_is_not_installed_while_another_instance_is_open(win, update, dia
     update.finish()
     assert win.isVisible() and not update.started and os.path.exists(update.setup)
     assert "다른 ExcelMerge 창" in dialogs[-1][2]
+
+
+def test_failed_download_is_reported(win, update, dialogs):
+    """진행 창을 닫을 때도 canceled 가 나와, 다운로드 실패를 사용자의 취소로 보고 알리지 않았다."""
+    update.begin()
+    _Download.made[-1].error.emit("timed out")
+    assert [d for d in dialogs if d[1] == "업데이트 실패" and "timed out" in d[2]]
+    assert win.isVisible()
+
+
+def test_download_finished_at_the_moment_of_cancelling_is_not_installed(win, update, dialogs):
+    from PyQt5.QtWidgets import QProgressDialog
+    update.begin()
+    win.findChildren(QProgressDialog)[-1].canceled.emit()
+    update.finish()
+    assert win.isVisible() and not update.started and not dialogs
+
+
+def test_answering_no_later_cancels_the_waiting_install(win, update, qapp, monkeypatch):
+    update.begin()
+    box = QDialog(win)
+    box.setModal(True)
+    box.show()
+    qapp.processEvents()
+    update.finish()
+    monkeypatch.setattr(update.mod.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *a, **k: QMessageBox.No))
+    update.mod._on_manifest(win, dict(MANIFEST), silent=False)
+    box.close()
+    assert not _wait(lambda: update.started, 0.6) and win.isVisible()
 
 
 @windows

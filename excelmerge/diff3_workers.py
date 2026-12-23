@@ -16,7 +16,7 @@ from .diff_engine import count_changed_masked, keep_mask, row_change_masks
 from .loaders import align_json_tables, load_formula_flags_any, load_values_any, uncached_formulas
 from .merge3_build import build_merge3_patches, deleted_rows3
 from .merge_notes import layout3, merge_effects, misplaced_new_rows
-from .file_replace import FileChangedError, changed_file, replace_file
+from .file_replace import changed_by, replace_file
 from .xlsx_writer import (RefBreaksError, _is_file_locked, _promote_empty_cols_to_delete,
                           _write_patches_to_file)
 from . import native, native_read
@@ -254,7 +254,8 @@ def write_merge3(template: str, out_path: str, sheets: list, sources: dict, *,
 
 class Merge3Worker(QThread):
     """write_merge3 를 돌린다. 행 삭제로 새 #REF! 가 생기면 쓰지 않고 ref_breaks 를 낸다
-    (StagedMergeWorker 와 같다). 결과 파일이 외부에서 바뀌었으면(expect) 쓰지 않고 changed_path 를 두고 error 를 낸다. recalc = 결과 통합문서에 수식이 있어 열 때 다시 계산한다."""
+    (StagedMergeWorker 와 같다). 결과 파일이 외부에서 바뀌었으면(expect) 쓰지 않고 changed_path 를 두고
+    error 를 낸다. recalc = 결과 통합문서에 수식이 있어 열 때 다시 계산한다."""
     done = pyqtSignal(int)
     error = pyqtSignal(str)
     ref_breaks = pyqtSignal(object)
@@ -283,5 +284,5 @@ class Merge3Worker(QThread):
         except RefBreaksError as e:
             self.ref_breaks.emit(e.breaks)
         except Exception as e:
-            self.changed_path = e.path if isinstance(e, FileChangedError) else changed_file(self.expect)
+            self.changed_path = changed_by(e, self.expect)
             self.error.emit(str(e))

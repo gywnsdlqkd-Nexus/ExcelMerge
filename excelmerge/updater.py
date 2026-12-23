@@ -413,6 +413,9 @@ def _on_manifest(win, manifest, silent: bool, on_state=None):
             "지금 업데이트하시겠습니까?",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.Yes) != QMessageBox.Yes:
+        waiting = getattr(win, "_update_wait_timer", None)
+        if waiting is not None:
+            waiting.stop()           # 저장이 끝나길 기다리던 설치도 하지 않는다
         return
 
     _download_and_apply(win, manifest)
@@ -556,20 +559,25 @@ def _download_and_apply(win, manifest):
 
     st = {"canceling": False}
 
-    def _err(m):
+    def _close():
+        dlg.canceled.disconnect(_cancel)   # 창을 닫아도 canceled 가 나온다 — 사용자가 취소한 것이 아니다
         dlg.close()
+
+    def _err(m):
+        _close()
         if st["canceling"]:
             return   # 사용자 취소는 아래 _cancel_and_quit에서 종료 처리(중복 경고 방지)
         # 네트워크 등 실제 실패 — 락아웃을 피하기 위해 경고만 하고 현재 버전으로 계속 진행.
         QMessageBox.warning(win, "업데이트 실패", f"업데이트를 완료하지 못했습니다.\n\n{m}")
 
     def _ok(path):
-        dlg.close()
+        if st["canceling"]:
+            return _err("")          # 다 받은 순간에 취소했다 — 설치하지 않는다
         try:
             digest = _sha256(path)
         except OSError as e:
-            _err(str(e))
-            return
+            return _err(str(e))
+        _close()
         _ready.clear()
         _ready.update(manifest=dict(manifest), path=path, sha256=digest)
         _install(win, path)

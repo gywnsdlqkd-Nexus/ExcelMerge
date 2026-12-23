@@ -19,8 +19,10 @@ _CHUNK = 1 << 20
 _IGNORE_MERGE_ERRORS = 2         # 권한 · 속성을 옮길 권리가 없으면 옮기지 않고 바꾼다
 _ACCESS_DENIED = 5
 _NOT_FOUND = (2, 3)
-# 잠깐 기다리면 풀리는 것 — 누가 읽는 중이거나(32 · 33 · 1224) 백신 등이 이름 바꾸기를 막았다(1175~1177)
-_BUSY = frozenset({32, 33, 1224, 1175, 1176, 1177})
+_IN_USE = (32, 33, 1224)         # 누가 읽는 중이다 — 기다리면 풀린다
+# 그 밖에 잠깐 다시 해 볼 것과 횟수. 넘으면 os.replace 로 해 본다 — 이름 바꾸기가 막힌 것(1175~1177)은 백신 등이
+# 잠깐 잡은 것일 수도 있지만, ReplaceFileW 를 늘 이렇게 거절하는 파일 서버도 있다(파일마다 3초를 기다리지 않게).
+_RETRIES = {_ACCESS_DENIED: 3, 1175: 10, 1176: 10, 1177: 10}
 
 
 class FileChangedError(Exception):
@@ -29,6 +31,10 @@ class FileChangedError(Exception):
     def __init__(self, path: str):
         super().__init__(f"파일이 외부에서 변경되어 저장을 중단했습니다.\n{path}")
         self.path = path
+
+
+class OriginalMovedError(OSError):
+    """원래 파일이 다른 이름으로 남아 있다 — 문구에 그 위치가 있으므로 화면에 그대로 보여야 한다."""
 
 
 def file_stat(path: str):
@@ -43,6 +49,14 @@ def file_stat(path: str):
 def changed_file(expect):
     """expect = {경로: 비교할 때의 file_stat}. 지금 상태가 다른 첫 경로, 없으면 None."""
     return next((p for p, st in (expect or {}).items() if file_stat(p) != st), None)
+
+
+def changed_by(error, expect):
+    """저장이 error 로 멈춘 원인이 외부 변경이면 바뀐 파일, 아니면 None."""
+    if isinstance(error, FileChangedError):
+        return error.path
+    # 원래 파일을 옮겨 둔 채 끝났으면 상태가 다른 것은 당연하다 — '외부에서 변경' 으로 알리면 위치를 잃는다
+    return None if isinstance(error, OriginalMovedError) else changed_file(expect)
 
 
 def _side_path(path: str) -> str:
@@ -79,18 +93,30 @@ def _replace_file_w(dst: str, src: str, backup: str) -> int:
 
 def _delete_denied(path: str) -> bool:
     """path 의 이름을 바꾸거나 지울 권한이 없는지(쓰기만 허용된 파일) — 없으면 파일을 바꿔 넣을 수 없다."""
-    if sys.platform != "win32":
-        return False
+    return sys.platform == "win32" and _open_to_delete(path) == _ACCESS_DENIED
+
+
+def _temp_unusable(path: str) -> bool:
+    """임시 파일 path 를 만들어 이름을 바꿀 수 없는 폴더인지 — 만들 수만 있고 지울 수 없는 폴더에 임시 파일을 두면
+    이름도 못 바꾸고 지우지도 못한다. 닫으면 저절로 지워지는 빈 파일로 본다."""
+    return sys.platform == "win32" and bool(_open_to_delete(path, probe=True))
+
+
+def _open_to_delete(path: str, probe: bool = False) -> int:
+    """지울 권한으로 열어 본다 → 0 또는 Windows 오류 번호. probe 면 path 를 새로 만들어 보고 지운다."""
     k = ctypes.WinDLL("kernel32", use_last_error=True)
     k.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
                               ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
     k.CreateFileW.restype = ctypes.c_void_p
     k.CloseHandle.argtypes = [ctypes.c_void_p]
-    h = k.CreateFileW(path, 0x00010000, 7, None, 3, 0, None)      # DELETE · 모두 공유 · OPEN_EXISTING
+    # DELETE · 모두 공유 · CREATE_NEW 또는 OPEN_EXISTING · FILE_FLAG_DELETE_ON_CLOSE
+    h = k.CreateFileW(path, 0x00010000, 7, None, 1 if probe else 3, 0x04000000 if probe else 0, None)
     if h == ctypes.c_void_p(-1).value:
-        return ctypes.get_last_error() == _ACCESS_DENIED
-    k.CloseHandle(h)
-    return False
+        return ctypes.get_last_error() or 1
+    try:
+        return _open_to_delete(path) if probe else 0
+    finally:
+        k.CloseHandle(h)
 
 
 def _swap_keeping(src: str, dst: str, expect=None) -> int:
@@ -122,8 +148,9 @@ def _bring_back(old: str, dst: str, timeout: float = 3.0) -> None:
             return os.replace(old, dst)
         except OSError as e:
             if time.monotonic() >= end:
-                raise OSError("저장하는 동안 파일이 외부에서 변경되었습니다. 외부에서 변경된 파일은 다음 위치에 "
-                              "보관되어 있습니다.\n" + old) from e
+                raise OriginalMovedError(
+                    "저장하는 동안 파일이 외부에서 변경되었습니다. 외부에서 변경된 파일은 다음 위치에 "
+                    "보관되어 있습니다.\n" + old) from e
             time.sleep(0.05)
 
 
@@ -148,8 +175,8 @@ def _put_back(old: str, src: str, dst: str, timeout: float = 3.0) -> bool:
         _remove(old)
         return False
     except OSError as e:
-        raise OSError("파일을 저장하지 못했습니다. 원래 파일은 다음 위치에 보관되어 있습니다.\n"
-                      + old) from e
+        raise OriginalMovedError("파일을 저장하지 못했습니다. 원래 파일은 다음 위치에 보관되어 있습니다.\n"
+                                 + old) from e
 
 
 def replace_file(src: str, dst: str, timeout: float = 3.0, *, expect=None):
@@ -159,7 +186,7 @@ def replace_file(src: str, dst: str, timeout: float = 3.0, *, expect=None):
     expect = {경로: file_stat} 을 주면 바꾸기 직전마다(기다린 뒤에도) 확인하고, 다르면 바꾸지 않고
     FileChangedError 를 낸다."""
     end = time.monotonic() + timeout
-    denied = 0
+    tries = 0
     while True:
         changed = changed_file(expect)
         if changed is not None:
@@ -170,10 +197,10 @@ def replace_file(src: str, dst: str, timeout: float = 3.0, *, expect=None):
             err = _swap_keeping(src, dst, expect)
             if not err:
                 return file_stat(dst)
-            denied += err == _ACCESS_DENIED
-            late = late or denied > 5            # 사용 중(32)이 아니라 권한 문제다 — 기다려도 풀리지 않는다
+            tries += err not in _IN_USE
+            late = late or err == _ACCESS_DENIED and tries > 5   # 사용 중이 아니라 권한 문제다 — 기다려도 풀리지 않는다
         # 막힌 것이 풀리길 기다린다. 그 밖(지원하지 않는 파일 시스템 등)은 바로, 끝내 안 되면 마지막에 os.replace 로.
-        if late or not (err in _BUSY or 0 < denied < 3 and err == _ACCESS_DENIED):
+        if late or not (err in _IN_USE or tries < _RETRIES.get(err, 0)):
             try:
                 os.replace(src, dst)
                 return file_stat(dst)
@@ -261,6 +288,8 @@ def copy_over(src: str, dst: str) -> None:
         if _delete_denied(dst):
             return _overwrite_in_place(src, dst)
     tmp = _side_path(dst)
+    if not exists and _temp_unusable(tmp):
+        return _write_new(src, dst)              # 잃을 내용이 없다 — 바로 만들고, 실패하면 지운다
     try:
         _write_new(src, tmp)
         replace_file(tmp, dst)

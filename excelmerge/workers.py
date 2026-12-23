@@ -15,7 +15,7 @@ from .diff_engine import (
 )
 from .folder_compare import compare_folders, refine_modified
 from . import native_read
-from .file_replace import FileChangedError, changed_file, copy_over, replace_file
+from .file_replace import changed_by, copy_over, replace_file
 from .xlsx_writer import (RefBreaksError, _is_file_locked, _promote_empty_cols_to_delete,
                           _write_patches_to_file)
 from . import native
@@ -435,7 +435,7 @@ class StagedMergeWorker(QThread):
             self.ref_breaks.emit(e.breaks)
         except Exception as e:
             # 저장하는 동안 바뀐 파일을 읽다 난 오류도 원인은 외부 변경이다
-            self.changed_path = e.path if isinstance(e, FileChangedError) else changed_file(self.expect)
+            self.changed_path = changed_by(e, self.expect)
             self.error.emit(str(e))
 
     def _plan_sheet(self, diff_matrix, row_meta, staged, sheet_name, col_meta) -> list:
