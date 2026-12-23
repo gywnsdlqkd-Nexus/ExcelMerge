@@ -359,7 +359,9 @@ class FilePanel(QWidget):
                  excluded_cols: set = None, col_meta: list = None):
         self.table.populate(diff_matrix, self.side, merged_set, staged, row_meta,
                             excluded_cols, col_meta)
+        self._refresh_cell_edit_from_selection()     # 새 표에는 고른 셀이 없다 — 앞 표의 값을 남기지 않는다
 
     def preview(self, data: list[list]):
         self.table.populate_preview(data)
+        self._refresh_cell_edit_from_selection()
 

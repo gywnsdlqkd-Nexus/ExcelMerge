@@ -129,7 +129,7 @@ def test_save_confirm_keeps_masks_in_sync(dv):
     상태바 변경 셀 수와 Alt+화살표 탐색이 이미 병합된 셀을 계속 가리킨다.
     """
     assert dv._count_changed() == 1, dv._count_changed()
-    assert CELL in set(dv._iter_changed_cells())
+    assert CELL in dv._change_stops()
 
     dv._staged[CELL] = DIR_A2B
     dv._saving_side = "b"          # A->B staged 를 확정하는 쪽
@@ -141,7 +141,7 @@ def test_save_confirm_keeps_masks_in_sync(dv):
         "마스크가 매트릭스와 갈라졌다 — _set_matrix_cell 을 우회했다"
     assert dv._count_changed() == 0, \
         f"상태바 변경 셀 수가 낡았다: {dv._count_changed()}"
-    assert CELL not in set(dv._iter_changed_cells()), \
+    assert CELL not in dv._change_stops(), \
         "이미 병합된 셀이 변경점 이동 대상에 남았다"
 
 
