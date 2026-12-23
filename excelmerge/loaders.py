@@ -27,6 +27,8 @@ _SUPPORTED_EXTS = _EXCEL_EXTS | _CSV_EXTS | {".json", ".uasset"}
 # 공개 별칭 — 폴더 비교(folder_compare) 등 외부 모듈이 비교 대상 파일을
 # 선별할 때 쓰는 단일 진실 소스. 내부 판별은 계속 _EXCEL_EXTS/_SUPPORTED_EXTS 사용.
 EXCEL_EXTS = _EXCEL_EXTS
+# 병합 결과를 쓸 수 있는 형식 — 저장기는 xlsx/xlsm 의 XML 만 고친다. .xls(BIFF)·.xlsb(이진)는 비교만 한다.
+SAVABLE_EXTS = {".xlsx", ".xlsm"}
 SUPPORTED_EXTS = _SUPPORTED_EXTS
 
 _calamine_mod = None   # False = import 실패(미설치), None = 미시도
@@ -475,10 +477,10 @@ class BrokenUtf16Error(ValueError):
 
 
 def _utf16_broken(path: str) -> ValueError:
-    kind = "JSON 을" if path.lower().endswith(".json") else "CSV 를"
+    kind = "JSON 파일을" if path.lower().endswith(".json") else "CSV 파일을"
     return BrokenUtf16Error(
-        f"{kind} 읽지 못했습니다 — UTF-16 파일이 깨져 있습니다(파일 인코딩의 바이트 수가 맞지 않거나 잘린 "
-        f"글자가 있음: 파일 중간에 바이트가 끼었거나 끝이 잘림). 원본 파일을 확인하세요.\n{path}")
+        f"{kind} 불러오지 못했습니다. UTF-16 인코딩이 손상되었습니다. "
+        f"원본 파일을 확인하세요.\n{path}")
 
 
 # 글자 파일을 읽으며 바꾼 글자 안내 {경로(normcase): 문구} — 화면이 '비교 완료' 에 덧붙인다(text_decode_note).
@@ -509,7 +511,7 @@ def _decode_utf16_lenient(body: bytes, enc: str, path: str) -> str:
         return text
     text = _LONE_SURROGATE.sub("\ufffd", text)
     name = os.path.basename(path) if path else "파일"
-    note = f"⚠ {name}: 짝 없는 UTF-16 서로게이트 {n}자를 대체 문자(\ufffd)로 읽음"
+    note = f"⚠ {name}: 손상된 문자 {n}개를 대체 문자(\ufffd)로 표시함"
     log.warning("%s (%s)", note, path)
     if path:
         _text_notes[_note_key(path)] = note
@@ -647,8 +649,8 @@ def load_csv_as_matrix(path: str, progress=None) -> list[list[str]]:
         # 예: BOM 은 UTF-16 인데 중간에 바이트가 하나 끼어 정렬이 깨진 파일 — 줄바꿈·쉼표가 엉뚱한 글자로
         # 풀려 나머지 전부가 한 칸이 된다. 예전엔 'field larger than field limit (131072)' 만 떴다.
         raise ValueError(
-            f"CSV 를 읽지 못했습니다 — 칸 하나가 너무 길거나 따옴표가 닫히지 않았습니다. 파일 인코딩이 "
-            f"깨졌을 수 있습니다(UTF-16 파일 중간이 잘렸거나 다른 인코딩이 섞임).\n{path}\n({e})") from e
+            f"CSV 파일을 불러오지 못했습니다. 셀이 너무 길거나 따옴표가 닫히지 않았습니다. "
+            f"파일 형식과 인코딩을 확인하세요.\n{path}\n({e})") from e
     width = max((len(r) for r in rows), default=0)
     matrix = [r + [""] * (width - len(r)) for r in rows]
     if progress is not None:

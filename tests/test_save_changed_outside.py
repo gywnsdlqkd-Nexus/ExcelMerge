@@ -104,8 +104,8 @@ def test_save_refuses_a_file_changed_after_the_compare(win, tmp_path, dialogs):
     view._save_staged("b")
     assert not view._saving_now()
     assert _values(b) == before, "바뀐 파일에 옛 행 번호로 썼다"
-    assert any(k == "warning" and "화면 밖에서 바뀌었습니다" in t for k, _ti, t in dialogs), dialogs
-    assert "다시 비교" in view.status.currentMessage()
+    assert any(k == "warning" and "외부에서 변경되어" in t for k, _ti, t in dialogs), dialogs
+    assert "외부에서 변경되었습니다" in view.status.currentMessage()
     assert view._staged, "막았을 뿐 준비는 그대로여야 한다"
 
 
@@ -154,7 +154,7 @@ def folders(tmp_path):
 
 def _folder_and_file(win, folders, name="r.xlsx"):
     fv = win.open_folder_compare(*folders)
-    assert _wait(lambda: bool(fv._entries) and fv.status.currentMessage().startswith("폴더 비교 —"))
+    assert _wait(lambda: bool(fv._entries) and fv.status.currentMessage().startswith("폴더 비교 완료"))
     eidx = next(i for i, e in enumerate(fv._entries) if e.rel_path == name)
     fv.open_file_pair.emit(fv._entries[eidx].path_a, fv._entries[eidx].path_b, name)
     view = win.tabs.currentWidget()
@@ -201,17 +201,17 @@ def test_folder_merge_keeps_staged_cells_but_blocks_the_save(win, folders, dialo
     win.tabs.setCurrentWidget(view)
     QApplication.instance().processEvents()
     assert view._staged, "준비가 있는데 마음대로 다시 비교해 준비를 버렸다"
-    assert "다시 비교가 필요" in view.status.currentMessage(), view.status.currentMessage()
+    assert "외부에서 변경되었습니다" in view.status.currentMessage(), view.status.currentMessage()
     # 숨은 폴더 탭의 다시 스캔(2단계 정밀 확인)이 끝나도 이 탭의 안내를 덮지 않는다 — 예전엔 늦게 온
     # 폴더 요약이 안내를 덮어 이 시험이 가끔 실패했다(검수 보완 3회차 F2). 2단계가 끝날 때까지 기다려
     # 경쟁을 매번 재현한다.
     assert _wait(lambda: not _scanning(fv))
     for _ in range(5):
         QApplication.instance().processEvents()
-    assert "다시 비교가 필요" in view.status.currentMessage(), view.status.currentMessage()
+    assert "외부에서 변경되었습니다" in view.status.currentMessage(), view.status.currentMessage()
     view._save_staged("b")
     assert _values(b) == after_merge, "폴더 병합으로 바뀐 파일에 옛 좌표로 썼다"
-    assert any("화면 밖에서 바뀌었습니다" in t for _k, _ti, t in dialogs)
+    assert any("외부에서 변경되어" in t for _k, _ti, t in dialogs)
 
 
 def test_saving_in_a_file_tab_updates_the_folder_list(win, folders):
@@ -307,7 +307,7 @@ def test_saving_one_tab_rechecks_another_tab_with_the_same_file(win, tmp_path, d
     win.tabs.setCurrentWidget(v3)
     QApplication.instance().processEvents()
     assert v3._staged, "준비가 있는 탭을 마음대로 다시 비교했다"
-    assert "다시 비교가 필요" in v3.status.currentMessage(), v3.status.currentMessage()
+    assert "외부에서 변경되었습니다" in v3.status.currentMessage(), v3.status.currentMessage()
 
 
 def test_staged_folder_file_stays_visible_after_file_save_makes_it_same(win, folders):
@@ -350,13 +350,13 @@ def test_hidden_folder_tab_messages_do_not_overwrite_the_file_tab_note(win, fold
     win.tabs.setCurrentWidget(view)
     QApplication.instance().processEvents()
     note = view.status.currentMessage()
-    assert "다시 비교가 필요" in note, note
+    assert "외부에서 변경되었습니다" in note, note
     fv._on_refine_progress(1, 2)           # 숨은 탭에 2단계 문구가 늦게 온다
     fv._on_scan_refined([], fv._scan_token)
     assert view.status.currentMessage() == note
     win.tabs.setCurrentWidget(fv)
     QApplication.instance().processEvents()
-    assert fv.status.currentMessage().startswith("폴더 비교 —"), fv.status.currentMessage()
+    assert fv.status.currentMessage().startswith("폴더 비교 완료"), fv.status.currentMessage()
 
 
 def _settle(fv, rel, status="same"):

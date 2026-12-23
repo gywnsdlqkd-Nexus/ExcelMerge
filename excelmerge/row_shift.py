@@ -951,11 +951,11 @@ class TableEditError(ValueError):
     """표를 Excel 이 열 수 없는 모양으로 바꾸려 했다 — 쓰지 않고 이유를 알린다."""
 
 
-_KEEP_ONE = "이대로 쓰면 Excel 이 파일을 열지 못합니다. 표에서 지울 행 하나를 병합 준비에서 빼고 다시 저장하세요."
+_KEEP_ONE = "표에서 삭제할 행 중 하나 이상을 병합 준비에서 제외한 후 다시 저장하세요."
 
 
 def _refuse(root, why):
-    raise TableEditError(f"표 '{root.get('displayName') or root.get('name')}' {why} 원본 파일은 그대로 두었습니다.")
+    raise TableEditError(f"표 '{root.get('displayName') or root.get('name')}' {why}\n원본 파일은 변경되지 않았습니다.")
 
 
 def read_tables(zin, sheet_path) -> list:
@@ -1020,14 +1020,14 @@ def _rename_headers(root, patches, del_cols, dele) -> dict:
     renamed = {}
     for ref, col, _new in todo:
         old, new = _col_name(col.get("name")), after[id(col)]
-        why = ("빈칸으로 만들 수 없습니다 — Excel 표의 머리글은 비울 수 없습니다." if not new else
-               f"'{new}'(으)로 바꿀 수 없습니다 — 같은 표에 이름이 같은 열이 있습니다."
+        why = ("빈 값으로 변경할 수 없습니다. Excel 표의 머리글은 비워 둘 수 없습니다." if not new else
+               f"'{new}'(으)로 변경할 수 없습니다. 같은 표에 동일한 이름의 열이 있습니다."
                if count[new.casefold()] > 1 else None)
         if why and query:
             continue
         if why:
-            _refuse(root, f"의 머리글 칸 {ref}('{old}')을(를) {why}\n이대로 쓰면 Excel 이 파일을 열지 "
-                          "못합니다. 그 칸을 병합 준비에서 빼고 다시 저장하세요.")
+            _refuse(root, f"의 머리글 셀 {ref}('{old}')을(를) {why}\n"
+                          "해당 셀을 병합 준비에서 제외한 후 다시 저장하세요.")
         col.set("name", re.sub(r"[\x00-\x1f]", lambda m: f"_x{ord(m.group(0)):04x}_", new))
         renamed[old] = new
     return renamed
@@ -1103,7 +1103,7 @@ def _table_part(root, dele, added=(), merges=(), filled=lambda area: False):
         if head and not new_head and not filled((c1, lo, c2, hi)):
             return False, True, 0                 # 머리글도 값도 없는 빈 행만 남았다
         if body is None and new_total:
-            _refuse(root, "의 데이터 행이 모두 지워지고 요약 행만 남아 저장할 수 없습니다.\n" + _KEEP_ONE)
+            _refuse(root, "의 데이터 행이 모두 삭제되어 저장할 수 없습니다.\n" + _KEEP_ONE)
         # 표에는 데이터 행이 하나는 있어야 한다(Excel 도 빈 행을 남긴다)
         end = hi if body is not None else lo + new_head + new_total
     if added and not new_total:                   # 요약 행 아래에 붙은 행은 표가 아니다
@@ -1165,7 +1165,7 @@ def edit_tables(zin, tables, sheet_xml: bytes, deleted, added, merges, patches, 
             c1, lo, c2, hi = _parse_area(root.get("ref"))
             box = (column_index_from_string(c1), lo, column_index_from_string(c2), hi)
             if any(box[0] <= o[2] and o[0] <= box[2] and lo <= o[3] and o[1] <= hi for o in areas):
-                _refuse(root, "의 범위가 같은 시트의 다른 표와 겹치게 되어 저장할 수 없습니다.\n" + _KEEP_ONE)
+                _refuse(root, "의 범위가 같은 시트의 다른 표와 겹쳐 저장할 수 없습니다.\n" + _KEEP_ONE)
             areas.append(box)
         if cols:
             refs.update((n, cols) for n in labels)

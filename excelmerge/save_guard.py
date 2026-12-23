@@ -15,14 +15,13 @@ from PyQt5.QtWidgets import QMessageBox
 # 통합문서(44차에 37개)를 먼저 열어 둔 Excel 에서는 fullCalcOnLoad 를 둔 자동 계산 저장본도 다시 계산되지 않는다
 # (숨은 Excel 실측). 그래서 '열 때 다시 계산됩니다' 만 쓰면 사실과 다른 경우가 있다 — 그 경우와 F9 를 함께
 # 알린다(검수 보완 2회차 F5).
-RECALC_NOTE = ("수식 칸은 Excel 에서 열 때 다시 계산됩니다. 단, 수동 계산 통합문서가 이미 열려 있는 Excel 에서 "
-               "열면 다시 계산되지 않으니 F9(모두 계산)를 누른 뒤 저장하세요.")
+RECALC_NOTE = ("수식 결과는 Excel에서 파일을 열 때 다시 계산됩니다. "
+               "Excel이 수동 계산 모드인 경우 F9 키를 눌러 다시 계산한 후 저장하세요.")
 # 수동 계산 통합문서는 Excel 이 fullCalcOnLoad 를 따르지 않는다 — 혼자 열면 수식 결과가 옛 값이다(숨은 Excel 실측,
 # 44차 Data_AttendanceReward_CS). 계산 방식은 기획자가 큰 표의 속도를 위해 고른 설정이라 바꾸지 않고 알린다.
 # 자동 계산 통합문서가 먼저 열린 Excel 에서는 계산되기도 하므로 '되지 않을 수 있습니다' 로 쓴다.
-MANUAL_CALC_NOTE = ("이 통합문서는 수동 계산이라 Excel 에서 열어도 수식 칸이 다시 계산되지 않을 수 있습니다 — "
-                    "Excel 에서 F9(모두 계산)를 누른 뒤 저장해야 수식 결과가 맞습니다. "
-                    "그 전에 데이터 변환기를 돌리면 옛 값이 들어갑니다.")
+MANUAL_CALC_NOTE = ("이 통합 문서는 수동 계산 모드로 설정되어 있어 수식 결과가 자동으로 업데이트되지 않을 수 있습니다. "
+                    "Excel에서 F9 키를 눌러 다시 계산한 후 저장하세요.")
 _EXAMPLES = 3
 
 
@@ -46,14 +45,14 @@ def _example(b) -> str:
 def ref_breaks_text(breaks) -> str:
     ex = ", ".join(_example(b) for b in breaks[:_EXAMPLES])
     more = " …" if len(breaks) > _EXAMPLES else ""
-    return (f"행 삭제로 수식 {len(breaks)}개가 #REF! 가 됩니다(예: {ex}{more}).\n"
-            "그 칸을 가리키는 다른 수식(예: 아래로 이어지는 ID =윗칸+1)도 Excel 에서 다시 계산하면 "
-            "연쇄로 #REF! 가 됩니다.\n"
-            "그래도 저장할까요?")
+    return (f"삭제되는 행을 참조하는 수식 {len(breaks)}개에 #REF! 오류가 발생합니다.\n"
+            f"예: {ex}{more}\n\n"
+            "위 수식을 참조하는 다른 수식에도 오류가 발생할 수 있습니다.\n"
+            "계속 저장하시겠습니까?")
 
 
 def ask_ref_breaks(parent, breaks) -> bool:
-    ans = QMessageBox.question(parent, "수식이 깨집니다", ref_breaks_text(breaks),
+    ans = QMessageBox.question(parent, "수식 참조 오류", ref_breaks_text(breaks),
                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
     return ans == QMessageBox.Yes
 
@@ -68,7 +67,7 @@ def _wait(worker):
         pass
 
 
-_DECLINED = "저장하지 않음 — 행 삭제로 수식이 #REF! 가 되는 저장을 취소했습니다."
+_DECLINED = "저장이 취소되었습니다. 수식 참조 오류가 발생하는 행 삭제가 포함되어 있습니다."
 
 
 def on_two_way_ref_breaks(view, side, worker, breaks):
@@ -82,7 +81,7 @@ def on_two_way_ref_breaks(view, side, worker, breaks):
     view.status.end_progress(owner=view._save_owner)
     view._set_buttons_enabled(True)
     if view._closing:                        # 닫는 중 — 물을 화면이 없다. 쓰지 않는다.
-        QMessageBox.warning(view, "저장하지 않음",
+        QMessageBox.warning(view, "저장 중단",
                             _DECLINED + "\n\n" + ref_breaks_text(breaks).splitlines()[0])
         return
     if ask_ref_breaks(view, breaks):
@@ -100,7 +99,7 @@ def on_three_way_ref_breaks(view, role, worker, breaks):
     view.status.end_progress(owner=view._save_owner)
     view._set_buttons_enabled(True)
     if view._closing:
-        QMessageBox.warning(view, "저장하지 않음",
+        QMessageBox.warning(view, "저장 중단",
                             _DECLINED + "\n\n" + ref_breaks_text(breaks).splitlines()[0])
         return
     if ask_ref_breaks(view, breaks):

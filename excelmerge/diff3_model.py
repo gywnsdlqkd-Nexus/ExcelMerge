@@ -265,7 +265,7 @@ class Diff3TableModel(DiffTableModel):
     def headerData(self, section, orientation, role=Qt.DisplayRole):
         if orientation == Qt.Horizontal and role == Qt.ToolTipRole and self._mode == MODE_DIFF:
             if self.one_sided_col(section):
-                return "이 열은 세 파일 중 일부에만 있습니다 — 없는 파일에는 병합할 수 없습니다."
+                return "이 열은 일부 파일에만 있습니다. 열이 없는 파일에는 병합할 수 없습니다."
             return None
         if (orientation == Qt.Vertical and role == Qt.DisplayRole
                 and self._mode == MODE_DIFF and self._row_meta):

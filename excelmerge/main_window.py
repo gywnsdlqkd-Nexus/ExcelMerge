@@ -79,15 +79,15 @@ class MainWindow(QMainWindow):
 
         new_btn = QPushButton("＋ 새 비교")
         new_btn.setFont(ui_font(9))
-        new_btn.setToolTip("새 비교 탭 열기 — 파일을 넣으면 셀 비교, 폴더를 넣으면 파일 목록 비교")
+        new_btn.setToolTip("새 탭에서 파일 또는 폴더를 비교합니다")
         new_btn.setFocusPolicy(Qt.NoFocus)
         new_btn.clicked.connect(self._new_tab)
         corner_lay.addWidget(new_btn)
 
         merge3_btn = QPushButton("＋ 3파일 비교")
         merge3_btn.setFont(ui_font(9))
-        merge3_btn.setToolTip("왼쪽·가운데(기준)·오른쪽 세 파일을 비교하고 병합합니다 — "
-                              "가운데에서 갈라진 두 버전을 합칠 때")
+        merge3_btn.setToolTip("기준 파일과 두 변경본을 "
+                              "비교하고 병합합니다")
         merge3_btn.setFocusPolicy(Qt.NoFocus)
         merge3_btn.clicked.connect(lambda: self.open_merge3())
         corner_lay.addWidget(merge3_btn)
@@ -212,14 +212,14 @@ class MainWindow(QMainWindow):
         if available:
             ver = (self._update_manifest or {}).get("version", "")
             self.update_btn.setToolTip(
-                (f"새 버전 v{ver} 이 있습니다 (현재 v{__version__})."
-                 if ver else f"새 버전이 있습니다 (현재 v{__version__}).") + "\n"
-                "눌러서 변경점을 확인하고 받을 수 있습니다.")
+                (f"새 버전 v{ver}을(를) 사용할 수 있습니다 (현재 v{__version__})."
+                 if ver else f"새 버전을 사용할 수 있습니다 (현재 v{__version__}).") + "\n"
+                "클릭하여 업데이트를 설치하세요.")
         else:
             self.update_btn.setToolTip(
                 f"이미 최신 버전입니다 (v{__version__})." if available is False else
-                f"최신 버전이 있는지 확인합니다 (현재 v{__version__}).\n"
-                "새 버전이 있으면 받을지 물어본 뒤 설치하고 다시 시작합니다.")
+                f"업데이트를 확인합니다 (현재 v{__version__}).\n"
+                "업데이트를 설치하면 프로그램이 다시 시작됩니다.")
         self.update_btn.setProperty("hasUpdate", "true" if available else "false")
         self.update_btn.style().unpolish(self.update_btn)
         self.update_btn.style().polish(self.update_btn)
@@ -523,11 +523,11 @@ class MainWindow(QMainWindow):
             lines.append(confirm.P4V_UNSAVED)
         if cells:
             where = f"탭 {tabs}개에 " if window else ""
-            lines.append(f"{where}저장하지 않은 병합 준비 {cells}칸이 있습니다.")
+            lines.append(f"{where}저장하지 않은 병합 준비 셀이 {cells}개 있습니다.")
         if unmerged:
-            lines.append(f"병합을 푼 {unmerged}칸을 아직 저장하지 않았습니다 — "
-                         "저장한 파일에는 그 값이 그대로 남습니다.")
-        lines.append("버리고 닫을까요?")
+            lines.append(f"병합을 취소한 셀 {unmerged}개가 아직 파일에 저장되지 않았습니다. "
+                         "저장된 파일에는 병합된 값이 유지됩니다.")
+        lines.append("저장하지 않고 닫으시겠습니까?")
         return confirm.ask_discard(self, "\n".join(lines),
                                    title="창 닫기" if window else "탭 닫기")
 

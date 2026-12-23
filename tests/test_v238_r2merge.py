@@ -271,7 +271,7 @@ def test_notice_does_not_claim_blank_when_an_error_value_may_come(tmp_path):
     m, rm, cm = _diff2(a, b)
     staged = {(1, 1): DIR_A2B, (2, 1): DIR_A2B}
     text = mn.effects_text(mn.merge_effects(m, rm, cm, staged, mn.layout2(DIR_A2B)))
-    assert text == "값이 있던 2칸이 빈칸이나 오류 값(#N/A 등)이 됨"
+    assert text == "빈 셀 또는 오류 값으로 대체되는 셀 2개"
     _merge2(a, b)
     assert _cells(b) == [H, [1, NA, "x"], [2, None, "x"]]
 
@@ -338,7 +338,7 @@ def test_p4v_case_only_key_conflict_goes_with_the_picked_cell(win, tmp_path, dir
     stage(1, direction)
     src = SRC_LEFT if direction == "l>b" else SRC_RIGHT
     assert v._staged == {(r, 0): src, (r, 1): src}
-    assert "새 행의 충돌 1칸은 남김" in v.status.currentMessage()
+    assert "추가된 행의 충돌 1개" in v.status.currentMessage()
     # 남긴 칸을 반대쪽으로 골라도 먼저 정한 키는 그대로
     stage(2, "r>b" if direction == "l>b" else "l>b")
     assert v._staged[(r, 0)] == src
@@ -444,4 +444,4 @@ def test_excluded_and_target_only_columns_do_not_keep_the_row(win, tmp_path, kin
     assert _wait(lambda: any(t == "저장 완료" for t, _m in win.dialogs)), win.dialogs
     assert _cells(out) == full[:2]
     if kind != "two":
-        assert "지운 행 1개" in win.dialogs[-1][1] and "고친 칸" not in win.dialogs[-1][1]
+        assert "삭제된 행 1개" in win.dialogs[-1][1] and "수정된 셀" not in win.dialogs[-1][1]

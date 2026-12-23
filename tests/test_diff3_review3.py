@@ -143,10 +143,10 @@ def test_p4v_save_lists_a_column_that_cannot_be_merged(win, tmp_path):
     right = [H, [1, "a", "p"], [2, "b", "Q"]]
     view, l, b, r, res = _open(win, tmp_path, {"Data": left}, {"Data": base}, {"Data": right},
                                result=True)
-    ANSWER["결과에 빠지는 변경"] = QMessageBox.No
+    ANSWER["포함되지 않는 변경 내용"] = QMessageBox.No
     _save(view)
-    asked = [q for q in win.shown if q[0] == "question" and q[1] == "결과에 빠지는 변경"]
-    assert asked and "병합할 수 없는 칸" in asked[0][2], asked
+    asked = [q for q in win.shown if q[0] == "question" and q[1] == "포함되지 않는 변경 내용"]
+    assert asked and "병합할 수 없는 셀" in asked[0][2], asked
     assert not os.path.exists(res)
 
 
@@ -235,7 +235,7 @@ def test_two_way_save_is_refused_when_the_path_box_differs(win2, tmp_path):
     view._staged[(1, 1)] = DIR_A2B
     view.panel_b.path_edit.setText(str(tmp_path / "other.xlsx"))   # Enter 없이
     view._save_staged("b")
-    assert ("warning", "저장하지 않음") in win2.seen
+    assert ("warning", "저장 중단") in win2.seen
     assert _vals(b, "S")[1] == ["1", "b1"]
 
 

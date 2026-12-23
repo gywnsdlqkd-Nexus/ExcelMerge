@@ -79,7 +79,7 @@ def test_matching_is_off_when_headers_are_identical(make_view):
     """맞추나 마나 같은 경우에는 화면에 아무 표시도 뜨면 안 된다."""
     v = make_view(SAME_A, SAME_B)
     assert v._diff_col_meta == [(0, 0), (1, 1)]
-    assert "이름으로 맞춤" not in v.status.currentMessage()
+    assert "열 이름 기준 비교" not in v.status.currentMessage()
 
 
 def test_a_new_comparison_clears_the_old_col_meta(make_view, qapp):
@@ -151,15 +151,15 @@ def test_the_key_column_keeps_its_own_colour(make_view):
 
 def test_the_status_says_columns_were_matched(make_view):
     msg = make_view().status.currentMessage()
-    assert "열을 이름으로 맞춤" in msg, msg
-    assert "B 전용 1열" in msg, msg
+    assert "열 이름 기준 비교" in msg, msg
+    assert "B에만 있는 열 1개" in msg, msg
 
 
 def test_a_only_columns_are_counted_too(make_view):
     a = [["ID", "MEMO", "VALUE"], ["k1", "메모", "10"]]
     b = [["ID", "VALUE"], ["k1", "10"]]
     msg = make_view(a, b).status.currentMessage()
-    assert "A 전용 1열" in msg, msg
+    assert "A에만 있는 열 1개" in msg, msg
 
 
 # ── 준비: 반대쪽에 없는 열은 뺀다 ───────────────────────────────────────────
@@ -240,7 +240,7 @@ def test_staging_only_unwritable_cells_stages_nothing(make_view, qapp, monkeypat
         qapp.processEvents()
     v._stage_selected(DIR_B2A)
     assert v._staged == {}, v._staged
-    assert told and "열을 새로 만드는" in told[-1], told
+    assert told and "열을 추가하는 병합" in told[-1], told
 
 
 class _FakeSignal:
@@ -316,7 +316,7 @@ def test_target_missing_column_header_refuses_instead_of_staging_new_rows(make_v
     finally:
         dv_mod.QMessageBox.information = orig
     assert not v._staged, f"고르지 않은 행이 준비됐다: {v._staged}"
-    assert shown and "반대쪽 파일에 없는 열" in shown[-1], shown
+    assert shown and "반대쪽 파일에 없습니다" in shown[-1], shown
     # 같은 새 행의 쓸 수 있는 칸을 고르면 그 행은 행째로(대상에 없는 열은 빼고)
     r7 = next(r for r, (ar, br) in enumerate(v._diff_row_meta) if ar is None)
     v.panel_b.table.get_selected_cells = lambda: {(r7, 1), (r7, col)}

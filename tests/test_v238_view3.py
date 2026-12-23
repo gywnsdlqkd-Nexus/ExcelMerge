@@ -136,7 +136,7 @@ def test_p4v_yours_over_an_auto_merged_theirs_change(win, tmp_path, key, left_ou
     view, *_x, res = _open(win, tmp_path, THEIRS, BASE, BASE, result=True)
     before = _decisions(view)
     msg = _stage(view, _cells(view, key), "r>b")
-    assert f"왼쪽 결정 {left_out}칸을 풀어 가운데 값을 유지" in msg, msg
+    assert f"왼쪽 병합 준비 {left_out}개 해제, 가운데 값 유지" in msg, msg
     assert not win.dialogs
     after = _decisions(view)
     view._undo_last()
@@ -168,7 +168,7 @@ def test_side_target_releases_the_opposite_decision(win, tmp_path, target, key):
     _stage(view, _cells(view, key), f"b>{target}")
     assert view._targets[target][0]
     msg = _stage(view, _cells(view, key), f"{other}>{target}")
-    assert "가운데 쪽 결정" in msg and "값을 유지" in msg
+    assert "가운데 쪽 병합 준비" in msg and "값 유지" in msg
     assert view._targets[target] == ({}, {}) and not view._dirty_t[target]
     view._undo_last()
     assert view._targets[target][0]
@@ -196,7 +196,7 @@ def test_new_row_keeps_blanks_of_the_picked_side(win, tmp_path, whole):
     view, l, *_ = _open(win, tmp_path, one, [*one, [5, "new", None]], [*one, [5, "new", "X"]])
     cells = _cells(view, "5")
     msg = _stage(view, cells if whole else cells[:1], "b>l")
-    assert "병합 준비 3칸" in msg and view.pending_cells() == 3
+    assert "병합 준비: 셀 3개" in msg and view.pending_cells() == 3
     assert set(view._targets["l"][0].values()) == {SRC_LEFT}         # 왼쪽을 가운데에 둔 모양의 왼쪽 = 가운데
     _save(view, "l")
     assert _vals(l)[-1] == ["5", "new", ""]
@@ -214,7 +214,7 @@ def test_p4v_new_row_from_one_side(win, tmp_path, whole):
     msg = _stage(view, _cells(view, "50") if whole else [(r, 1)], "l>b")
     want = {(r, c): SRC_LEFT for c in ((0, 1, 2, 3) if whole else (0, 1, 2))}
     assert view._staged == want
-    assert ("새 행의 충돌 1칸은 남김" in msg) is not whole
+    assert ("추가된 행의 충돌 1개" in msg) is not whole
     if not whole:                                      # 남긴 충돌만 오른쪽으로 — 먼저 정한 칸은 그대로
         _stage(view, [(r, 3)], "r>b")
         assert view._staged == {**want, (r, 3): SRC_RIGHT}
@@ -252,10 +252,10 @@ def test_new_row_with_a_busy_cell_is_refused_whole(win, tmp_path):
     _stage(view, [(r, 1)], "r>b")
     _stage(view, _cells(view, "5"), "b>l")
     assert view._targets["l"] == ({}, {})
-    assert "행 전체를 준비하지 않습니다" in win.dialogs[-1][1]
+    assert "행 전체를 함께 병합" in win.dialogs[-1][1]
     # 물리지 않은 행과 함께 고르면 그 행만 — 몇 행이 왜 빠졌는지와 실제 칸 수를 알린다
     msg = _stage(view, _cells(view, "5") + _cells(view, "6"), "b>l")
-    assert "병합 준비 3칸" in msg and "행 1개(5)은 다른 병합 준비에 물린 칸이 있어" in msg, msg
+    assert "병합 준비: 셀 3개" in msg and "행 1개(5) 제외됨" in msg, msg
     assert {k[0] for k in view._targets["l"][0]} == {_row(view, "6")}
 
 
@@ -283,7 +283,7 @@ def test_restaged_then_cancelled_saved_cell_is_asked(win, tmp_path, discard_answ
     assert view.pending_cells() == 0 and view.unmerged_unsaved() == 1
     discard_answer.answer = False
     view._run_refresh()
-    assert "병합을 푼 1칸" in discard_answer.calls[-1][1]
+    assert "병합을 취소한 셀 1개" in discard_answer.calls[-1][1]
 
 
 def test_undone_target_does_not_block_ctrl_s(win, tmp_path):
@@ -303,11 +303,11 @@ def test_three_way_05_kept_row_leaves_no_false_conflict(win, tmp_path):
     left = [H, [1, "a", "p"], [2, "L2", "q"], [3, "L3", "LW"]]
     view, *_x, res = _open(win, tmp_path, left, BASE, [H, [1, "a", "p"]], result=True)
     msg = _stage(view, [(_row(view, "2"), 1)], "l>b")
-    assert "값이 같은 충돌 2칸도 함께 정리" in msg
+    assert "값이 같은 충돌 2개 함께 해결됨" in msg
     _stage(view, [(_row(view, "3"), 1)], "l>b")
     assert view._count_open()[0] == 1                  # 3행 W 만
     _save(view)
-    assert any("고르지 않은 충돌 1칸" in t for _h, t in win.dialogs)
+    assert any("미해결 충돌: 셀 1개" in t for _h, t in win.dialogs)
     assert _vals(res) == [H, ["1", "a", "p"], ["2", "L2", "q"], ["3", "L3", "r"]]
 
 
@@ -318,10 +318,10 @@ def test_p4v_result_can_be_saved_with_nothing_to_merge(win, tmp_path):
     assert view.save_btn.isEnabled() and view.result_unsaved()
     assert _save(view).startswith("저장 완료")
     assert _vals(res) == _vals(b) and not view.result_unsaved()
-    assert "바뀐 칸 없음" in win.dialogs[-1][1]
+    assert "변경된 셀 없음" in win.dialogs[-1][1]
     assert not view.save_btn.isEnabled()
     before = os.stat(res).st_mtime_ns
-    assert _save(view) == "저장할 변경이 없습니다." and os.stat(res).st_mtime_ns == before
+    assert _save(view) == "저장할 변경 내용이 없습니다." and os.stat(res).st_mtime_ns == before
 
 
 def test_p4v_empty_save_keeps_the_guards(win, tmp_path):
@@ -331,17 +331,17 @@ def test_p4v_empty_save_keeps_the_guards(win, tmp_path):
     view, *_x, res = _open(win, tmp_path, {"Data": col, "Other": col}, {"Data": BASE, "Other": BASE},
                            {"Data": BASE, "Other": BASE}, result=True)
     _save(view)
-    assert win.dialogs[-1][0] == "열어 보지 않은 시트" and not os.path.exists(res)
+    assert win.dialogs[-1][0] == "확인하지 않은 시트" and not os.path.exists(res)
     view.sheet_tabs.setCurrentIndex(1)
     assert _wait(lambda: view._current_sheet == "Other" and _done(view))
     win.answer = dv.QMessageBox.No
     _save(view)
-    assert "[Data] 들어가지 않는 열: NEW(왼쪽, 4칸)" in win.dialogs[-1][1]
+    assert "[Data] 가운데 파일에 없는 열: NEW(왼쪽, 셀 4개)" in win.dialogs[-1][1]
     assert not os.path.exists(res) and view.result_unsaved()
     _xlsx(res, {"Data": ONE})                          # 결과 파일이 밖에서 생겼다
     win.answer = dv.QMessageBox.Yes
     _save(view)
-    assert "밖에서 바뀌었습니다" in win.dialogs[-1][1] and _vals(res)[1] == ["1", "a", "p"]
+    assert "외부에서 변경되어" in win.dialogs[-1][1] and _vals(res)[1] == ["1", "a", "p"]
 
 
 def test_save_is_not_offered_until_the_comparison_finishes(win, tmp_path):
@@ -377,15 +377,15 @@ def test_effects_in_status_and_save_dialog_cover_all_sheets(win, tmp_path):
     _select(view, [(1, 1)])
     assert _wait(lambda: view._formulas.get("Data"))
     msg = _stage(view, _all(view), "l>b")
-    assert ("수식 1칸이 값으로 바뀜 · 값이 있던 1칸이 빈칸이나 오류 값(#N/A 등)이 됨 · "
-            "새 행 1개는 화면 자리가 아니라 시트 끝에 붙음") in msg, msg
+    assert ("값으로 대체되는 수식 1개 · 빈 셀 또는 오류 값으로 대체되는 셀 1개 · "
+            "시트 끝에 추가되는 행 1개") in msg, msg
     view.sheet_tabs.setCurrentIndex(1)
     assert _wait(lambda: view._current_sheet == "Other" and _done(view))
     _stage(view, [(1, 1)], "l>b")
     msg = _save(view)
-    assert "고친 칸 3개 · 새 행 1개" in msg, msg
+    assert "수정된 셀 3개 · 새 행 1개" in msg, msg
     text = win.dialogs[-1][1]
-    assert "수식 1칸이 값으로 바뀜 · 값이 있던 2칸이 빈칸이나 오류 값(#N/A 등)이 됨 · 새 행 1개는" in text, text
+    assert "값으로 대체되는 수식 1개 · 빈 셀 또는 오류 값으로 대체되는 셀 2개 · 시트 끝에 추가되는 행 1개" in text, text
     # 실제 파일과 맞는 숫자인가
     assert _vals(paths[1]) == [H, ["1", "", "11"], ["2", "b", "20"], ["9", "z", "90"], ["4", "n", "40"]]
     assert _vals(paths[1], "Other")[1] == ["1", "", "10"]
@@ -396,12 +396,12 @@ def test_left_out_columns_are_named_with_a_limit(win, tmp_path):
     left = [H + names, *([*r, *["x"] * 7] for r in BASE[1:])]
     right = [H + ["R0"], *([*r, "y"] for r in BASE[1:])]
     view, *_ = _open(win, tmp_path, left, BASE, right, result=True)
-    line = next(x for x in view._left_out_report() if "들어가지 않는 열" in x)
-    assert "N0(왼쪽, 4칸)" in line and "외 3개" in line and "N5" not in line, line
+    line = next(x for x in view._left_out_report() if "가운데 파일에 없는 열" in x)
+    assert "N0(왼쪽, 셀 4개)" in line and "외 3개" in line and "N5" not in line, line
     sub = tmp_path / "right_only"
     sub.mkdir()
     view, *_ = _open(win, sub, BASE, BASE, right, result=True)
-    assert any("들어가지 않는 열: R0(오른쪽, 4칸)" in x for x in view._left_out_report())
+    assert any("가운데 파일에 없는 열: R0(오른쪽, 셀 4개)" in x for x in view._left_out_report())
 
 
 def test_read_only_mark_tooltip_and_reason(win, tmp_path):

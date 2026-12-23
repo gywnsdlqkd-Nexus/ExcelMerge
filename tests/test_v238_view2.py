@@ -153,7 +153,7 @@ def test_decisions_are_refused_while_saving(win, dialogs, tmp_path):
         _select(v, [(1, 1), (n, 1)])
         act()
         assert v._staged == before and len(v._undo_stack) == undo
-        assert v.status.currentMessage() == "저장하는 중입니다 — 끝난 뒤에 하세요."
+        assert v.status.currentMessage() == "저장 중입니다. 완료된 후 다시 시도하세요."
         assert not v.status._bar.isHidden(), "안내가 저장 진행 막대를 껐다"
     _idle(v)
     assert v.status._bar.isHidden()
@@ -192,25 +192,25 @@ def test_staging_and_saving_say_what_gets_overwritten(win, dialogs, tmp_path):
     assert v._formula_flags["a"] is None
     v._stage_selected(DIR_B2A)                       # 플래그가 오기 전
     msg = v.status.currentMessage()
-    assert msg.startswith("병합 준비 완료 — 5개 셀 대기 중") and "수식" not in msg
-    assert "값이 있던 1칸이 빈칸이나 오류 값(#N/A 등)이 됨" in msg and "새 행 1개는" in msg
+    assert msg.startswith("병합 준비: 셀 5개") and "수식" not in msg
+    assert "빈 셀 또는 오류 값으로 대체되는 셀 1개" in msg and "시트 끝에 추가되는 행 1개" in msg
     assert _wait(lambda: v._formula_flags["a"] is not None)
     assert v._formula_flags == {"a": {(1, 1), (3, 1)}, "b": set()}
     msg = v.status.currentMessage()                  # 플래그가 오면 같은 안내를 고쳐 쓴다
-    assert "수식 1칸이 값으로 바뀜 · 값이 있던 1칸이 빈칸이나 오류 값(#N/A 등)이 됨 · 새 행 1개는" in msg
-    assert msg.startswith("병합 준비 완료 — 5개 셀 대기 중") and "'저장'을 클릭" in msg
+    assert "값으로 대체되는 수식 1개 · 빈 셀 또는 오류 값으로 대체되는 셀 1개 · 시트 끝에 추가되는 행 1개" in msg
+    assert msg.startswith("병합 준비: 셀 5개") and "[저장]을 클릭" in msg
 
     _stage(v, [(_row(v, "4"), 1)], DIR_B2A)          # 숫자는 준비 전체 기준
-    assert "수식 2칸이 값으로 바뀜" in v.status.currentMessage()
+    assert "값으로 대체되는 수식 2개" in v.status.currentMessage()
     v._undo()
-    assert "수식 1칸이 값으로 바뀜" in v.status.currentMessage()
+    assert "값으로 대체되는 수식 1개" in v.status.currentMessage()
     v._save_staged("a")
     _idle(v)
     assert _rows(a) == [["ID", "V", "W"], ["1", "20", None], ["3", "c", "c"], ["4", "=2+2", "d"],
                         ["2", "n", "n"]], "안내한 대로 저장되지 않았다"
     done = dialogs.of("저장 완료")[0]
-    assert done.startswith("5개 셀이 파일에 저장됐습니다.\n")
-    assert "수식 1칸이 값으로 바뀜 · 값이 있던 1칸이 빈칸이나 오류 값(#N/A 등)이 됨 · 새 행 1개는" in done
+    assert done.startswith("셀 5개를 저장했습니다.\n")
+    assert "값으로 대체되는 수식 1개 · 빈 셀 또는 오류 값으로 대체되는 셀 1개 · 시트 끝에 추가되는 행 1개" in done
 
 
 def test_both_directions_are_added_up(win, tmp_path):
@@ -220,7 +220,7 @@ def test_both_directions_are_added_up(win, tmp_path):
     _stage(v, [(1, 1)], DIR_B2A)
     assert _wait(lambda: v._formula_flags["a"] is not None)
     _stage(v, [(2, 1)], DIR_A2B)
-    assert "수식 2칸이 값으로 바뀜" in v.status.currentMessage()
+    assert "값으로 대체되는 수식 2개" in v.status.currentMessage()
 
 
 def test_late_flags_do_not_cover_another_message(win, tmp_path):
@@ -245,7 +245,7 @@ def test_the_saved_message_includes_other_sheets_and_their_flags(win, dialogs, t
     v._save_staged("a")
     _idle(v)
     done = dialogs.of("저장 완료")[0]
-    assert "수식 1칸이 값으로 바뀜 · 값이 있던 1칸이 빈칸이나 오류 값(#N/A 등)이 됨 · 새 행 1개는" in done
+    assert "값으로 대체되는 수식 1개 · 빈 셀 또는 오류 값으로 대체되는 셀 1개 · 시트 끝에 추가되는 행 1개" in done
 
 
 def test_a_sheet_left_and_reopened_keeps_its_flags(win, tmp_path):
@@ -324,7 +324,7 @@ def test_preview_of_one_file_and_the_first_block_after_open(win, dialogs, tmp_pa
     a, b = _xlsx(tmp_path / "a.xlsx", {"S": A1}), _xlsx(tmp_path / "b.xlsx", {"S": B1})
     read_only(a)
     v = win.open_file_compare(a, "")
-    assert _wait(lambda: v.status.currentMessage().startswith("A 파일 로드 완료"))
+    assert _wait(lambda: v.status.currentMessage().startswith("A 파일 불러오기 완료"))
     assert _ro(v) == (True, False) and mn.READ_ONLY_HINT in v.panel_a.save_btn.toolTip()
     v.panel_b.set_path(b)
     v.panel_b.file_loaded.emit(b)

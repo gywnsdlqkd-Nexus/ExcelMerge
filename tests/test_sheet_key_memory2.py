@@ -44,7 +44,7 @@ def _wait(pred, timeout=20.0):
 
 def _compared(view):
     msg = view.status.currentMessage()
-    return bool(view._diff_matrix) and (msg.startswith("비교 완료") or msg.startswith("키 헤더"))
+    return bool(view._diff_matrix) and (msg.startswith("비교 완료") or msg.startswith("키: "))
 
 
 @pytest.fixture
@@ -361,4 +361,4 @@ def test_key_change_still_reports_dropped_rows(win, tmp_path):
     view._on_key_col_changed(1)                      # ItemID — 중복(100 두 번)
     assert _wait(lambda: view._key_col == 1 and _compared(view))
     msg = view.status.currentMessage()
-    assert msg.startswith("키 헤더") and "키 중복/공백으로 비교에서 제외" in msg, msg
+    assert msg.startswith("키: ") and "키가 중복되거나 비어 있는 행" in msg, msg

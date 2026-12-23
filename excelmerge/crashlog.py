@@ -73,7 +73,7 @@ def install():
             if QApplication.instance() is not None:
                 QMessageBox.critical(
                     None, "오류 발생",
-                    "오류가 발생했습니다. 자세한 내용이 아래 파일에 기록됐습니다:\n"
+                    "예기치 않은 오류가 발생했습니다. 자세한 내용은 다음 파일에서 확인할 수 있습니다.\n"
                     + log_path() + "\n\n" + f"{exctype.__name__}: {value}")
         except Exception:
             pass

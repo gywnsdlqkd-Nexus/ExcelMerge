@@ -319,7 +319,7 @@ def test_status_message_reports_the_copied_size(dv):
     r1, r2 = _body_rows(dv, 2)
     tbl = _select(dv, r1, 4, r2, 6)
     _press_copy(tbl)
-    assert seen and seen[-1] == "2행 × 3열 복사됨"
+    assert seen and seen[-1] == "복사 완료: 2행 × 3열"
 
 
 def test_empty_selection_leaves_the_clipboard_alone(dv):
@@ -331,4 +331,4 @@ def test_empty_selection_leaves_the_clipboard_alone(dv):
     QApplication.instance().clipboard().setText("<이전 값>")
     _press_copy(tbl)
     assert _clip() == "<이전 값>"
-    assert seen and "없습니다" in seen[-1]
+    assert seen and "복사할 셀을 선택하세요" in seen[-1]

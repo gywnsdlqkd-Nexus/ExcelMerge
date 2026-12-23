@@ -199,7 +199,7 @@ def test_poisoned_native_before_is_not_trusted(tmp_path, monkeypatch, mode):
     _seed(p, "S", [["999", ""], ["", "1"]], loaders.PROV_NATIVE)
     _wrong_a1_writer(monkeypatch)
     n0 = native.stats().get("load_values", {}).get("attempts", 0)
-    with pytest.raises(ValueError, match="저장 검증 실패"):
+    with pytest.raises(ValueError, match="저장 결과를 확인하는 중 오류"):
         xlsx_writer._write_patches_to_file(p, {"B2": "5"}, sheet_name="S")
     assert open(p, "rb").read() == before
     assert not [n for n in os.listdir(tmp_path) if n.endswith(".tmp_merge")]

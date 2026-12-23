@@ -470,8 +470,8 @@ class DiffTableModel(QAbstractTableModel):
                 return HEADER_NORMAL_BG
             if role == Qt.ToolTipRole:
                 if self.one_sided_col(section):
-                    return ("이 열은 한쪽 파일에만 있습니다 — 같은 이름의 열이 "
-                            "반대편에 없습니다.")
+                    return ("이 열은 한쪽 파일에만 있습니다. 반대쪽 파일에는 "
+                            "같은 이름의 열이 없습니다.")
                 return None
             if role == Qt.ForegroundRole:
                 return HEADER_EXCL_FG if (section in self._excluded

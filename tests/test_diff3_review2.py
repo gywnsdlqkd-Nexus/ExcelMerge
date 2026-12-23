@@ -202,9 +202,9 @@ def test_p4v_save_asks_about_added_or_deleted_sheets(win, tmp_path):
         win, tmp_path, {"Data": [H, [1, "A", "p"]], "Added": [H, [100, "new", "x"]]},
         {"Data": [H, [1, "a", "p"]]}, {"Data": [H, [1, "a", "p"]]}, result=True)
     assert _wait(lambda: view._changed_sheets is not None)
-    ANSWER["결과에 빠지는 변경"] = QMessageBox.No
+    ANSWER["포함되지 않는 변경 내용"] = QMessageBox.No
     _save(view)
-    assert ("question", "결과에 빠지는 변경") in win.shown
+    assert ("question", "포함되지 않는 변경 내용") in win.shown
     assert not os.path.exists(res), "시트가 빠진다는 걸 묻지 않고 썼다"
 
 

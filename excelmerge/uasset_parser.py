@@ -795,7 +795,7 @@ def _load_uasset_fallback_matrix(buf: bytes) -> list[list[str]]:
         for i, s in enumerate(names):
             matrix.append([f"name[{i}]", s])
     else:
-        matrix.append(["warning", "Name Table 디코드 실패 — 헤더만 표시"])
+        matrix.append(["warning", "이름 테이블을 해석할 수 없어 헤더만 표시합니다"])
     return matrix
 
 

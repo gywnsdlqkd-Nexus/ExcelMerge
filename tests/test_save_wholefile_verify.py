@@ -124,7 +124,7 @@ def test_a_row_that_should_vanish_but_survives_is_caught(tmp_path, monkeypatch):
         return real(data, patches, insert_rows, set(), *a, **k)
 
     monkeypatch.setattr(xw, "_patch_sheet_xml", drop_the_delete)
-    with pytest.raises(ValueError, match="저장 검증 실패"):
+    with pytest.raises(ValueError, match="저장 결과를 확인하는 중 오류"):
         _write_patches_to_file(p, {"A2": "", "B2": "", "C2": ""},
                                delete_row_nums={2})
     assert open(p, "rb").read() == before, "검증 실패인데 원본이 바뀌었다"
@@ -141,7 +141,7 @@ def test_an_untouched_cell_that_changed_is_caught(tmp_path, monkeypatch):
         return real(data, {**patches, "C3": "몰래 바꾼 값"}, *a, **k)
 
     monkeypatch.setattr(xw, "_patch_sheet_xml", also_touch_c3)
-    with pytest.raises(ValueError, match="저장 검증 실패"):
+    with pytest.raises(ValueError, match="저장 결과를 확인하는 중 오류"):
         _write_patches_to_file(p, {"B1": "새값"})
     assert open(p, "rb").read() == before
 
@@ -167,7 +167,7 @@ def test_a_value_written_to_the_wrong_column_is_caught(tmp_path, monkeypatch):
         return real(data, moved, *a, **k)
 
     monkeypatch.setattr(xw, "_patch_sheet_xml", shift_one_column)
-    with pytest.raises(ValueError, match="저장 검증 실패"):
+    with pytest.raises(ValueError, match="저장 결과를 확인하는 중 오류"):
         _write_patches_to_file(p, {"B2": "새값"})
     assert open(p, "rb").read() == before
 

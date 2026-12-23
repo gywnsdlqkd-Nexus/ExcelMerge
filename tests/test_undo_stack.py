@@ -126,7 +126,7 @@ def test_undo_on_empty_stack_is_reported(dv):
     """무음 no-op 이면 사용자가 '먹혔는지' 알 수 없다 — 상태바에 남긴다."""
     dv._undo_stack.clear()
     dv._undo()
-    assert "되돌릴" in dv.status.currentMessage()
+    assert "실행 취소할 작업" in dv.status.currentMessage()
 
 
 # ── 취소(unstage)도 되돌릴 수 있어야 한다 ─────────────────────────────────────

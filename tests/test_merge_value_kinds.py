@@ -367,7 +367,7 @@ def test_a_1904_date_below_serial_one_is_not_written_as_day_zero(tmp_path):
         got = ws.cell(2, 2).value
         assert got not in (0, 0.25) and not isinstance(got, datetime.time), (k, got, out)
         if "error" in out:
-            assert "저장 검증 실패" in out["error"], out
+            assert "저장 결과를 확인하는 중 오류" in out["error"], out
             assert open(b, "rb").read() == before, k
         else:
             assert got == datetime.datetime(1904, 1, 1) + datetime.timedelta(days=serial), (k, got)

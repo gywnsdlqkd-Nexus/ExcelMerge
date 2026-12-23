@@ -698,7 +698,7 @@ class FreezeController(QObject):
             m.addSeparator()
 
         if col == host._key_col:
-            m.addAction("🔓  키 열 해제 (ROW 순서 기반 비교)").triggered.connect(
+            m.addAction("🔓  키 열 해제 (행 순서로 비교)").triggered.connect(
                 lambda: host.key_col_changed.emit(-1))
         else:
             letter = get_column_letter(col + 1)
@@ -716,12 +716,12 @@ class FreezeController(QObject):
         if to_exclude:
             lbl = ", ".join(get_column_letter(c + 1) for c in to_exclude)
             m.addAction(exclude_header_icon(),
-                        f"변경 검사에서 제외  [{lbl}열]").triggered.connect(
+                        f"비교에서 제외  [{lbl}열]").triggered.connect(
                 lambda _=False, cs=to_exclude: host.columns_exclude_set.emit(cs, True))
         if to_unexclude:
             lbl = ", ".join(get_column_letter(c + 1) for c in to_unexclude)
             m.addAction(reset_header_icon(),
-                        f"검사 제외 해제  [{lbl}열]").triggered.connect(
+                        f"비교 제외 해제  [{lbl}열]").triggered.connect(
                 lambda _=False, cs=to_unexclude: host.columns_exclude_set.emit(cs, False))
         m.popup(ch.mapToGlobal(pos))
 
@@ -2270,7 +2270,7 @@ class ExcelTableView(QTableView):
         act_key_clear = act_key_set = None
         if not multi:
             if col == self._key_col:
-                act_key_clear = menu.addAction("🔓  키 열 해제 (ROW 순서 기반 비교)")
+                act_key_clear = menu.addAction("🔓  키 열 해제 (행 순서로 비교)")
             else:
                 # 키 아이콘을 함께 노출해 키 지정 동작임을 시각적으로 표시.
                 act_key_set = menu.addAction(
@@ -2288,11 +2288,11 @@ class ExcelTableView(QTableView):
         if to_exclude:
             lbl = ", ".join(get_column_letter(c + 1) for c in to_exclude)
             act_excl = menu.addAction(
-                exclude_header_icon(), f"변경 검사에서 제외  [{lbl}열]")
+                exclude_header_icon(), f"비교에서 제외  [{lbl}열]")
         if to_unexclude:
             lbl = ", ".join(get_column_letter(c + 1) for c in to_unexclude)
             act_unexcl = menu.addAction(
-                reset_header_icon(), f"검사 제외 해제  [{lbl}열]")
+                reset_header_icon(), f"비교 제외 해제  [{lbl}열]")
 
         act = menu.exec_(header.mapToGlobal(pos))
         if act is None:

@@ -205,7 +205,7 @@ def _open(url: str, timeout: int, headers=None):
     if m:
         sep = "&" if "?" in url else "?"
         return opener.open(url + f"{sep}confirm={m.group(1).decode()}", timeout=timeout)
-    raise RuntimeError("Google Drive 다운로드 확인 페이지를 처리하지 못했습니다.")
+    raise RuntimeError("업데이트 파일을 다운로드하지 못했습니다.")
 
 
 # ── 워커 ─────────────────────────────────────────────────────────────────────
@@ -264,7 +264,7 @@ class UpdateDownloadWorker(QThread):
                         got += len(chunk)
                         self.progress.emit(got, total)
             if self.sha256 and _sha256(tmp) != self.sha256:
-                raise ValueError("체크섬 불일치 — 파일이 손상됐거나 변조됐을 수 있습니다.")
+                raise ValueError("다운로드한 파일이 손상되었습니다. 다시 시도하세요.")
             self.done.emit(tmp)
         except Exception as e:
             try:
@@ -379,15 +379,15 @@ def _on_manifest(win, manifest, silent: bool, on_state=None):
                  else is_newer(manifest.get("version", ""), __version__))
     if not manifest:
         if not silent:
-            QMessageBox.warning(win, "업데이트", "업데이트 정보를 가져오지 못했습니다(네트워크/URL 확인).")
+            QMessageBox.warning(win, "업데이트", "업데이트 정보를 가져오지 못했습니다. 네트워크 연결을 확인하세요.")
         return
     if not is_newer(manifest["version"], __version__):
         if not silent:
-            QMessageBox.information(win, "업데이트", f"이미 최신 버전입니다 (v{__version__}).")
+            QMessageBox.information(win, "업데이트", f"최신 버전을 사용 중입니다 (v{__version__}).")
         return
     if not manifest["url"]:
         if not silent:
-            QMessageBox.warning(win, "업데이트", "새 버전은 있으나 다운로드 링크가 없습니다.")
+            QMessageBox.warning(win, "업데이트", "새 버전의 다운로드 정보를 찾을 수 없습니다.")
         return
 
     # 업데이트는 사용자가 '업데이트 확인'을 눌렀을 때만 일어난다 — 받을지 여부도 묻는다.
@@ -398,16 +398,16 @@ def _on_manifest(win, manifest, silent: bool, on_state=None):
         if not silent:
             QMessageBox.information(
                 win, "업데이트",
-                "개발(비패키지) 실행 상태에서는 자동 교체를 할 수 없습니다.\n"
-                f"수동으로 v{manifest['version']}을 받으세요:\n{manifest['url']}")
+                "설치된 프로그램에서만 자동 업데이트를 사용할 수 있습니다.\n"
+                f"다음 주소에서 v{manifest['version']}을(를) 다운로드하세요.\n{manifest['url']}")
         return
 
     # 두 줄로 끝낸다. 예전엔 릴리스 노트 앞 6줄을 그대로 붙였는데, GitHub 본문이
     # 마크다운이라 '## 제목'·'**굵게**' 기호가 그대로 노출돼 창만 장황해졌다.
     if QMessageBox.question(
             win, "업데이트",
-            f"최신 업데이트 버전(v{manifest['version']})이 있습니다.\n"
-            "업데이트하시겠습니까?",
+            f"새 버전(v{manifest['version']})을 사용할 수 있습니다.\n"
+            "지금 업데이트하시겠습니까?",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.Yes) != QMessageBox.Yes:
         return
@@ -416,7 +416,7 @@ def _on_manifest(win, manifest, silent: bool, on_state=None):
 
 
 def _download_and_apply(win, manifest):
-    dlg = QProgressDialog("업데이트 다운로드 중…", "취소", 0, 100, win)
+    dlg = QProgressDialog("업데이트를 다운로드하는 중...", "취소", 0, 100, win)
     dlg.setWindowTitle("업데이트")
     dlg.setAutoClose(False)
     dlg.setAutoReset(False)
@@ -439,7 +439,7 @@ def _download_and_apply(win, manifest):
         if st["canceling"]:
             return   # 사용자 취소는 아래 _cancel_and_quit에서 종료 처리(중복 경고 방지)
         # 네트워크 등 실제 실패 — 락아웃을 피하기 위해 경고만 하고 현재 버전으로 계속 진행.
-        QMessageBox.warning(win, "업데이트 실패", f"업데이트를 완료하지 못했습니다:\n{m}")
+        QMessageBox.warning(win, "업데이트 실패", f"업데이트를 완료하지 못했습니다.\n\n{m}")
 
     def _ok(path):
         dlg.close()
@@ -447,7 +447,7 @@ def _download_and_apply(win, manifest):
             from PyQt5.QtWidgets import QApplication
             QApplication.quit()   # 배치가 교체 후 재실행
         else:
-            QMessageBox.warning(win, "업데이트 실패", "교체 프로세스를 시작하지 못했습니다.")
+            QMessageBox.warning(win, "업데이트 실패", "업데이트 설치 프로그램을 시작하지 못했습니다.")
 
     def _cancel():
         # 취소하면 받던 것만 버리고 **앱은 그대로 쓴다**. 예전에는 '최신 버전으로만 이용'

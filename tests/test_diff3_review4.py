@@ -136,7 +136,7 @@ def test_three_way_save_refuses_when_the_path_box_differs(win, tmp_path):
     view._auto_merge()
     view.panel_b.path_edit.setText(other)          # Enter 없이
     view._save()
-    assert ("warning", "저장하지 않음") in win.shown
+    assert ("warning", "저장 중단") in win.shown
     assert _vals(b)[1] == ["1", "a"] and _vals(other)[1] == ["9", "zz"]
 
 

@@ -188,7 +188,7 @@ def test_nothing_changes_while_the_merge_runs(folder):
                 lambda: f.view._on_folder_chosen("a", str(f.b))):
         f.view.status.showMessage("")
         act()
-        assert "병합이 끝난 뒤에" in f.msg()
+        assert "파일을 복사하는 중입니다" in f.msg()
         assert not f.view.merge_btn_a.isEnabled() and not f.view.merge_btn_b.isEnabled()
     assert f.view._scan_token == token and len(f.questions) == 1
     assert f.view.folder_a() == str(f.a) == f.view.path_a.text()
@@ -227,7 +227,7 @@ def test_staged_file_whose_pair_changed_is_dropped_with_a_note(folder, change):
         f.write("b", name, "딴것")
     assert f.settle()
     assert f.staged() == {"b.csv": DIR_A2B}
-    assert "1개의 병합 준비를 풀었습니다" in f.msg() and name in f.msg(), f.msg()
+    assert "1개의 병합 준비 해제됨" in f.msg() and name in f.msg(), f.msg()
     f.view._merge_execute("b")
     assert f.settle()
     assert f.text("b", name) == {"source gone": "B", "target appeared": "딴것"}.get(change)
@@ -294,7 +294,7 @@ def test_folder_change_blocks_staging_until_the_new_list(folder, tmp_path):
     f.view._on_folder_chosen("b", str(other))
     assert f.staged() == {}
     f.stage("c.csv")
-    assert f.staged() == {} and "목록을 읽은 뒤에" in f.msg()
+    assert f.staged() == {} and "목록을 불러오는 중" in f.msg()
     assert f.settle()
     f.stage("c.csv")
     assert f.staged() == {"c.csv": DIR_A2B}

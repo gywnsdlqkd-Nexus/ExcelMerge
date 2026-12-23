@@ -322,5 +322,5 @@ def test_update_prompt_is_two_short_lines(win, monkeypatch):
                      silent=False)
     assert seen, "확인 창이 뜨지 않았다"
     msg = seen[0]
-    assert msg == "최신 업데이트 버전(v999)이 있습니다.\n업데이트하시겠습니까?", repr(msg)
+    assert msg == "새 버전(v999)을 사용할 수 있습니다.\n지금 업데이트하시겠습니까?", repr(msg)
     assert "##" not in msg and "**" not in msg, "릴리스 노트가 창에 새어 나왔다"

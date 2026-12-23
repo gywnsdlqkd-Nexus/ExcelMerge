@@ -109,7 +109,7 @@ def test_bad_write_does_not_touch_the_original(tmp_path, monkeypatch):
         return real(data, {ref: "엉뚱한값" for ref in patches}, *a, **k)
 
     monkeypatch.setattr(xw, "_patch_sheet_xml", sabotage)
-    with pytest.raises(ValueError, match="저장 검증 실패"):
+    with pytest.raises(ValueError, match="저장 결과를 확인하는 중 오류"):
         _write_patches_to_file(p, {"B2": "새값"})
 
     assert open(p, "rb").read() == before, "검증에 실패했는데 원본이 바뀌었다"
@@ -221,7 +221,7 @@ def test_verification_still_catches_a_bad_write_with_deletes(tmp_path, monkeypat
     monkeypatch.setattr(
         xw, "_patch_sheet_xml",
         lambda data, patches, *a, **k: real(data, {r: "엉뚱" for r in patches}, *a, **k))
-    with pytest.raises(ValueError, match="저장 검증 실패"):
+    with pytest.raises(ValueError, match="저장 결과를 확인하는 중 오류"):
         _write_patches_to_file(p, {"B4": "새값"}, delete_row_nums={2})
     assert open(p, "rb").read() == before, "검증 실패인데 원본이 바뀌었다"
 

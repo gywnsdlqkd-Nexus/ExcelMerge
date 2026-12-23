@@ -53,7 +53,7 @@ class PreviewWorker(QThread):
                 last_emit[0] = now
                 label = "A" if self.side == "a" else "B"
                 self.progress.emit(
-                    f"{label} 파일 로딩 중... {_fmt_progress(done_rows, total_rows)}")
+                    f"{label} 파일을 불러오는 중... {_fmt_progress(done_rows, total_rows)}")
                 self.progress_n.emit(int(done_rows or 0), int(total_rows or 0))
 
             # 네이티브 집계 단위 = 이 읽기 한 번(읽기 설계 v2 8.2).
@@ -104,7 +104,7 @@ class LoadWorker(QThread):
                         totals = [t for _, t in counts.values()]
                         # 양쪽 total 을 모두 알 때만 확정, 하나라도 미상이면 0(불확정).
                         total_sum = sum(totals) if all(t for t in totals) else 0
-                    self.progress.emit("로딩 중... " + " · ".join(parts))
+                    self.progress.emit("불러오는 중... " + " · ".join(parts))
                     self.progress_n.emit(int(done_sum), int(total_sum))
                 return _on_progress
 
@@ -117,7 +117,7 @@ class LoadWorker(QThread):
                 return load_values_any(path, _make_progress(side), self.sheet_name,
                                        native_scope=scope)
 
-            self.progress.emit("A/B 파일 병렬 로딩 중...")
+            self.progress.emit("A/B 파일을 불러오는 중...")
             try:
                 with ThreadPoolExecutor(max_workers=2) as ex:
                     fa = ex.submit(_load, self.path_a, "a")
@@ -127,7 +127,7 @@ class LoadWorker(QThread):
             finally:
                 log.info(scope.finish())
 
-            self.progress.emit("로딩 완료 — 비교 계산 중...")
+            self.progress.emit("비교하는 중...")
             self.done.emit(a, b)
         except Exception as e:
             self.error.emit(str(e))

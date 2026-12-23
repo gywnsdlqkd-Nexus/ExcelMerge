@@ -131,12 +131,12 @@ def test_row_order_mode_drops_staged_cells_and_says_so(opened):
     view, a, b = opened
     view._key_col = -1
     view._recompute_diff()
-    assert _wait(lambda: view.status.currentMessage().startswith("키 헤더"))
+    assert _wait(lambda: view.status.currentMessage().startswith("키: "))
     view._staged[(1, 1)] = DIR_A2B           # 저장할 쪽
     view._staged[(2, 1)] = DIR_B2A           # 남겨 두려던 쪽
     _save(view, "b")
     assert view._staged == {}
-    assert "1개는 다시 찾지 못해 해제됨" in view.status.currentMessage()
+    assert "대상을 찾을 수 없는 병합 준비 1개 해제됨" in view.status.currentMessage()
 
 
 def test_new_rows_are_appended_in_screen_order():

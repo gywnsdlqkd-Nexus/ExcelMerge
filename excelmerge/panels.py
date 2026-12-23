@@ -62,7 +62,7 @@ class FilePanel(QWidget):
         self.read_only_label.setVisible(False)
         header.addWidget(self.read_only_label)
         self._want_drop_hint = drop_hint
-        self._drop_hint = QLabel("  엑셀/CSV/JSON/uasset 파일 또는 폴더를 여기에 끌어다 놓으세요")
+        self._drop_hint = QLabel("  Excel, CSV, JSON, uasset 파일 또는 폴더를 끌어다 놓으세요")
         self._drop_hint.setStyleSheet("color: #888; font-size: 9pt;")
         self._drop_hint.setFont(ui_font(9))
         header.addWidget(self._drop_hint)
@@ -76,7 +76,7 @@ class FilePanel(QWidget):
         # 저장하지 않은 병합 준비가 경로칸 Enter·끌어 놓기 한 번에 조용히 사라졌다(검수 tabs_loading-01).
         self.load_guard = None
         self._accepted_path = ""     # 마지막으로 받아들인 경로 — 거절하면 경로칸을 이것으로 되돌린다
-        self.path_edit.setPlaceholderText("파일/폴더 경로 입력(Enter) 또는 드래그·찾아보기...")
+        self.path_edit.setPlaceholderText("파일 또는 폴더 경로를 입력하거나 끌어다 놓으세요")
         # 편집 가능 — 파일/폴더 경로를 직접 입력·붙여넣기(Enter로 로드). 표준 편집
         # 컨텍스트 메뉴(붙여넣기)를 쓰도록 CustomContextMenu는 지정하지 않는다.
         self.path_edit.file_dropped.connect(self._on_file_dropped)
@@ -282,19 +282,19 @@ class FilePanel(QWidget):
         sm = tbl.selectionModel()
         indexes = sm.selectedIndexes() if sm is not None else []
         if not indexes:
-            self.status_message.emit("복사할 선택 영역이 없습니다.")
+            self.status_message.emit("복사할 셀을 선택하세요.")
             return
         picked = {(idx.row(), idx.column()) for idx in indexes}
         rows = sorted({r for r, _c in picked if tbl._navigable(AX_ROW, r)})
         cols = sorted({c for _r, c in picked if tbl._navigable(AX_COL, c)})
         if not rows or not cols:
-            self.status_message.emit("선택한 행/열이 화면에 없어 복사하지 않았습니다.")
+            self.status_message.emit("선택한 셀이 표시되지 않아 복사할 수 없습니다.")
             return
         lines = ["\t".join(_tsv_cell(model.display_text(r, c)) if (r, c) in picked else ""
                            for c in cols)
                  for r in rows]
         QApplication.clipboard().setText("\r\n".join(lines))
-        self.status_message.emit(f"{len(rows)}행 × {len(cols)}열 복사됨")
+        self.status_message.emit(f"복사 완료: {len(rows)}행 × {len(cols)}열")
 
     # 폴더 선택용 센티넬 파일명 — 네이티브 파일 대화상자에서 이 이름으로 '열기'하면
     # 해당 폴더를 폴더 비교로 처리한다(Windows엔 파일+폴더 동시 선택 대화상자가 없어 우회).
@@ -321,7 +321,7 @@ class FilePanel(QWidget):
         current = self.path_edit.text().strip()
         init_dir = (os.path.dirname(current) if current and os.path.exists(current)
                     else os.path.expanduser("~"))
-        dlg = QFileDialog(self, "비교할 파일 선택 — 폴더는 해당 폴더로 이동 후 '열기'")
+        dlg = QFileDialog(self, "비교할 파일 또는 폴더 선택")
         dlg.setAcceptMode(QFileDialog.AcceptOpen)
         dlg.setFileMode(QFileDialog.AnyFile)   # 비존재 이름 허용(센티넬 반환용)
         dlg.setNameFilter(

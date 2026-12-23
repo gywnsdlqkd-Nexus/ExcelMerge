@@ -152,7 +152,7 @@ def test_a_broken_utf16_csv_says_why_in_korean(tmp_path):
     p.write_bytes(data[:half] + b"_QA" + data[half:])
     with _pytest.raises(ValueError) as ei:
         load_csv_as_matrix(str(p))
-    assert "CSV 를 읽지 못했습니다" in str(ei.value) and "인코딩" in str(ei.value)
+    assert "CSV 파일을 불러오지 못했습니다" in str(ei.value) and "인코딩" in str(ei.value)
 
 
 # ── 검수 보완 2회차 F8 ────────────────────────────────────────────────────────
@@ -173,7 +173,7 @@ def test_a_small_utf16_file_with_an_inserted_byte_is_reported(tmp_path):
     bad.write_bytes(raw[:101] + b"X" + raw[101:])
     with pytest.raises(BrokenUtf16Error) as ei:
         load_csv_as_matrix(str(bad))
-    assert "CSV 를 읽지 못했습니다" in str(ei.value) and "UTF-16 파일이 깨져" in str(ei.value)
+    assert "CSV 파일을 불러오지 못했습니다" in str(ei.value) and "UTF-16 인코딩이 손상" in str(ei.value)
     assert str(bad) in str(ei.value)
     # BOM 없는 UTF-16 이 홀수 길이로 잘린 것도
     nobom = tmp_path / "nobom.csv"
@@ -211,7 +211,7 @@ def test_a_lone_surrogate_in_a_bom_utf16_csv_is_replaced_with_a_note(tmp_path, e
     assert m[6][2] == "잘린 이모지 \ufffd 끝"
     assert [r for i, r in enumerate(m) if i != 6] == [r for i, r in enumerate(rows) if i != 6]
     note = text_decode_note(str(p))
-    assert "서로게이트 1자" in note and "lone.csv" in note
+    assert "손상된 문자 1개" in note and "lone.csv" in note
     # 정상 파일로 바뀌면 안내도 사라진다
     p.write_bytes(bom + "ID,V\r\n1,a\r\n".encode(enc))
     assert load_csv_as_matrix(str(p)) == [["ID", "V"], ["1", "a"]]
@@ -225,7 +225,7 @@ def test_a_lone_surrogate_in_a_bom_utf16_json_is_replaced(tmp_path):
     p.write_bytes(b"\xff\xfe" + body.encode("utf-16-le", "surrogatepass"))
     m = load_json_as_matrix(str(p))
     assert m[1][1] == "a\ufffd" and m[2][1] == "b"
-    assert "서로게이트 1자" in text_decode_note(str(p))
+    assert "손상된 문자 1개" in text_decode_note(str(p))
 
 
 def test_odd_length_bom_utf16_is_still_refused(tmp_path):
@@ -295,7 +295,7 @@ def test_compare_status_shows_the_lone_surrogate_note(qapp, tmp_path, monkeypatc
             QApplication.instance().processEvents()
             time.sleep(0.01)
         msg = v.status.currentMessage()
-        assert msg.startswith("비교 완료") and "b.csv: 짝 없는 UTF-16 서로게이트 1자" in msg, msg
+        assert msg.startswith("비교 완료") and "b.csv: 손상된 문자 1개" in msg, msg
         assert "a.csv:" not in msg
     finally:
         w.close()

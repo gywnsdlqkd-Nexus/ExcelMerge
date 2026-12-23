@@ -52,7 +52,7 @@ class Load3Worker(QThread):
                             return
                         last[0] = now
                         parts = [f"{_LABELS[k]} {counts[k]:,}행" for k in range(3) if counts[k]]
-                    self.progress.emit("로딩 중... " + " · ".join(parts))
+                    self.progress.emit("불러오는 중... " + " · ".join(parts))
 
                 def run_one():
                     p = self.paths[i]

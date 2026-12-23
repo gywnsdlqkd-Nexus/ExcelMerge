@@ -100,19 +100,19 @@ def effects_text(eff: Effects) -> str:
     """'수식 3칸이 값으로 바뀜 · 값이 있던 2칸이 빈칸이나 오류 값(#N/A 등)이 됨'. 알릴 것이 없으면 ''."""
     parts = []
     if eff.formulas:
-        parts.append(f"수식 {eff.formulas}칸이 값으로 바뀜")
+        parts.append(f"값으로 대체되는 수식 {eff.formulas}개")
     if eff.blanks:
-        parts.append(f"값이 있던 {eff.blanks}칸이 빈칸이나 오류 값(#N/A 등)이 됨")
+        parts.append(f"빈 셀 또는 오류 값으로 대체되는 셀 {eff.blanks}개")
     return " · ".join(parts)
 
 
 def tail_rows_text(n: int) -> str:
-    return f"새 행 {n}개는 화면 자리가 아니라 시트 끝에 붙음" if n else ""
+    return f"시트 끝에 추가되는 행 {n}개" if n else ""
 
 
 # ── 읽기 전용 ────────────────────────────────────────────────────────────────
 
-READ_ONLY_HINT = "읽기 전용 파일입니다 — P4V 에서 체크아웃했는지 확인하세요."
+READ_ONLY_HINT = "읽기 전용 파일입니다. 파일 속성 또는 버전 관리 도구의 체크아웃 상태를 확인하세요."
 
 
 def is_read_only(path: str) -> bool:
@@ -131,4 +131,4 @@ def blocked_reason(path: str) -> str:
     """쓸 수 없는 파일의 이유 한 줄. 읽기 전용만 단정하고 나머지는 가능성으로 쓴다."""
     if is_read_only(path):
         return READ_ONLY_HINT
-    return "다른 프로그램(Excel 등)에서 열려 있거나 쓰기 권한이 없을 수 있습니다."
+    return "다른 프로그램에서 사용 중이거나 쓰기 권한이 없을 수 있습니다. 파일을 닫거나 권한을 확인한 후 다시 시도하세요."

@@ -117,7 +117,7 @@ def test_ctrl_s_refuses_to_pick_a_side_when_both_are_staged(view, monkeypatch):
     view.status.messageChanged.connect(seen.append)
     _press_save(view)
     assert saved == []
-    assert any("양쪽" in m for m in seen), seen
+    assert any("A, B 파일 모두" in m for m in seen), seen
 
 
 def test_ctrl_s_does_not_start_a_second_save_while_one_is_running(view, monkeypatch):

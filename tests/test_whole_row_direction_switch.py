@@ -130,10 +130,10 @@ def test_restaging_the_same_row_in_the_same_direction_undoes_one_step_at_a_time(
     v._undo()
     assert v._staged == first, "Ctrl+Z 한 번에 앞 동작의 준비까지 풀렸다"
     msg = v.status.currentMessage()
-    assert "3개 취소" not in msg and "바뀐 칸이 없던" in msg, msg
+    assert "3개 해제" not in msg and "변경된 셀 없음" in msg, msg
     v._undo()
     assert not v._staged
-    assert "병합 준비 3개 취소" in v.status.currentMessage()
+    assert "병합 준비 3개 해제" in v.status.currentMessage()
     v._undo()
-    assert "되돌릴 병합 준비 동작이 없습니다" in v.status.currentMessage()
+    assert "실행 취소할 작업이 없습니다" in v.status.currentMessage()
 

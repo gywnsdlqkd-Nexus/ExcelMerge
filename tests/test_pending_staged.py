@@ -197,7 +197,7 @@ def test_ctrl_w_asks_and_no_keeps_the_tab(win, pair, discard_answer):
     _shortcut(win, "Ctrl+W").activated.emit()
     assert win.tabs.indexOf(view) >= 0, "아니요인데 탭을 닫았다"
     assert view._staged
-    assert discard_answer.calls and "병합 준비 1칸" in discard_answer.calls[-1][1]
+    assert discard_answer.calls and "병합 준비 셀이 1개" in discard_answer.calls[-1][1]
     discard_answer.answer = True
     win._close_view(view)                                 # ✕ 단추와 같은 길
     QApplication.instance().processEvents()
@@ -217,7 +217,7 @@ def test_window_close_asks_once_with_tab_and_cell_counts(win, pair, tmp_path, di
     assert win.isVisible()
     assert len(discard_answer.calls) == 1
     text = discard_answer.calls[0][1]
-    assert "탭 2개" in text and "3칸" in text, text
+    assert "탭 2개" in text and "셀이 3개" in text, text
     assert v1._staged and v2._staged
 
 
@@ -304,7 +304,7 @@ def test_p4v_result_tab_asks_before_closing_until_the_result_is_saved(win, tmp_p
     discard_answer.answer = False
     win._close_view(view)
     assert win.tabs.indexOf(view) >= 0
-    assert "P4V 병합이 끝나지 않습니다" in discard_answer.calls[-1][1]
+    assert "병합이 완료되지 않습니다" in discard_answer.calls[-1][1]
     assert view.pending_cells() > 0, "자동 병합 준비를 세지 않는다"
     view._save()
     assert _wait(lambda: not view._saving_now())
@@ -393,7 +393,7 @@ def test_carried_other_direction_keeps_save_button_and_ctrl_s_reopens_the_sheet(
     assert view.panel_a.save_btn.isEnabled(), "닫을 때는 묻는 준비인데 저장 버튼이 꺼졌다"
     shown.clear()
     _shortcut(view, "Ctrl+S").activated.emit()
-    assert shown and "다시 읽어야" in shown[-1], shown
+    assert shown and "다시 불러와야" in shown[-1], shown
     assert _wait(lambda: view._current_sheet == "S1" and _compared(view))
     assert view._staged == {(_row_of(view, "3"), 1): DIR_B2A}
     _shortcut(view, "Ctrl+S").activated.emit()
@@ -403,7 +403,7 @@ def test_carried_other_direction_keeps_save_button_and_ctrl_s_reopens_the_sheet(
 
 
 def test_p4v_after_saving_result_f5_does_not_claim_result_unsaved(win, tmp_path, discard_answer):
-    """결과를 저장한 뒤 F5 로 자동 병합 준비가 다시 걸려도 'P4V 병합이 끝나지 않습니다' 라고 하지 않는다
+    """결과를 저장한 뒤 F5 로 자동 병합 준비가 다시 걸려도 '병합이 완료되지 않습니다' 라고 하지 않는다
     (결과 파일은 이미 있다). 남은 준비는 다른 탭처럼 칸 수로 묻는다."""
     base = [["ID", "V"], ["1", "a"], ["2", "b"]]
     l = _xlsx(tmp_path / "l.xlsx", {"S": [["ID", "V"], ["1", "L"], ["2", "b"]]})
@@ -458,12 +458,12 @@ def test_p4v_unmerge_after_saving_result_asks_before_close(win, tmp_path, discar
     discard_answer.answer = False
     win._close_view(view)
     assert win.tabs.indexOf(view) >= 0, "병합을 푼 칸을 저장하지 않았는데 묻지 않고 닫았다"
-    assert "병합을 푼 1칸" in discard_answer.calls[-1][1]
+    assert "병합을 취소한 셀 1개" in discard_answer.calls[-1][1]
     n = len(discard_answer.calls)
     assert not win._confirm_close([view], window=True)
-    assert len(discard_answer.calls) == n + 1 and "병합을 푼 1칸" in discard_answer.calls[-1][1]
+    assert len(discard_answer.calls) == n + 1 and "병합을 취소한 셀 1개" in discard_answer.calls[-1][1]
     view._run_refresh()                    # F5 도 묻고, 아니요면 그대로
-    assert "병합을 푼 1칸" in discard_answer.calls[-1][1]
+    assert "병합을 취소한 셀 1개" in discard_answer.calls[-1][1]
     assert view.unmerged_unsaved() == 1
     # Ctrl+Z 로 되돌리면 푼 것이 없다
     view._undo_last()
@@ -523,9 +523,9 @@ def test_p4v_unmerge_same_cell_on_two_sheets_counts_both(win, tmp_path, discard_
     discard_answer.answer = False
     n = len(discard_answer.calls)
     assert not win._confirm_close([view], window=True)
-    assert len(discard_answer.calls) == n + 1 and "병합을 푼 1칸" in discard_answer.calls[-1][1]
+    assert len(discard_answer.calls) == n + 1 and "병합을 취소한 셀 1개" in discard_answer.calls[-1][1]
     view._run_refresh()
-    assert "병합을 푼 1칸" in discard_answer.calls[-1][1]
+    assert "병합을 취소한 셀 1개" in discard_answer.calls[-1][1]
     # 다시 저장하면 S2 의 푼 칸이 결과에서 빠지고 더는 묻지 않는다
     view._save()
     assert _wait(lambda: not view._saving_now())
@@ -561,7 +561,7 @@ def test_p4v_key_change_releasing_saved_merge_asks_before_close(win, tmp_path, d
     n = len(discard_answer.calls)
     assert not win._confirm_close([view], window=True)
     assert len(discard_answer.calls) == n + 1
-    assert f"병합을 푼 {lost}칸" in discard_answer.calls[-1][1]
+    assert f"병합을 취소한 셀 {lost}개" in discard_answer.calls[-1][1]
     view._run_refresh()
     assert len(discard_answer.calls) == n + 2
 

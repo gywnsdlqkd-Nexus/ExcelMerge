@@ -192,7 +192,7 @@ def test_restored_exclusion_is_shown_in_the_status(make_view, qapp):
     _exclude(make_view(), [2, 3], qapp)
     view = make_view()
     msg = view.status.currentMessage()
-    assert "검사 제외 열" in msg and "C" in msg and "D" in msg, msg
+    assert "비교 제외 열" in msg and "C" in msg and "D" in msg, msg
 
 
 def test_restored_exclusion_actually_affects_the_diff(make_view, qapp):

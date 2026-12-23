@@ -269,7 +269,7 @@ def test_unchanged_cells_of_a_row_conflict_can_be_resolved(win, tmp_path):
     _select(view, [(r2, 0), (r2, 1), (r2, 2)], role="r")
     view._stage_selected(SRC_RIGHT)
     assert len(view._staged) == 3
-    assert "(남은 0)" in view._summary()
+    assert "(미해결 0)" in view._summary()
 
 
 def test_p4v_save_asks_about_open_conflicts_on_other_sheets(win, tmp_path):
@@ -282,7 +282,7 @@ def test_p4v_save_asks_about_open_conflicts_on_other_sheets(win, tmp_path):
     _goto_sheet(view, "Data")
     ANSWER[0] = __import__("PyQt5.QtWidgets", fromlist=["QMessageBox"]).QMessageBox.No
     _save(view)
-    assert ("question", "결과에 빠지는 변경") in win.shown
+    assert ("question", "포함되지 않는 변경 내용") in win.shown
     assert not os.path.exists(res), "남은 충돌을 묻지 않고 썼다"
 
 

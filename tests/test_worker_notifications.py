@@ -64,9 +64,9 @@ def test_load_notifications(qapp, inputs, monkeypatch, kind, action):
         assert any("obsolete sentinel" in msg for msg in messages) == active
         assert len(critical) == int(active and kind != "preview")
         if critical:
-            assert critical == ["작업 실패:\nobsolete sentinel"]
+            assert critical == ["작업을 완료하지 못했습니다.\n\nobsolete sentinel"]
         if active:
-            prefix = "파일 로드 오류" if kind == "preview" else "오류"
+            prefix = "파일을 불러오지 못했습니다" if kind == "preview" else "오류"
             assert status.currentMessage() == f"{prefix}: obsolete sentinel"
         if not active:
             assert all("7,654,321" not in msg for msg in messages)
@@ -99,7 +99,7 @@ def test_close_visible_read_progress(qapp, inputs, monkeypatch, kind, newer):
         worker = start_load(closing, kind, inputs)
         assert entered.wait(5)
         qapp.processEvents()
-        assert "로딩 중" in status.currentMessage() and not status._bar.isHidden()
+        assert "불러오는 중" in status.currentMessage() and not status._bar.isHidden()
         expected = ""
         if newer == "other-tab":
             entered.clear()
@@ -107,7 +107,7 @@ def test_close_visible_read_progress(qapp, inputs, monkeypatch, kind, newer):
             assert entered.wait(5)
             qapp.processEvents()
             expected = status.currentMessage()
-            assert "로딩 중" in expected and status._bar.value() == 3
+            assert "불러오는 중" in expected and status._bar.value() == 3
         elif newer != "none":
             expected = status.currentMessage() if newer == "same-text" else "새 안내"
             status.showMessage(expected)
@@ -191,7 +191,7 @@ def test_read_error_keeps_save_bar_and_reports_error(qapp, monkeypatch, view_typ
     try:
         status.begin_busy(owner=view._save_owner)
         view._on_error("read sentinel")
-        assert errors == ["작업 실패:\nread sentinel"]
+        assert errors == ["작업을 완료하지 못했습니다.\n\nread sentinel"]
         assert not status._bar.isHidden() and status._bar.maximum() == 0
         status.discard_progress(view._save_owner)
         assert status._bar.isHidden()

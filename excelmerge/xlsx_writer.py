@@ -354,7 +354,7 @@ def _grid_mismatches(after, expected, limit: int = 5) -> list:
     e = _trim_grid(expected)
     bad = []
     if len(a) != len(e):
-        bad.append(f"행 수가 다릅니다 — 예상 {len(e):,}행 → 파일에는 {len(a):,}행")
+        bad.append(f"행 수가 다릅니다. 예상 {len(e):,}행, 결과 {len(a):,}행")
     for r in range(max(len(a), len(e))):
         ar = a[r] if r < len(a) else []
         er = e[r] if r < len(e) else []
@@ -362,7 +362,7 @@ def _grid_mismatches(after, expected, limit: int = 5) -> list:
             av = ar[c] if c < len(ar) else ""
             ev = er[c] if c < len(er) else ""
             if av != ev:
-                bad.append(f"{_cell_ref(r, c)}: 예상 {ev!r} → 파일에는 {av!r}")
+                bad.append(f"{_cell_ref(r, c)}: 예상 {ev!r}, 결과 {av!r}")
                 if len(bad) >= limit:
                     return bad
     return bad
@@ -395,7 +395,7 @@ def _patch_mismatches(rows, patches: dict, delete_row_nums=None,
         r, c = row_num - 1 - shift, column_index_from_string(col_letters) - 1
         got = rows[r][c] if (0 <= r < len(rows) and 0 <= c < len(rows[r])) else ""
         if got != expect:
-            bad.append(f"{ref}: 쓰려던 값 {expect!r} → 파일에는 {got!r}")
+            bad.append(f"{ref}: 예상 {expect!r}, 결과 {got!r}")
         if len(bad) >= limit:
             break
     return bad
@@ -469,7 +469,7 @@ def _package_mismatches(path: str, limit: int = 5) -> list:
         try:
             ct = zf.read("[Content_Types].xml")
         except KeyError:
-            return ["[Content_Types].xml 이 없습니다 — 패키지가 깨졌습니다."]
+            return ["[Content_Types].xml이 없습니다. 파일이 손상되었습니다."]
         for el in _child_elements(etree.fromstring(ct)):
             if etree.QName(el).localname != "Override":
                 continue
@@ -839,7 +839,7 @@ def _verify_saved(tmp_path: str, before, patches: dict, insert_rows=None,
                 bad = []
     if bad:
         raise ValueError(
-            "저장 검증 실패 — 원본 파일을 그대로 두었습니다." + \
+            "저장 결과를 확인하는 중 오류가 발견되어 저장을 중단했습니다. 원본 파일은 변경되지 않았습니다." + \
             chr(10) + chr(10).join(bad))
 
 
@@ -1222,8 +1222,8 @@ def _resolve_sheet_path(zin: zipfile.ZipFile, sheet_name) -> str:
     if sheet_name:
         p = _find_sheet_path_by_name(zin, sheet_name)
         if p is None:
-            raise ValueError(f"이 파일에는 '{sheet_name}' 시트가 없어 저장할 수 없습니다 — "
-                             f"'{sheet_name}' 시트로 가서 병합 준비를 취소한 뒤 다시 저장하세요.")
+            raise ValueError(f"파일에 '{sheet_name}' 시트가 없어 저장할 수 없습니다. "
+                             f"해당 시트의 병합 준비를 취소한 후 다시 저장하세요.")
         return p
     return _find_active_sheet_path(zin)
 
@@ -2300,7 +2300,7 @@ class RefBreaksError(Exception):
 
     def __init__(self, breaks):
         self.breaks = list(breaks)
-        super().__init__(f"행 삭제로 수식 {len(self.breaks)}개가 #REF! 가 됩니다.")
+        super().__init__(f"삭제되는 행을 참조하는 수식 {len(self.breaks)}개에 #REF! 오류가 발생합니다.")
 
 
 def _translate(formula: str, origin: str, dest: str) -> str:

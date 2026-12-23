@@ -158,7 +158,7 @@ def test_the_whole_file_check_would_catch_a_wrong_mapping(tmp_path, monkeypatch)
 
     monkeypatch.setattr(xw, "_patch_sheet_xml", shift)
     m, meta, cm = _prep()
-    with pytest.raises(ValueError, match="저장 검증 실패"):
+    with pytest.raises(ValueError, match="저장 결과를 확인하는 중 오류"):
         _save(pb, m, meta, cm, _stage_all(m, DIR_A2B, rows={1}), DIR_A2B, pa)
     assert open(pb, "rb").read() == before, "검증 실패인데 원본이 바뀌었다"
 

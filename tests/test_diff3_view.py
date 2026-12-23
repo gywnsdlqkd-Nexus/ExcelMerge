@@ -108,7 +108,7 @@ def test_opens_replacing_the_empty_start_tab_and_counts(win, tmp_path):
     view, *_ = _open(win, tmp_path)
     assert win.tabs.count() == 1 and isinstance(win.tabs.widget(0), Diff3View)
     msg = view.status.currentMessage()
-    assert "변경 3칸" in msg and "충돌 1칸(남은 1)" in msg, msg
+    assert "변경 3" in msg and "충돌 1(미해결 1)" in msg, msg
     assert win.tabs.tabText(0) == "base.xlsx · 3파일"
 
 
@@ -158,7 +158,7 @@ def test_p4v_mode_writes_the_result_file_and_auto_stages(win, tmp_path):
     view, l, b, r, res = _open(win, tmp_path, result=True)
     before = open(b, "rb").read()
     msg = view.status.currentMessage()
-    assert "자동으로 병합 준비함" in msg, msg
+    assert "자동 병합 준비됨" in msg, msg
     assert len(view._staged) == 2                 # 1행의 V(왼쪽)·W(오른쪽) — 충돌은 빼고
     _save(view)
     assert _vals(res) == [H, ["1", "A", "P"], ["2", "b", "q"], ["3", "c", "r"]]
@@ -292,7 +292,7 @@ def test_every_panel_has_its_own_save_button_like_the_two_file_view(win, tmp_pat
 def test_p4v_mode_writes_only_the_result(win, tmp_path):
     """결과 파일을 따로 받은 병합 — 쓰는 곳은 결과 하나. 양옆 저장 버튼·양옆으로 가는 방향이 없다."""
     view, l, b, r, res = _open(win, tmp_path, result=True)
-    assert res in view.save_btn.toolTip() and "결과 파일" in view.save_btn.toolTip()
+    assert res in view.save_btn.toolTip() and "병합 결과" in view.save_btn.toolTip()
     assert os.path.basename(res) in view.panel_b.title_label.text()
     assert not view.panel_l.save_btn.isVisible() and not view.panel_r.save_btn.isVisible()
     for p in view.panels.values():
@@ -367,7 +367,7 @@ def test_one_value_can_go_to_two_files_and_each_saves_on_its_own(win, tmp_path):
     view._stage_selected("l>r")                      # 같은 값을 오른쪽에도
     assert view.panel_b.save_btn.isEnabled() and view.panel_r.save_btn.isEnabled()
     view._save()                                     # Ctrl+S — 대상이 둘이라 아무 쪽도 쓰지 않는다
-    assert not view._saving_now() and "저장할 패널" in view.status.currentMessage()
+    assert not view._saving_now() and "저장할 파일의 [저장]" in view.status.currentMessage()
     _save_role(view, "r")
     assert _vals(r)[1] == ["1", "A", "P"] and _vals(b)[1] == ["1", "a", "p"]
     assert view.panel_b.save_btn.isEnabled(), "오른쪽만 저장했는데 가운데 저장 대기가 꺼졌다"
@@ -527,7 +527,7 @@ def test_find_moves_all_three_panels_and_wraps(win, tmp_path):
     assert "처음부터 다시" in view.status.currentMessage()
     view.find_edit.setText("없는글자")
     view._goto_find(+1)
-    assert "일치 항목이 없습니다" in view.status.currentMessage()
+    assert "일치하는 항목이 없습니다" in view.status.currentMessage()
     assert view.panel_b.table._current_cell() == (r1, 1)
 
 

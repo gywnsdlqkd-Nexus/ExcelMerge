@@ -596,7 +596,7 @@ def _drive3(win, a_src, b_src, workdir, dialogs, ok, timeout):
 
     if not ok("3파일 비교 완료", _wait(compared, timeout), view.status.currentMessage()):
         return
-    ok("3파일 충돌 없음(오른쪽 = 기준)", "충돌 0칸" in view.status.currentMessage(),
+    ok("3파일 충돌 없음(오른쪽 = 기준)", "충돌 0" in view.status.currentMessage(),
        view.status.currentMessage())
     if os.path.splitext(a_src)[1].lower() not in (".xlsx", ".xlsm"):
         # 3파일 저장은 가운데가 .xlsx/.xlsm 일 때만 한다 — 비교까지만 보고 끝낸다.
@@ -622,7 +622,7 @@ def _drive3(win, a_src, b_src, workdir, dialogs, ok, timeout):
 
     def question(parent, title, text, *a, **k):
         ans = prev_q.__func__(parent, title, text, *a, **k)    # 기록은 그대로
-        return QMessageBox.Yes if title == "결과에 빠지는 변경" else ans
+        return QMessageBox.Yes if title == "포함되지 않는 변경 내용" else ans
 
     from excelmerge.merge3_build import build_merge3_patches
     sheets = [s for s in view._sheets_to_write() if s[4]]
@@ -635,9 +635,9 @@ def _drive3(win, a_src, b_src, workdir, dialogs, ok, timeout):
         view._save()
         # 저장이 끝나거나, 저장하지 않고 알림·질문을 띄우면 멈춘다 — 그 창이 곧 실패 사유다.
         _wait(lambda: any(d[1] == "저장 완료" or d[0] in ("critical", "warning")
-                          or (d[0] == "question" and d[1] != "결과에 빠지는 변경")
+                          or (d[0] == "question" and d[1] != "포함되지 않는 변경 내용")
                           or d[1] == "저장 미지원" for d in dialogs[n0:])
-              or (not view._saving_now() and view.status.currentMessage().startswith("저장하지")),
+              or (not view._saving_now() and view.status.currentMessage().startswith("저장이 취소")),
               timeout)
     finally:
         QMessageBox.question = prev_q

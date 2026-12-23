@@ -114,7 +114,7 @@ def test_the_anchor_stays_simple_when_they_match(make_view):
 def test_the_anchor_says_row_order_without_a_key(make_view):
     v = make_view(A_KEY0, B_KEY1)
     v._key_col = -1
-    assert "ROW 순서" in v._key_anchor_label()
+    assert "행 순서" in v._key_anchor_label()
 
 
 # ── 3. 한쪽에만 있는 열은 키가 될 수 없다 ──────────────────────────────────
@@ -133,7 +133,7 @@ def test_a_one_sided_column_cannot_become_the_key(make_view, monkeypatch):
     before = v._key_col
     v._on_key_col_changed(1)                 # GRADE — B 에만 있다
     assert v._key_col == before, "한쪽에만 있는 열이 키가 됐다"
-    assert told and "키로 쓸 수 없는 열" in told[-1], told
+    assert told and "키 열 설정" in told[-1], told
 
 
 def test_a_common_column_can_still_become_the_key(make_view, qapp):

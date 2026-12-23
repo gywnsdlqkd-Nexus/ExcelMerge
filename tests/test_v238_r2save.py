@@ -197,13 +197,13 @@ def test_swapped_headers_are_fine(tmp_path):
 
 
 @pytest.mark.parametrize("patches,cols,word", [
-    ({"C1": ""}, (), "빈칸으로"), ({"C1": "이름"}, (), "같은 표에"), ({}, ("B",), "빈칸으로")])
+    ({"C1": ""}, (), "빈 값으로"), ({"C1": "이름"}, (), "같은 표에"), ({}, ("B",), "빈 값으로")])
 def test_a_header_excel_cannot_open_is_refused(tmp_path, patches, cols, word):
     p = _table(tmp_path / "r.xlsx")
     before = hashlib.sha256(open(p, "rb").read()).hexdigest()
     with pytest.raises(rs.TableEditError, match=word) as e:
         _save(p, patches, cols=cols)
-    assert "표1" in str(e.value) and "병합 준비에서 빼고" in str(e.value)
+    assert "표1" in str(e.value) and "병합 준비에서 제외" in str(e.value)
     assert hashlib.sha256(open(p, "rb").read()).hexdigest() == before
     assert not [f.name for f in tmp_path.iterdir() if "tmp_merge" in f.name]
 
@@ -302,7 +302,7 @@ def test_the_check_still_catches_a_wrong_value_there(tmp_path, monkeypatch):
     p = _calc_book(tmp_path / "c.xlsx", "#CALC!")
     real = xw._set_cell_value
     monkeypatch.setattr(xw, "_set_cell_value", lambda el, v, src=None: real(el, v + "!", src))
-    with pytest.raises(ValueError, match="저장 검증 실패"):
+    with pytest.raises(ValueError, match="저장 결과를 확인하는 중 오류"):
         _save(p, {"A2": "바뀐 글"})
 
 
@@ -312,7 +312,7 @@ def test_a_totals_row_does_not_become_the_only_data_row(tmp_path):
     """요약 행 자리에 새 행이 들어가 Excel 이 열지 못하는 파일이 됐다 — 쓰지 않고 이유를 알린다."""
     p = _table(tmp_path / "t.xlsx", attrs='totalsRowCount="1"')
     before = open(p, "rb").read()
-    with pytest.raises(rs.TableEditError, match="요약 행"):
+    with pytest.raises(rs.TableEditError, match="데이터 행이 모두 삭제"):
         xw._write_patches_to_file(p, {}, NEW, set(range(2, 8)), set(), "Data")
     assert open(p, "rb").read() == before
 
@@ -331,7 +331,7 @@ def test_two_tables_never_overlap(tmp_path):
     with zipfile.ZipFile(p, "w") as z:
         for n, d in items.items():
             z.writestr(n, d)
-    with pytest.raises(rs.TableEditError, match="겹치게"):
+    with pytest.raises(rs.TableEditError, match="다른 표와 겹쳐"):
         xw._write_patches_to_file(p, {}, None, {2, 3, 4}, set(), "Data")
 
 
