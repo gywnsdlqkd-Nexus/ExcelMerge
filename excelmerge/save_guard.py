@@ -176,10 +176,11 @@ def on_two_way_ref_breaks(view, side, worker, breaks):
         return
     if ask_ref_breaks(view, breaks):
         view._save_staged(side, allow_ref_breaks=True)
-        return
-    view.status.showMessage(_declined(breaks))
-    if getattr(view, "_compare_after_save", False):
-        view._run_compare()                  # 저장 중에 미뤄 둔 비교
+    else:
+        view.status.showMessage(_declined(breaks))
+    # 저장 중에 미뤄 둔 비교 — '예' 라도 그 사이 경로나 파일이 바뀌었으면 저장은 시작되지 않는다
+    if getattr(view, "_compare_after_save", False) and not view._save_in_flight:
+        view._run_compare()
 
 
 def on_three_way_ref_breaks(view, role, worker, breaks):
@@ -195,7 +196,8 @@ def on_three_way_ref_breaks(view, role, worker, breaks):
     if ask_ref_breaks(view, breaks):
         # P4V '결과에 빠지는 변경' 질문은 이미 답했다 — 다시 묻지 않는다.
         view._save(role, allow_ref_breaks=True)
-        return
-    view.status.showMessage(_declined(breaks))
-    if getattr(view, "_session_after_save", False):
-        view._start_session()                # 저장 중에 미뤄 둔 다시 열기
+    else:
+        view.status.showMessage(_declined(breaks))
+    # 저장 중에 미뤄 둔 다시 열기 — 2파일과 같다
+    if getattr(view, "_session_after_save", False) and not view._save_in_flight:
+        view._start_session()

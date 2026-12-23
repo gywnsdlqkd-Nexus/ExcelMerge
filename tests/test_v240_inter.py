@@ -205,3 +205,32 @@ def test_an_update_waits_for_a_save_that_is_about_to_ask(win, ask, tmp_path, hel
     assert _wait(lambda: started)
     assert ask.titles() == ["포함되지 않는 변경 내용", "저장 완료"]
     assert _values(res)[1][3] == "77"
+
+
+# ── 저장을 묻는 동안 미뤄 둔 비교 ────────────────────────────────────────────
+
+@pytest.mark.parametrize("files", [2, 3])
+def test_a_file_opened_during_a_save_is_compared_after_the_question(win, ask, tmp_path, files):
+    """저장 중에 다른 파일을 넣고 이어서 뜬 질문에 '예' 라고 하면, 저장은 막히고 새 파일은 비교되지 않았다."""
+    base = {"Sheet": ORDERS, "Sum": [["Total"], [30]]}
+    src = {"Sheet": [r for r in ORDERS if r[0] != "o3"], "Sum": base["Sum"]}
+    a = _book(tmp_path / "a.xlsx", src)
+    b = _book(tmp_path / "b.xlsx", base, {(2, "A2"): "Sheet!D4"})
+    c = _book(tmp_path / "c.xlsx", {"Sheet": ORDERS[:5], "Sum": base["Sum"]})
+    v = win.open_file_compare(a, b) if files == 2 else win.open_merge3(a, b, b, "")
+    assert _wait(lambda: _msg(v).startswith("비교 완료"))
+    matrix = v._diff_matrix if files == 2 else v._matrix
+    r, = [r for r, row in enumerate(matrix) if row[0][2] == "o3" and row[0][1] == ""]
+    _pick(v.panel_b.table, [(r, 0)])
+    v._stage_selected(DIR_A2B if files == 2 else "l>b")
+    before = open(b, "rb").read()
+
+    (v._save_staged("b") if files == 2 else v._save())
+    (v.panel_a if files == 2 else v.panel_l).set_path(c)
+    v._on_file_loaded("a" if files == 2 else "l", c)
+    assert "완료되면 비교를 시작합니다" in _msg(v)
+    assert _wait(lambda: "수식 참조 오류" in ask.titles())
+    assert _wait(lambda: _msg(v).startswith("비교 완료"), 5), _msg(v)
+    shown = v._raw_data["a"] if files == 2 else v._raw[0]
+    assert len(shown) == 5, "새로 넣은 파일이 비교되지 않았다"
+    assert open(b, "rb").read() == before
