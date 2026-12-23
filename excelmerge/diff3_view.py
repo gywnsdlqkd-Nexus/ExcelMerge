@@ -1128,7 +1128,8 @@ class Diff3View(QWidget):
         base = self._raw[1]
         head = [name_text(v) for v in base[self._key_row]] if self._key_row < len(base) else []
         if name and name in head:
-            self._key_base = head.index(name)
+            # 같은 이름의 열이 여럿이면 기억한 자리가 먼저다
+            self._key_base = kc if 0 <= kc < len(head) and head[kc] == name else head.index(name)
         else:
             self._key_base = max(0, kc)
 

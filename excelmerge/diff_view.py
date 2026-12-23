@@ -146,6 +146,10 @@ def _col_name(col_meta, c: int) -> tuple:
     return tuple(col_meta[c]) if (col_meta and 0 <= c < len(col_meta)) else ("pos", c)
 
 
+def _released_note(n: int) -> str:
+    return f"  | 대상을 찾을 수 없는 병합 준비 {n}개 해제됨" if n else ""
+
+
 def _carry_from_snap(name, snap, saved: dict) -> dict:
     """떠나 둔 시트(snap)를 저장한 뒤 — 다시 열 때 되살릴 것(_post_save_carry 모양 + key)."""
     matrix, cm = list(snap["matrix"]), snap["col_meta"]
@@ -1081,8 +1085,12 @@ class DiffView(QWidget):
         # 다음에 오는 다른 시트·파일의 비교에 붙는다.
         carry = self._post_save_carry
         if carry is not None and not (mode == "load" and carry.get("ctx") == self._carry_ctx()):
+            # 키 열이 바뀌는 등 이어 붙일 수 없다 — 남아 있던 병합 준비가 풀린 것을 알린다
+            here = tuple(carry.get("ctx", ()))[:3] == self._carry_ctx()[:3]
+            carry_note = _released_note(carry["lost"] + len(carry["staged"])) if here else ""
             self._post_save_carry = carry = None
-        carry_note = self._apply_post_save_carry() if carry is not None else ""
+        else:
+            carry_note = self._apply_post_save_carry() if carry is not None else ""
         if carry is not None:
             changed = self._count_changed()   # 제외 열을 되살렸으니 다시 센다
         self._refresh_tables()   # populate + 수식플래그 + _apply_diff_filter
@@ -1114,7 +1122,7 @@ class DiffView(QWidget):
         else:
             anchor = self._key_anchor_label()
             self.status.showMessage(
-                f"키: {anchor}  |  {rows}행 × {cols}열  |  변경된 셀: {changed}개{warn}"
+                f"키: {anchor}  |  {rows}행 × {cols}열  |  변경된 셀: {changed}개{warn}{carry_note}"
                 f"{self._decode_notes_label()}{self._uncached_label()}  "
                 "| 셀 선택 후 우클릭 → 병합 준비 → 저장"
             )
@@ -1289,11 +1297,14 @@ class DiffView(QWidget):
         want = self._key_mem_name          # 이 시트의 키 기억(_apply_remembered_key 가 읽어 둠)
         if not names or not want or self._key_col < 0:
             return False
-        for c, n in enumerate(names):
-            if n != want or c == self._key_col:
+        # 같은 이름의 열이 여럿이면 기억한 자리가 먼저다 — 다른 자리로 옮기면 새로고침 · 저장마다 키 열이 바뀐다
+        for c in dict.fromkeys((self._key_col, *range(len(names)))):
+            if c >= len(names) or names[c] != want:
                 continue
             if self._raw_col_match and None in self._raw_col_match[c]:
                 continue                 # 한쪽에만 있는 열 — 키가 될 수 없다
+            if c == self._key_col:
+                return False
             self._key_col = c
             for p in (self.panel_a, self.panel_b):
                 p.table.set_key_col(c)
@@ -2612,8 +2623,7 @@ class DiffView(QWidget):
             shown = staging.staged_display_value(self._diff_matrix, rc[0], rc[1], d)
             self.panel_a._staged_display[rc] = shown
             self.panel_b._staged_display[rc] = shown
-        return (f"  | 저장 후 다시 비교함  | 대상을 찾을 수 없는 병합 준비 {lost}개 해제됨"
-                if lost else "  | 저장 후 다시 비교함")
+        return "  | 저장 후 다시 비교함" + _released_note(lost)
 
     def _on_error(self, msg: str, *, saving=False):
         self._post_save_carry = None   # 다시 읽기가 실패했다 — 다음 비교에 옛 결정을 걸지 않는다
