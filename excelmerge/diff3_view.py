@@ -2327,6 +2327,7 @@ class Diff3View(QWidget, ChangeNav):
             self.refresh_read_only()
             return
         if _stat(out) != self._out_stats.get(role):
+            self.status.showMessage("파일이 외부에서 변경되었습니다. 새로고침(F5)하세요.")
             QMessageBox.warning(self, "저장 중단", _CHANGED_OUTSIDE + out)
             return
         left_out = None

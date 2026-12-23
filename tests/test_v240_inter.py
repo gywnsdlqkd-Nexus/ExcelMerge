@@ -207,25 +207,44 @@ def test_an_update_waits_for_a_save_that_is_about_to_ask(win, ask, tmp_path, hel
     assert _values(res)[1][3] == "77"
 
 
-# ── 저장을 묻는 동안 미뤄 둔 비교 ────────────────────────────────────────────
+# ── 저장 질문 ────────────────────────────────────────────────────────────────
 
-@pytest.mark.parametrize("files", [2, 3])
-def test_a_file_opened_during_a_save_is_compared_after_the_question(win, ask, tmp_path, files):
-    """저장 중에 다른 파일을 넣고 이어서 뜬 질문에 '예' 라고 하면, 저장은 막히고 새 파일은 비교되지 않았다."""
-    base = {"Sheet": ORDERS, "Sum": [["Total"], [30]]}
-    src = {"Sheet": [r for r in ORDERS if r[0] != "o3"], "Sum": base["Sum"]}
-    a = _book(tmp_path / "a.xlsx", src)
-    b = _book(tmp_path / "b.xlsx", base, {(2, "A2"): "Sheet!D4"})
-    c = _book(tmp_path / "c.xlsx", {"Sheet": ORDERS[:5], "Sum": base["Sum"]})
+def _with_ref_break(win, tmp_path, files):
+    """o3 행을 지우면 Sum!A2 가 #REF! 가 되는 병합 준비 → (뷰, 저장할 파일, 저장 함수)."""
+    total = [["Total"], [30]]
+    a = _book(tmp_path / "a.xlsx", {"Sheet": [r for r in ORDERS if r[0] != "o3"], "Sum": total})
+    b = _book(tmp_path / "b.xlsx", {"Sheet": ORDERS, "Sum": total}, {(2, "A2"): "Sheet!D4"})
     v = win.open_file_compare(a, b) if files == 2 else win.open_merge3(a, b, b, "")
     assert _wait(lambda: _msg(v).startswith("비교 완료"))
     matrix = v._diff_matrix if files == 2 else v._matrix
     r, = [r for r, row in enumerate(matrix) if row[0][2] == "o3" and row[0][1] == ""]
     _pick(v.panel_b.table, [(r, 0)])
     v._stage_selected(DIR_A2B if files == 2 else "l>b")
-    before = open(b, "rb").read()
+    return v, b, (lambda: v._save_staged("b")) if files == 2 else v._save
 
-    (v._save_staged("b") if files == 2 else v._save())
+
+@pytest.mark.parametrize("files", [2, 3])
+def test_a_file_changed_while_the_save_question_is_open(win, ask, tmp_path, files):
+    """저장은 막히는데 3파일은 상태바에 '저장 중...' 이 그대로 남았다."""
+    v, b, save = _with_ref_break(win, tmp_path, files)
+    before, t = open(b, "rb").read(), time.time_ns() + 5 * 10 ** 9
+    ask.during = lambda: os.utime(b, ns=(t, t))
+    save()
+    assert _wait(lambda: "저장 중단" in ask.titles() and not v._saving_now())
+    assert ask.titles() == ["수식 참조 오류", "저장 중단"]
+    assert _msg(v) == "파일이 외부에서 변경되었습니다. 새로고침(F5)하세요."
+    assert v._staged and open(b, "rb").read() == before and v.panel_b.save_btn.isEnabled()
+
+
+# ── 저장을 묻는 동안 미뤄 둔 비교 ────────────────────────────────────────────
+
+@pytest.mark.parametrize("files", [2, 3])
+def test_a_file_opened_during_a_save_is_compared_after_the_question(win, ask, tmp_path, files):
+    """저장 중에 다른 파일을 넣고 이어서 뜬 질문에 '예' 라고 하면, 저장은 막히고 새 파일은 비교되지 않았다."""
+    v, b, save = _with_ref_break(win, tmp_path, files)
+    c = _book(tmp_path / "c.xlsx", {"Sheet": ORDERS[:5], "Sum": [["Total"], [30]]})
+    before = open(b, "rb").read()
+    save()
     (v.panel_a if files == 2 else v.panel_l).set_path(c)
     v._on_file_loaded("a" if files == 2 else "l", c)
     assert "완료되면 비교를 시작합니다" in _msg(v)

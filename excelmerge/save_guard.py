@@ -168,7 +168,7 @@ def on_two_way_ref_breaks(view, side, worker, breaks):
     # 함께 쓰려던 다른 시트들 — 아무것도 쓰지 않았으니 저장 오류 때처럼 비운다(다시 저장하면 새로 모은다)
     view._saving_jobs = []
     view._saving_rebase = []
-    view.status.end_progress(owner=view._save_owner)
+    view.status.discard_progress(view._save_owner)     # '저장 중...' 도 — 답한 뒤 저장을 시작하지 못할 수 있다
     view._set_buttons_enabled(True)
     if view._closing:                        # 닫는 중 — 물을 화면이 없다. 쓰지 않는다.
         QMessageBox.warning(view, "저장 중단",
@@ -187,7 +187,7 @@ def on_three_way_ref_breaks(view, role, worker, breaks):
     """3파일 저장이 물을 것(SaveRisks) 때문에 멈췄다 — 저장 상태를 풀고 묻는다."""
     _wait(worker)
     view._save_in_flight = False
-    view.status.end_progress(owner=view._save_owner)
+    view.status.discard_progress(view._save_owner)     # '저장 중...' 도 — 답한 뒤 저장을 시작하지 못할 수 있다
     view._set_buttons_enabled(True)
     if view._closing:
         QMessageBox.warning(view, "저장 중단",
