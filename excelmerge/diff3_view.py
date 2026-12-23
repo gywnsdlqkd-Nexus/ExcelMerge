@@ -49,7 +49,7 @@ from .diff_engine import count_changed_masked, keep_mask
 from .loaders import clear_values_cache, list_sheet_names
 from .merge3_build import plan_stage
 from .merge_notes import (READ_ONLY_HINT, Effects, blocked_reason, effects_text,
-                          find_new_duplicates, is_read_only, layout3, merge_effects,
+                          is_read_only, layout3, merge_effects,
                           misplaced_new_rows, tail_rows_text)
 from .panels import FilePanel
 from .prefs import (add_path_history, load_last_key, load_last_key_name,
@@ -277,8 +277,6 @@ class Diff3View(QWidget):
         # 저장한 결정 중 키를 바꿔 새 매트릭스에서 다시 찾지 못한 칸 — 되살릴 수 없으니 저장할 때까지 센다.
         self._lost = {r: set() for r in _ROLES}
         self._result_synced = False        # P4V — 결과 파일이 '원본 + 마지막 저장 결정' 인 것을 아는가
-        self._dup_ok: dict = {}            # role → 지난 저장에서 '예' 라고 한 겹침(같으면 다시 묻지 않는다)
-        self._dup_asked: dict = {}         # 지금 저장에서 '예' 라고 한 것 — 저장이 끝나면 위로
         self._auto_on_load = False         # P4V 병합(결과 파일 있음) — 처음 여는 시트는 자동 병합 준비
         self._tmpdir = None
         self._template = ""                # 가운데 원본 사본 — 비교 기준이자 저장의 바탕
@@ -745,8 +743,6 @@ class Diff3View(QWidget):
             self._saved[role] = {}
             self._lost[role] = set()
         self._result_synced = False
-        self._dup_ok.clear()
-        self._dup_asked.clear()
         self._formulas.clear()
         self._carry = None
         self._sheet_cache.clear()
@@ -2218,9 +2214,6 @@ class Diff3View(QWidget):
                     self.status.showMessage(
                         "저장하지 않음 — Alt+Shift+↓ 로 남은 충돌로, Alt+↓ 로 변경 칸으로 갈 수 있습니다.")
                     return
-        # #REF! 를 묻고 다시 부르는 저장은 방금 답했다 — 다시 묻지 않는다.
-        if not allow_ref_breaks and not self._confirm_duplicates(role):
-            return
         self._set_buttons_enabled(False)
         self.status.showMessage("저장 중...", owner=self._save_owner)
         self.status.begin_busy(owner=self._save_owner)
@@ -2239,29 +2232,6 @@ class Diff3View(QWidget):
         self._save_in_flight = True
         self._saving_role = role
         w.start()
-
-    def _confirm_duplicates(self, role: str) -> bool:
-        """이대로 쓰면 받는 파일에서 새로 겹치는 ID 를 모든 시트에서 찾아 한 번 묻는다.
-
-        저장은 지난 저장에 들어간 결정까지 다시 쓰므로 결정 전체로 센다. 지난 저장에서 이미 '예' 라고 한
-        겹침과 똑같으면 다시 묻지 않는다(저장할 때마다 같은 창이 뜨면 읽지 않고 넘기게 된다)."""
-        found = []
-        for name, matrix, row_meta, col_meta, decisions in self._sheets_to_write(role):
-            if not decisions:
-                continue
-            kc, kr = (self._matrix_key if name == self._current_sheet
-                      else self._sheet_cache[name]["key"])
-            dups = find_new_duplicates(matrix, row_meta, col_meta, decisions, layout3(),
-                                       kr, max(0, kc))
-            if dups:
-                found.append((name, dups))
-        asked = {(name, d.column, d.count, tuple(d.examples)) for name, dups in found for d in dups}
-        self._dup_asked[role] = asked
-        if asked <= self._dup_ok.get(role, set()) or save_guard.ask_duplicates(self, found):
-            return True
-        what = ", ".join(f"{d.column} {d.count}개" for _n, dups in found for d in dups)
-        self.status.showMessage(f"저장하지 않음 — 겹치는 ID {what}. 병합 준비는 그대로 두었습니다.")
-        return False
 
     @pyqtSlot(int)
     def _on_save_done(self, count):
@@ -2313,7 +2283,6 @@ class Diff3View(QWidget):
         self._saved[role] = {name: dict(m) for name, (_st, m) in self._decided_sheets(role).items()
                              if m}
         self._lost[role] = set()
-        self._dup_ok[role] = self._dup_asked.pop(role, set())
         if role == ROLE_BASE:
             self._result_synced = True
         self._out_stats[role] = _stat(out)

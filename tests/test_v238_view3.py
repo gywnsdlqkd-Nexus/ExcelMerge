@@ -436,57 +436,13 @@ def test_p4v_read_only_mark_is_about_the_result_file(win, tmp_path):
             os.chmod(ro, stat.S_IWRITE | stat.S_IREAD)
 
 
-# ── 7) 겹치는 ID ─────────────────────────────────────────────────────────────
+# ── 7) 값이 겹치는 병합 — 묻지 않는다 ────────────────────────────────────────
 
-KEYS = ["UniqueID", "TextID", "ko"]
-K_BASE = [KEYS, [1, "T_A", "가"], [2, "T_B", "나"]]
-K_LEFT = [KEYS, [1, "T_A", "가"], [9, "T_B", "나2"]]            # 2 를 지우고 9 를 넣음
-
-
-def _dup_asks(win):
-    return [t for h, t in win.dialogs if h.startswith("겹치는 ID")]
-
-
-def test_new_duplicate_id_is_asked_once_and_no_keeps_the_staging(win, tmp_path):
-    from excelmerge import diff3_view as dv
-    view, l, b, r, _ = _open(win, tmp_path, K_LEFT, K_BASE, K_BASE)
+def test_repeated_values_outside_the_key_are_saved_without_a_question(win, tmp_path):
+    keys = ["UniqueID", "TextID", "ko"]
+    base = [keys, [1, "T_A", "가"], [2, "T_B", "나"]]
+    left = [keys, [1, "T_A", "가"], [9, "T_B", "나2"]]
+    view, l, b, r, _ = _open(win, tmp_path, left, base, base)
     _stage(view, _cells(view, "9"), "l>b")
-    win.answer = dv.QMessageBox.No
-    msg = _save(view)
-    assert msg.startswith("저장하지 않음 — 겹치는 ID TextID 1개"), msg
-    assert "T_B" in _dup_asks(win)[0] and view.pending_cells() == 3 and len(_vals(b)) == 3
-    win.answer = dv.QMessageBox.Yes
-    assert _save(view).startswith("저장 완료") and len(_dup_asks(win)) == 2
-    # 같은 겹침만 있는 다음 저장은 묻지 않고, 겹침이 풀렸다가 다시 생기면 묻는다
-    _stage(view, _cells(view, "2"), "l>b")
-    _save(view)
-    assert len(_dup_asks(win)) == 2
-    _unstage(view, _cells(view, "2"))
-    _save(view)
-    assert len(_dup_asks(win)) == 3
-
-
-def test_duplicates_are_checked_on_stashed_sheets_and_side_targets(win, tmp_path):
-    view, l, b, r, _ = _open(win, tmp_path, {"S1": K_LEFT, "S2": BASE}, {"S1": K_BASE, "S2": BASE},
-                             {"S1": K_BASE, "S2": BASE})
-    _stage(view, _cells(view, "9"), "l>r")
-    view.sheet_tabs.setCurrentIndex(1)
-    assert _wait(lambda: view._current_sheet == "S2" and _done(view))
-    _save(view, "r")
-    assert len(_dup_asks(win)) == 1 and "[S1] TextID 1개" in _dup_asks(win)[0]
-
-
-def test_ref_break_retry_does_not_ask_duplicates_again(win, tmp_path):
-    base = [KEYS, [1, "T_A", "가"], [2, "T_B", "나"], [3, "T_C", "다"]]
-    left = [KEYS, [3, "T_C", "다"], [9, "T_B", "나2"]]            # 1 · 2 를 지우고 9 를 넣음
-    paths = [_xlsx(tmp_path / f"{n}.xlsx", {"Data": x})
-             for n, x in (("left", left), ("base", base), ("right", base))]
-    _with_formula(paths[1], "D4", "=B2")               # 1(파일 2행)을 지우면 #REF!
-    view = win.open_merge3(*paths)
-    assert _wait(lambda: _done(view))
-    _stage(view, _cells(view, "1") + _cells(view, "9"), "l>b")
-    view._save()
-    assert _wait(lambda: view.status.currentMessage().startswith("저장 완료"))
-    asked = [h for h, _t in win.dialogs]
-    assert asked.count("겹치는 ID 가 생깁니다") == 1 and asked.count("수식이 깨집니다") == 1, asked
-    assert [r[0] for r in _vals(paths[1])] == ["UniqueID", "2", "3", "9"]
+    assert _save(view).startswith("저장 완료")
+    assert [h for h, _t in win.dialogs] == ["저장 완료"] and len(_vals(b)) == 4

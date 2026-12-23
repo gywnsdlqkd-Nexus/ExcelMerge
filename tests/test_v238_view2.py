@@ -1,7 +1,6 @@
 # -*- coding: utf-8 -*-
 """v238 2파일 화면 — 저장 전에 결과를 알린다.
 
-· 신규 행만 골라 병합하면 다른 번호의 같은 TextID 가 두 줄이 되는데 아무 말 없이 저장됐다.
 · 저장 중 Ctrl+Z 가 '병합 준비 취소' 라고 말했지만 파일에는 그대로 저장됐다.
 · 수식이 값으로, 값이 빈칸으로 덮이는 것 · 새 행이 시트 끝에 붙는 것을 알 수 없었다.
 · 읽기 전용(P4V 체크아웃 전) 파일은 저장을 눌러 봐야 알았고, 창에는 이유가 없었다.
@@ -121,89 +120,22 @@ def _idle(view):
         view.status.currentMessage()
 
 
-# ── 겹치는 ID ───────────────────────────────────────────────────────────────
+# ── 값이 겹치는 병합 ─────────────────────────────────────────────────────────
 
 A1 = [HD, ["1", "T_A", "가"], ["2", "T_B", "나"]]
 B1 = [HD, ["1", "T_A", "가"], ["9", "T_B", "나2"]]
-ASK = "겹치는 ID 가 생깁니다"
 
 
-def test_merging_only_the_new_row_asks_before_writing(win, dialogs, tmp_path):
+def test_repeated_values_outside_the_key_are_saved_without_a_question(win, dialogs, tmp_path):
+    """어느 열이 유일해야 하는지는 표마다 다르고 도구는 알 수 없다 — 열 이름(…ID)이나 우연히 겹치지 않던
+    값으로 짐작해 저장을 막지 않는다."""
     a, b = _xlsx(tmp_path / "a.xlsx", {"S": A1}), _xlsx(tmp_path / "b.xlsx", {"S": B1})
     v = _open(win, a, b)
     _stage(v, [(_row(v, "9"), 1)], DIR_B2A)
-    before = dict(v._staged)
-    dialogs.yes = False
     v._save_staged("a")
     _idle(v)
-    assert len(dialogs.of(ASK)) == 1
-    assert "[S] TextID 1개가 겹칩니다" in dialogs.of(ASK)[0] and "T_B" in dialogs.of(ASK)[0]
-    assert v.status.currentMessage().startswith("저장하지 않음 — ")
-    assert _rows(a) == A1 and v._staged == before and v.panel_a.save_btn.isEnabled()
-
-    dialogs.yes = True
-    v._save_staged("a")
-    _idle(v)
-    assert len(dialogs.of(ASK)) == 2, "한 번 저장에 한 번만 묻는다"
     assert _rows(a) == A1 + [["9", "T_B", "나2"]]
-    assert dialogs.of("저장 완료")
-
-
-def test_whole_merge_and_the_retry_after_ref_breaks_do_not_ask(win, dialogs, tmp_path):
-    a, b = _xlsx(tmp_path / "a.xlsx", {"S": A1}), _xlsx(tmp_path / "b.xlsx", {"S": B1})
-    v = _open(win, a, b)
-    new, old = _row(v, "9"), _row(v, "2")
-    _stage(v, [(new, 0)], DIR_B2A)
-    v._save_staged("a", allow_ref_breaks=True)      # #REF! 질문에 '예' 한 뒤의 재호출
-    _idle(v)
-    assert not dialogs.of(ASK) and len(_rows(a)) == 4
-    a2 = _xlsx(tmp_path / "a2.xlsx", {"S": A1})
-    v = _open(win, a2, b)
-    _stage(v, [(new, 0), (old, 0)], DIR_B2A)
-    v._save_staged("a")
-    _idle(v)
-    assert not dialogs.of(ASK) and _rows(a2) == B1
-
-
-def test_other_sheets_written_together_are_asked_in_one_question(win, dialogs, tmp_path):
-    other = [["ID", "V"], ["1", "x"]], [["ID", "V"], ["1", "y"]]
-    a = _xlsx(tmp_path / "a.xlsx", {"S": A1, "T": other[0], "U": A1})
-    b = _xlsx(tmp_path / "b.xlsx", {"S": B1, "T": other[1], "U": B1})
-    v = _open(win, a, b)
-    for name in ("U", "T"):
-        _stage(v, [(_row(v, "9"), 0)], DIR_B2A)          # S, 그다음 U
-        v.sheet_tabs.setCurrentIndex(v._sheet_names.index(name))
-        assert _wait(lambda: v._diff_matrix and v.status.currentMessage().startswith("비교 완료"))
-    _stage(v, [(1, 1)], DIR_B2A)                         # T — 겹칠 것이 없는 시트
-    dialogs.yes = False
-    v._save_staged("a")
-    assert len(dialogs.of(ASK)) == 1
-    text = dialogs.of(ASK)[0]
-    assert "[S] TextID 1개" in text and "[U] TextID 1개" in text and "[T]" not in text
-    assert _rows(a) == A1 and set(v._sheet_cache) == {"S", "U"}, "다른 시트의 준비가 사라졌다"
-    dialogs.yes = True
-    v._save_staged("a")
-    _idle(v)
-    assert len(_rows(a, "S")) == len(_rows(a, "U")) == 4 and _rows(a, "T") == other[1]
-
-
-def test_guards_run_again_after_the_question(win, dialogs, tmp_path):
-    """질문 창이 떠 있는 동안 파일이 바뀌면(P4 sync 등) '예' 라고 해도 옛 행 번호로 쓰지 않는다."""
-    a, b = _xlsx(tmp_path / "a.xlsx", {"S": A1}), _xlsx(tmp_path / "b.xlsx", {"S": B1})
-    v = _open(win, a, b)
-    _stage(v, [(_row(v, "9"), 0)], DIR_B2A)
-    moved = [HD, ["0", "T_0", "새"]] + A1[1:]
-    dialogs.on_question = lambda: _xlsx(a, {"S": moved})
-    v._save_staged("a")
-    _wait(lambda: False, 0.3)
-    assert _rows(a) == moved and dialogs.of("저장하지 않음") and v._staged
-
-    dialogs.on_question = lambda: setattr(v, "_closing", True)
-    v._compared_stats = (_file_stat(a), _file_stat(b))   # 파일은 그대로 — 닫는 중인 것만 본다
-    v._save_staged("a")
-    v._closing = False
-    _wait(lambda: False, 0.3)
-    assert _rows(a) == moved, "닫는 중인 화면이 저장을 시작했다"
+    assert dialogs.of("저장 완료") and len(dialogs.log) == 1, dialogs.log
 
 
 # ── 저장 중 ─────────────────────────────────────────────────────────────────
@@ -424,45 +356,6 @@ def test_activation_stats_each_file_once(win, tmp_path, monkeypatch):
 
 # ── 판정 규칙(merge_notes) ─────────────────────────────────────────────────
 
-def _find(a, b, pairs, rows, key_col=0):
-    w = len(a[0])
-    m = [[("x", a[i][c] if i is not None else "", b[j][c] if j is not None else "")
-          for c in range(w)] for i, j in pairs]
-    st = {(r, c): DIR_B2A for r in rows for c in range(w)}
-    return mn.find_new_duplicates(m, pairs, None, st, mn.layout2(DIR_B2A), 0, key_col)
-
-
-def test_note_columns_and_display_text_are_not_reported_next_to_an_id():
-    n = 30
-    a = [["Key", "TextID", "ko", "#note"]] + [[f"k{i}", f"T{i}", f"글{i}", f"메모{i}"] for i in range(n)]
-    b = a[:-1] + [["new"] + a[-1][1:]]
-    pairs = [(i, i) for i in range(n)] + [(n, None), (None, n)]
-    assert [d.column for d in _find(a, b, pairs, [n + 1])] == ["TextID"]
-    for row in b[1:] + a[-1:]:
-        row[1] = "same"                                  # TextID 가 원래 겹치면 남는 것은 글뿐
-    assert [d.column for d in _find(a, b, pairs, [n + 1])] == ["ko"]
-
-
-def test_a_stray_blank_id_does_not_silence_the_check():
-    n = 200
-    a = [["Key", "TextID"]] + [[f"k{i}", f"T{i}"] for i in range(n)]
-    a[5][1] = ""
-    b = a[:-1] + [["new", f"T{n - 1}"]]
-    pairs = [(i, i) for i in range(n)] + [(n, None), (None, n)]
-    assert [(d.column, d.count) for d in _find(a, b, pairs, [n + 1])] == [("TextID", 1)]
-    for i in range(1, 20):
-        a[i][1] = b[i][1] = ""                           # 빈칸이 많은 열은 ID 열이 아니다
-    assert _find(a, b, pairs, [n + 1]) == []
-
-
-def test_row_order_mode_names_rows_by_number():
-    pairs = [(0, 0), (1, 1), (2, 2)]
-    a = [HD, ["1", "T_A", "가"], ["2", "T_B", "나"]]
-    b = [HD, ["1", "T_B", "가"], ["2", "T_A", "나"]]
-    d = _find(a, b, pairs, [1], key_col=-1)
-    assert d[0].examples == [("T_B", "2행", "3행")]
-
-
 def test_a_new_row_after_only_removed_rows_is_not_misplaced():
     lay = mn.layout2(DIR_B2A)
     meta = [(0, 0), (1, 1), (None, 2), (2, None)]
@@ -470,11 +363,6 @@ def test_a_new_row_after_only_removed_rows_is_not_misplaced():
     assert mn.misplaced_new_rows(meta, st, lay) == 1
     st[(3, 0)] = DIR_B2A                                 # 뒤에 보이던 행을 함께 지우면 자리가 맞는다
     assert mn.misplaced_new_rows(meta, st, lay) == 0
-
-
-def test_long_values_are_shortened_in_the_question():
-    text = mn.duplicates_text([("S", [mn.Duplicate("ko", 1, [("가\n나" + "다" * 500, "1", "9")])])])
-    assert "가 나다" in text and max(map(len, text.splitlines())) < 100
 
 
 def test_a_closed_window_ignores_the_activation_signal(qapp, dialogs):

@@ -2054,24 +2054,8 @@ class DiffView(QWidget):
             return
         self._save_staged(sides[0])
 
-    def _new_duplicates(self, direction: str, staged: dict, jobs) -> list:
-        """이 저장으로 새로 겹치는 ID — [(시트, [Duplicate])]. 지금 시트와 함께 쓰는 다른 시트를 모두 본다."""
-        layout = merge_notes.layout2(direction)
-        found = []
-        for name, matrix, row_meta, col_meta, st, (key_row, key_col) in (
-                [(self._current_sheet, self._diff_matrix, self._diff_row_meta, self._diff_col_meta,
-                  staged, (self._key_row, self._key_col))]
-                + [(name, snap["matrix"], snap["row_meta"], snap["col_meta"], st, snap["key"])
-                   for name, snap, st in jobs]):
-            dups = merge_notes.find_new_duplicates(matrix, row_meta, col_meta, st, layout,
-                                                   key_row or 0, key_col)
-            if dups:
-                found.append((name, dups))
-        return found
-
-    def _save_staged(self, side: str, *, allow_ref_breaks: bool = False, accepted_dups=None):
-        """side: 'a' 또는 'b' — 해당 파일만 저장. 병합 준비(staged)된 셀만 기록한다.
-        accepted_dups: 사용자가 '그래도 저장' 이라고 답한 겹치는 ID 목록(_new_duplicates)."""
+    def _save_staged(self, side: str, *, allow_ref_breaks: bool = False):
+        """side: 'a' 또는 'b' — 해당 파일만 저장. 병합 준비(staged)된 셀만 기록한다."""
         if getattr(self, "_save_in_flight", False) or self._saving_now():
             # 두 번째 저장이 첫 저장과 겹쳐 돌면, 첫 저장 전 좌표로 써서 다른 행을 지우고 덮었다
             # (검토 실측 — 저장 중에 Alt+→ 로 준비하면 버튼이 다시 켜져서 눌렸다).
@@ -2168,20 +2152,6 @@ class DiffView(QWidget):
             self.status.showMessage("파일이 바뀌어 다시 비교가 필요합니다 — 새로고침(F5)으로 다시 비교하세요.")
             QMessageBox.warning(self, "저장하지 않음", _SRC_CHANGED_OUTSIDE + src_file)
             return
-
-        if not allow_ref_breaks:             # #REF! 질문 뒤의 재호출 — 이 질문은 이미 답했다
-            found = self._new_duplicates(relevant_direction, staged_for_side, jobs)
-            if found and found != accepted_dups:
-                if not save_guard.ask_duplicates(self, found):
-                    self.status.showMessage(
-                        "저장하지 않음 — 겹치는 ID 가 생기는 저장을 취소했습니다. 병합 준비는 그대로입니다.")
-                    return
-                if self._closing:
-                    return
-                # 질문 창이 떠 있는 동안에도 이벤트는 돈다 — 파일이 밖에서 바뀌거나(P4 sync) 읽던 비교가
-                # 끝날 수 있다. 위의 가드를 처음부터 다시 거친다(같은 목록이면 다시 묻지 않는다).
-                self._save_staged(side, accepted_dups=found)
-                return
 
         # 저장하지 않는 쪽 경로를 빈 문자열로 전달 → Worker가 해당 파일은 건드리지 않음
         path_a = path if side == "a" else ""
