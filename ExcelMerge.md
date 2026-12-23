@@ -7,7 +7,7 @@
 Excel(xlsx/xls/xlsm/xlsb)·CSV/TSV·JSON·uasset을 A/B로 비교하고 셀 단위로 병합하는 PyQt5 데스크톱 툴.
 (CSV/TSV·JSON·uasset은 **비교 전용** — 저장/병합은 Excel만 지원.)
 진입점 `excel_diff_merge.py` + `excelmerge/` 패키지(loaders·diff_engine·diff_model·widgets·panels·
-main_window·folder_compare·folder_view·workers·cell_scan·xlsx_writer·value_types·row_shift·merge_notes·save_guard·theme·uasset_parser).
+main_window·header_row·change_nav·folder_compare·folder_view·workers·cell_scan·xlsx_writer·file_replace·value_types·row_shift·merge_notes·save_guard·theme·uasset_parser).
 
 ## 탭/창
 - 상단 탭 스트립 컨테이너, 탭마다 비교 뷰(X 버튼 닫기). 우상단 `＋ 새 비교` 하나(파일/폴더 미구분).
@@ -341,7 +341,7 @@ main_window·folder_compare·folder_view·workers·cell_scan·xlsx_writer·value
   저장을 시작할 때뿐 아니라 파일을 **바꾸기 직전에도** 다시 확인한다(2파일 · 3파일) — 질문 창이 떠 있거나 쓰는 동안
   바뀌었으면 쓰지 않고 같은 문구로 알리며, 병합 준비는 그대로 둔다.
   이 도구가 저장한 뒤에는 다시 읽어 기준을 새로 뜨므로 연달아 저장해도 막히지 않는다. 값을 가져올 쪽(소스)
-  파일이 바뀌어도 막는다('값을 가져올 파일이 이 화면 밖에서 바뀌었습니다') — 쓰기는 소스 칸의 종류·서식을
+  파일이 바뀌어도 막는다('원본 값을 가져올 파일이 외부에서 변경되어 저장을 중단했습니다.') — 쓰기는 소스 칸의 종류·서식을
   비교 때의 행 번호로 읽는다.
 - 2파일에서 시트 여럿을 함께 저장하면 사본에 차례로 쓰고 모두 성공했을 때 원본을 한 번에 바꾼다(하나라도
   실패하면 파일은 그대로). 앞 저장으로 파일이 바뀐 시트에 남은 반대 방향 준비도 저장 버튼·Ctrl+S 가 센다 —
@@ -455,7 +455,7 @@ main_window·folder_compare·folder_view·workers·cell_scan·xlsx_writer·value
     생긴 것도 바뀐 것으로 본다.
   · 결과 파일 모드에서 바뀐 곳이 있는데 열어 보지 않은 시트가 있으면 저장하지 않고 알린다 —
     결과는 원본에서 새로 만드므로 그 시트의 양쪽 변경이 빠지기 때문이다. 그다음 **결과에 들어가지
-    않는 것**을 한 창에 모아 묻는다(기본 '아니오') — 시트 추가·삭제, 고르지 않은 충돌, 고르지 않은 변경
+    않는 것**을 한 창에 모아 묻는다(기본 '아니요') — 시트 추가·삭제, 고르지 않은 충돌, 고르지 않은 변경
     (그중 병합할 수 없는 칸 수), 들어가지 않는 열의 이름 · 어느 쪽 열인지 · 칸 수(앞 5개 + 외 N개). 열어 본 모든 시트가 대상이다.
   · 결과 파일을 받은 병합은 바꿀 칸이 0 이어도 저장할 수 있다 — 위의 확인을 모두 거친 뒤 가운데 원본을
     결과로 쓴다. 저장을 마친 뒤 바뀐 것이 없으면 '저장할 변경 내용이 없습니다.'.

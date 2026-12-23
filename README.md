@@ -78,10 +78,13 @@ Inno Setup 으로 묶는다 — 받는 사람은 그 파일 하나만 실행하�
 excel_diff_merge.py        진입점(인자 파싱 · 크래시로깅 설치 · MainWindow 기동)
 excelmerge/
   diff_engine.py           순수 diff 계산(키/행 매칭)
+  header_row.py            제목 줄 아래의 머리글 행 찾기(2파일 · 3파일 공용)
+  change_nav.py            변경 · 충돌 · 변경 시트 이동(2파일 · 3파일 공용)
   diff_model.py            Qt 뷰-모델
   cell_scan.py             시트 XML 에서 오류 칸 · 결과가 없는 수식 찾기
   loaders.py               값 로딩(calamine → openpyxl 폴백) · 시트명 · 수식 플래그
   xlsx_writer.py           sheet XML 직접 패치 저장(수식/서식 보존)
+  file_replace.py          파일을 안전하게 바꾸기(저장 · 폴더 병합 공용, 외부 변경 확인)
   value_types.py           .xls · .xlsb · CSV 등에서 가져온 값의 종류(날짜 · 참거짓 …) 결정
   folder_compare.py        폴더 비교 백엔드(바이트→내용 비교, 스레드풀)
   uasset_parser.py         UE5 DataTable .uasset 파서
