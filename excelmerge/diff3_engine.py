@@ -32,8 +32,8 @@ from difflib import SequenceMatcher
 from operator import eq, itemgetter
 
 from .constants import STATUS_SAME
-from .diff_engine import (_last_value_col, body_keys, match_columns, name_text, row_key, row_order,
-                          split_case_keys)
+from .diff_engine import (_column, _joined_rows, _last_value_col, _match_columns, _names_contradicted, body_keys,
+                          match_columns, name_text, row_key, row_order, split_case_keys)
 
 S3_SAME = STATUS_SAME          # 'same' — 마스크·필터 공용 함수가 그대로 동작하도록 같은 값
 S3_LEFT = "left"
@@ -61,6 +61,15 @@ def _header_names(data: list, kr: int) -> list:
     return [name_text(v) for v in row]
 
 
+def _new_names(data: list, kr: int) -> list:
+    """양쪽이 새로 만든 열이 같은 열인지 볼 이름 — 키 행이 비었으면(두 줄 머리글) 윗줄의 이름."""
+    names = _header_names(data, kr)
+    if not kr or "" not in names:
+        return names
+    up = _header_names(data, kr - 1)
+    return [v or ("\n" + up[c] if c < len(up) else "") for c, v in enumerate(names)]
+
+
 def match_columns3(left: list, base: list, right: list, key_row: int = 0) -> list | None:
     """헤더 이름으로 맞춘 3파일 열 대응 [(l, b, r)]. 이름으로 맞출 수 없으면 None(= 위치 기준).
 
@@ -71,9 +80,22 @@ def match_columns3(left: list, base: list, right: list, key_row: int = 0) -> lis
     bl = match_columns(base, left, key_row, unnamed_tail=False)
     br = match_columns(base, right, key_row, unnamed_tail=False)
     if bl is None or br is None:
-        return None
+        # 빈 머리글 칸이 있다 — 열 수가 다르면 위치로는 맞출 수 없으니 확실한 이름으로만 다시 본다
+        datas = (left, base, right)
+        lasts = [_last_value_col(d, 0) for d in datas] if all(datas) else ()
+        if len(set(lasts)) < 2:
+            return None
+        found = [_match_columns(base, d, key_row, False, True) for d in (left, right)]
+        if None in found:
+            return None
+        bl, br = (f[0] for f in found)
+        for pairs, last in ((bl, lasts[0]), (br, lasts[2])):
+            # 이름이 표 전체를 덮지 못하면(제목 한 칸) 쓰지 않는다
+            if (max(b for b, _o in pairs if b is not None) < lasts[1]
+                    or max(o for _b, o in pairs if o is not None) < last):
+                return None
     kr = key_row if (key_row and key_row > 0) else 0
-    l_names, r_names = _header_names(left, kr), _header_names(right, kr)
+    l_names, r_names = (_new_names(d, kr) for d in (left, right))
 
     def slots(pairs):
         """기준 열 b → 그 앞에 끼울 새 열들, 그리고 꼬리. pairs 는 [(b, other)]."""
@@ -2046,6 +2068,28 @@ def renumbered_keys(base, side, idx, col_meta3, key_col: int, key_row: int) -> b
         cells = [c for c in (telling or range(len(keep))) if old[k][c] != ""]
         return now is None or 2 * sum(1 for c in cells if old[k][c] == now[c]) < len(cells)
     return all(replaced(k) for k, _n in moved)
+
+
+def columns_may_shift(base, side, key_row: int) -> bool:
+    """위치로 짝지은 두 파일에서 자리끼리 값이 맞지 않는 열이 있나 — 가운데에 열을 끼운 것일 수 있다.
+
+    키 행이 빈 줄이면 머리글이 같아 보여 자동 병합이 값을 한 열씩 밀어 저장했다. 맨 끝에 더한 열은 앞쪽 자리가
+    그대로라 걸리지 않는다. 열 수가 다른데 행을 맞출 수 없으면(행이 너무 적음) 끼웠다고 본다. 열 수가 같으면(제목
+    줄이 표보다 넓을 때도 그렇다) 다른 열과 뚜렷이 같을 때만이다."""
+    if not base or not side:
+        return False
+    widths = [_last_value_col(d, 0) + 1 for d in (base, side)]
+    n = min(widths)
+    if not n:
+        return False
+    kr = key_row if (key_row and key_row > 0) else 0
+    if widths[0] == widths[1]:
+        return _names_contradicted(base, side, kr, [(c, c) for c in range(n)], placed=True)
+    joined = _joined_rows(base[kr + 1:], side[kr + 1:], [(c, c) for c in range(n)], 300)
+    if joined is None:
+        return True
+    return any(2 * sum(1 for x, y in zip(*(_column(rows, c) for rows in joined)) if x == y) < len(joined[0])
+               for c in range(n))
 
 
 def unnamed_tail_differs(base, side, key_row: int) -> bool:

@@ -506,8 +506,9 @@ def _open3(win, tmp_path, left, base, right):
 @pytest.mark.parametrize("left, base, right, reason, what", [
     (_renumber(TASKS[:2] + [["", "Design", "Eve", "Open"]] + TASKS[2:]), TASKS, _edit(TASKS, c3_3="Done"),
      "키 열의 번호가 다시 매겨져 같은 번호가 서로 다른 행을 가리킵니다", "행이 잘못 연결될 수 있어"),
-    ([PRICES[0]] + [[r[0], x, *r[1:]] for r, x in zip(PRICES[1:], ["Region", "EU", "US"])], PRICES,
-     _edit(PRICES, c3_2="25"), "머리글에 이름이 없는 열의 구성이 파일마다 다릅니다", "열이 잘못 연결될 수 있어"),
+    # 제목 줄 아래가 머리글 없이 바로 데이터다(머리글이 있으면 그 행으로 맞춘다 — test_v240_head)
+    ([PRICES[0]] + [[r[0], x, *r[1:]] for r, x in zip(PRICES[2:], ["EU", "US"])], [PRICES[0], *PRICES[2:]],
+     _edit([PRICES[0], *PRICES[2:]], c2_2="25"), "머리글에 이름이 없는 열의 구성이 파일마다 다릅니다", "열이 잘못 연결될 수 있어"),
 ], ids=["renumbered", "unnamed-tail"])
 def test_auto_merge_is_off_when_rows_or_columns_may_be_misaligned(win, tmp_path, left, base, right, reason, what):
     view, path = _open3(win, tmp_path, left, base, right)

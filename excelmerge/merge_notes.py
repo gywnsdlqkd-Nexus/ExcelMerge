@@ -165,6 +165,11 @@ def order_notes(*notes) -> str:
     return "".join(f"  | {p}" for p in parts)
 
 
+def auto_header_note(row: int) -> str:
+    """제목 줄 아래에서 저절로 찾은 머리글 행(0부터) — 상태바에 덧붙일 말."""
+    return f"  | 머리글: {row + 1}행(자동)"
+
+
 def cell_name(sheet, row: int, col: int) -> str:
     """'Sheet1!C4' — 0부터 센 행 · 열. 시트 이름을 모르면 좌표만."""
     ref = f"{get_column_letter(col + 1)}{row + 1}"

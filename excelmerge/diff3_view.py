@@ -38,7 +38,7 @@ from .colref import get_column_letter
 from . import confirm
 from .compare_toolbar import add_legend, build_find_box, make_find_matcher
 from .diff3_engine import (S3_BOTH, S3_CONFLICT, S3_LEFT, S3_RIGHT, S3_SAME, SRC_LEFT,
-                           SRC_RIGHT, auto_merge_plan, match_columns3, perspective,
+                           SRC_RIGHT, auto_merge_plan, columns_may_shift, match_columns3, perspective,
                            unnamed_tail_differs, usable_col_meta3)
 from .diff3_model import (ROLE_BASE, ROLE_LEFT, ROLE_RIGHT, TARGET_PERM, Diff3TableModel,
                           src_role, src_token)
@@ -46,9 +46,10 @@ from .worker_delivery import connect_read, finish_workers
 from .diff3_workers import (Diff3Worker, Formula3Worker, Load3Worker, Merge3Worker,
                             Sheet3DiffWorker)
 from .diff_engine import column_doubt, count_changed_masked, keep_mask
+from .header_row import auto_key3
 from .loaders import clear_values_cache, list_sheet_names
 from .merge3_build import plan_stage
-from .merge_notes import (READ_ONLY_HINT, Effects, blocked_reason, effects_text,
+from .merge_notes import (READ_ONLY_HINT, Effects, auto_header_note, blocked_reason, effects_text,
                           is_read_only, layout3, merge_effects,
                           misplaced_new_rows, tail_rows_text)
 from .panels import FilePanel
@@ -344,6 +345,7 @@ class Diff3View(QWidget):
         self._session = 0                  # 세 파일을 새로 열 때마다 +1 — 늦게 끝난 저장 결과 거르기
         self._key_base = self._key_col     # 키 열 = **가운데 파일의** 몇 번째 열(화면 열은 열 맞춤에 따라 달라진다)
         self._matrix_key = (self._key_col, self._key_row)   # 지금 매트릭스를 만든 키
+        self._key_auto = False             # 키 행을 제목 줄 아래에서 저절로 찾았나(auto_key3)
         self._matrix_col_match = None      # 지금 매트릭스를 만든 열 맞춤
         # 자동 병합이 위험한 이유("" = 없음) — 지금 매트릭스 기준. 열을 위치로 맞췄는데 머리글이
         # 다르거나, 행 순서로 맞췄는데 행 수가 다르면 짝이 어긋날 수 있다.
@@ -780,6 +782,7 @@ class Diff3View(QWidget):
         self._key_row = 0
         self._key_col = 0
         self._key_base = 0
+        self._key_auto = False
         for p in self.panels.values():
             p.table.set_key_col(0)
             p.table.set_key_row(self._key_row)
@@ -933,7 +936,7 @@ class Diff3View(QWidget):
         # 키는 **지금 매트릭스를 만든 키**로 둔다. 키를 바꿔 다시 비교하는 중에 떠나면
         # _key_col 은 이미 새 키인데 매트릭스·결정은 옛 키 것이다(검토 실측).
         self._sheet_cache[name] = {
-            "raw": self._raw, "key": self._matrix_key,
+            "raw": self._raw, "key": self._matrix_key, "key_auto": self._key_auto,
             "excluded": set(self._excluded_cols), "col_match": self._matrix_col_match,
             "col_meta3": self._col_meta3, "matrix": self._matrix,
             "row_meta": self._row_meta, "row_masks": self._row_masks,
@@ -949,6 +952,7 @@ class Diff3View(QWidget):
         self._raw = snap["raw"]
         self._key_col, self._key_row = snap["key"]
         self._matrix_key = snap["key"]
+        self._key_auto = snap["key_auto"]
         self._matrix_col_match = snap["col_match"]
         # 자동 병합 위험·내용으로 짝지은 행도 그 매트릭스 것으로 — 안 되돌리면 막아 둔 자동
         # 병합이 어긋난 열로 돌았다(검토 실측).
@@ -1109,12 +1113,16 @@ class Diff3View(QWidget):
                 if kk is not None:
                     mem = (kk[0], kk[1], load_last_key_name(p) or "")
                     break
-        if mem is None:
+        found_none = mem is None
+        if found_none:
             # 기억이 없는 시트는 1행·A열로 — 앞 시트의 키 행이 남으면 첫 데이터 행을 머리글로 써서 열을
             # 맞췄고, 한쪽이 열 하나만 끼워도 P4V 자동 병합이 열을 한 칸씩 밀어 썼다(검토 실측). 앞 시트에서
             # 고른 '행 순서'도 넘어오지 않게 한다.
-            mem = (0, 0, "")
+            # 제목 줄 아래에 머리글이 있으면 그 행으로 연다(기억하지 않고 읽을 때마다 다시 찾는다).
+            kr, kb = auto_key3(*self._raw)
+            mem = (kr, kb, "")
         kr, kc, name = mem
+        self._key_auto = found_none and kr > 0
         kr = kr if 0 <= kr < max(1, nrows) else 0
         if kr != self._key_row:
             self._key_row = kr
@@ -1139,6 +1147,7 @@ class Diff3View(QWidget):
         base = self._raw[1]
         kr, kb = self._key_row, self._key_base
         name = ""
+        self._key_auto = False
         if self._key_col >= 0 and kr < len(base) and 0 <= kb < len(base[kr]):
             name = name_text(base[kr][kb])
         l, b, r = self.paths()
@@ -1211,6 +1220,9 @@ class Diff3View(QWidget):
                 heads.add(tuple(h))
             if len(heads) > 1:
                 return _RISK_HEADS
+            # 키 행이 빈 줄이거나 제목 한 칸이면 머리글은 같아 보인다 — 위치로 맞춘 열이 밀렸을 수 있다
+            if any(columns_may_shift(base, d, kr) for d in (left, right)):
+                return _RISK_TAIL
         else:
             if any(unnamed_tail_differs(base, d, kr) for d in (left, right)):
                 return _RISK_TAIL
@@ -1259,10 +1271,13 @@ class Diff3View(QWidget):
         warn = f"  | ⚠ {self._auto_risk}(자동 병합 제외)" if self._auto_risk else ""
         if dropped:
             warn += f"  | ⚠ 키가 중복되거나 비어 있는 행 {dropped}개는 내용 기준으로 비교함(자동 병합 제외)"
-        self.status.showMessage(self._summary() + order_notes(warn, self._uncached_label(), note,
+        self.status.showMessage(self._summary() + order_notes(warn, self._header_note(), self._uncached_label(), note,
                                                                  self._decode_notes_label()))
         self._flush_sheet_diff()
         self._focus_grid()
+
+    def _header_note(self) -> str:
+        return auto_header_note(self._key_row) if self._key_auto else ""
 
     def _decode_notes_label(self) -> str:
         """CSV · JSON 을 읽은 방법 안내(2파일과 같다). 가운데는 사본을 읽으므로 파일 이름 대신 자리로 적는다."""

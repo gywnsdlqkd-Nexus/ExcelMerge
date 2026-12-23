@@ -212,23 +212,43 @@ def match_columns(a_data: list, b_data: list, key_row: int = 0,
     열 다음부터 k 번째 열끼리 위치로 짝지어 맨 뒤에 붙인다(양쪽 다 그 자리를 가진다 — 값이
     없는 쪽도 빈 칸으로 쓸 수 있다). 값이 하나도 없는 꼬리는 열이 아니다.
     3파일(match_columns3)은 세 파일을 함께 보고 꼬리를 따로 붙이므로 끈다. 병합된 머리글 규칙도 2파일에만
-    쓴다 — 3파일은 자동 병합이 걸려 있어 짐작한 짝을 쓰지 않는다.
+    쓴다 — 3파일은 자동 병합이 걸려 있어 짐작한 짝을 쓰지 않는다. 머리글을 알아볼 수 없을 때 내용으로 맞추는
+    것(_shifted_by_content)도 같다.
     """
     found = _match_columns(a_data, b_data, key_row, unnamed_tail)
-    return found[0] if found else None
+    pairs = found[0] if found else None
+    if unnamed_tail:
+        return _shifted_by_content(a_data, b_data, key_row, pairs) or pairs
+    return pairs
 
 
 def column_doubt(a_data: list, b_data: list, key_row: int = 0) -> bool:
     """3파일용 — 이름으로 맞춘 열이 데이터와 어긋나는데 위치로 맞추기에도 확실하지 않거나, 열 수가 다른가
     (자동 병합 제외)."""
-    found = _match_columns(a_data, b_data, key_row, False)
+    found = _match_columns(a_data, b_data, key_row, False) or _match_columns(a_data, b_data, key_row, False, True)
     if not found:
         return False
     return found[1] or _names_contradicted(a_data, b_data, key_row if (key_row and key_row > 0) else 0, found[0])
 
 
-def _match_columns(a_data, b_data, key_row, unnamed_tail):
-    """match_columns 의 본체 → (열 짝, 의심스러운가) 또는 None."""
+def _two_line_names(data, kr) -> list | None:
+    """두 줄 머리글의 열 이름 [(윗줄 묶음 이름, 키 행의 이름)] — '2024' 아래 '수량', '2025' 아래 '수량' 을 가른다.
+    키 행이 비고 윗줄에만 이름이 있는 열(세로 병합)은 그 이름을 쓴다. 이름이 겹치거나 없는 열이 있으면 None."""
+    low, up = ([name_text(v) for v in (r or [])] for r in (data[kr], data[kr - 1]))
+    if sum(1 for v in up if v) < 2:
+        return None                       # 묶음 줄이 아니라 제목이다
+    n = max((c + 1 for r in (low, up) for c, v in enumerate(r) if v), default=0)
+    out, group = [], ""
+    for c in range(n):
+        name, over = (r[c] if c < len(r) else "" for r in (low, up))
+        group = over or group
+        out.append((group if name else over, name))
+    return out if ("", "") not in out and len(set(out)) == len(out) else None
+
+
+def _match_columns(a_data, b_data, key_row, unnamed_tail, blanks3=False):
+    """match_columns 의 본체 → (열 짝, 의심스러운가) 또는 None. blanks3: 3파일에서 세 파일의 열 수가 달라 빈 머리글이
+    있어도 확실한 이름(두 줄 머리글 · 앞쪽에 같은 수만큼 빈 칸)으로 맞춘다."""
     kr = key_row if (key_row and key_row > 0) else 0
     if not a_data or not b_data or kr >= len(a_data) or kr >= len(b_data):
         return None
@@ -256,6 +276,18 @@ def _match_columns(a_data, b_data, key_row, unnamed_tail):
     a_keys = keys(a_data[kr])
     b_keys = keys(b_data[kr])
     blanks = a_keys is None or b_keys is None
+    if kr and (blanks or any(n for keyed in (a_keys, b_keys) for _t, n in keyed)):
+        # 두 줄 머리글 — 한쪽이 열을 더하기만 했을 때(좁은 쪽 이름이 넓은 쪽에 차례대로 다 있음)만 쓴다
+        a_two, b_two = _two_line_names(a_data, kr), _two_line_names(b_data, kr)
+        if a_two and b_two and (blanks3 or width(a_data, len(a_two)) != width(b_data, len(b_two))):
+            small, large = sorted((a_two, b_two), key=len)
+            if [t for t in large if t in set(small)] == small:
+                a_keys, b_keys, blanks = a_two, b_two, False
+    if blanks and blanks3:
+        a_tags, b_tags = keys(a_data[kr], True), keys(b_data[kr], True)
+        lead = [[t for t in tags or () if t[0] == ""] for tags in (a_tags, b_tags)]
+        if lead[0] and lead[0] == lead[1] and all(t[1] is None for t in lead[0]):
+            a_keys, b_keys, blanks = a_tags, b_tags, False
     if blanks:
         a_keys, b_keys = keys(a_data[kr], True), keys(b_data[kr], True)
         if (not unnamed_tail or a_keys is None or b_keys is None
@@ -304,6 +336,82 @@ def _match_columns(a_data, b_data, key_row, unnamed_tail):
     if fits and sure and na == nb:
         return [(c, c) for c in range(na)], False
     return col_meta, fits is not False
+
+
+class ContentPairs(list):
+    """이름이 아니라 내용으로 맞춘 열 짝(_shifted_by_content) — 상태바 안내가 구분한다."""
+
+
+def _shifted_by_content(a_data, b_data, key_row, pairs):
+    """머리글을 알아볼 수 없고 두 파일의 열 수가 다를 때 — 한쪽이 **열을 끼우기만** 했으면 내용으로 맞춘 열 짝.
+
+    이름으로 맞추지 못한 열은 자리끼리 짝지어져, 끼운 열의 오른쪽 값이 모두 다른 열에 저장됐다(제목 줄 수가 다른
+    보고서 · 머리글 없는 목록). 앞쪽 열 가운데 값이 가장 고유한 열로 행을 맞추고, 좁은 쪽 열마다 넓은 쪽의 어느
+    열과 값이 같은지 본다. 다음을 모두 지킬 때만 쓰고, 하나라도 애매하면 None(예전 그대로)이다.
+      · 이름으로 맞춘 결과가 믿을 만하면(이름 없는 열이 없고 같은 이름이 넉넉함) 보지 않는다. 이름 있는 열의 짝과 어긋나도 쓰지 않는다.
+      · 첫 열은 첫 열과 같다(키 열은 그대로다).
+      · 열마다 뚜렷이 같은 열이 하나뿐이고 나머지 후보는 다르다. 늘 같은 값인 열은 그 값으로만 된 후보가 하나뿐일
+        때만 센다. 그렇게 정하지 못한 열(빈 열 · 많이 고친 열)은 양옆이 같은 폭으로 밀렸을 때만 함께 민다 —
+        어디에 끼웠는지 정할 수 없으면 쓰지 않는다.
+    """
+    kr = key_row if (key_row and key_row > 0) else 0
+    if not a_data or not b_data or kr >= len(a_data) or kr >= len(b_data):
+        return None
+
+    def named(row):
+        names = [name_text(v) for v in row]
+        while names and names[-1] == "":
+            names.pop()
+        return len(names)
+    na, nb = named(a_data[kr]), named(b_data[kr])
+    trusted = []
+    if pairs:
+        trusted = [(a, b) for a, b in pairs if a is not None and b is not None and a < na and b < nb]
+        tail = any((a is not None and a >= na) or (b is not None and b >= nb) for a, b in pairs)
+        if 4 * len(trusted) <= min(na, nb) and na > 1 and nb > 1:
+            trusted = []                      # 이름이 거의 겹치지 않는다 — 머리글 행이 아니라 데이터 행이다
+        elif not tail:
+            return None
+    if any(getattr(d, "extra_rows", 0) for d in (a_data, b_data)):
+        return None
+    wa, wb = _last_value_col(a_data, 0) + 1, _last_value_col(b_data, 0) + 1
+    n, more = min(wa, wb), abs(wa - wb)
+    if not more or n < 2 or more > 8 or n * (more + 1) > 2000:
+        return None
+    rows = a_data[kr + 1:], b_data[kr + 1:]
+    joined = _joined_rows(*rows, [(c, c) for c in range(n)], 300)
+    if joined is None or len(joined[0]) < 5:
+        return None
+    small, large = joined if wa < wb else joined[::-1]
+    large_cols = [_column(large, c) for c in range(n + more)]
+    shift: list = []                          # 좁은 쪽 열마다 밀린 폭. None = 이 열만으로는 모른다
+    for c in range(n):
+        own = _column(small, c)
+        fit = [_agreement(own, large_cols[c + k]) for k in range(more + 1)]
+        best = max(range(more + 1), key=lambda k: 1 if fit[k] is None else fit[k])
+        rest = max((1 if v is None else v for k, v in enumerate(fit) if k != best), default=0)
+        if fit[best] is None:                 # 양쪽 다 늘 같은 값
+            sure = own[0] != "" and rest < 0.5
+        else:
+            sure = (fit[best] >= 0.8 and rest < 0.5) or (fit[best] >= 0.5 and rest < 0.2 and len(own) >= 10)
+        shift.append(best if sure else None)
+    if shift[0] != 0 or 2 * shift.count(None) > n:
+        return None
+    left = 0
+    for c in range(n):
+        if shift[c] is None:
+            right = next((s for s in shift[c + 1:] if s is not None), more)
+            if right != left:
+                return None                   # 이 열의 어느 쪽에 끼웠는지 알 수 없다
+            shift[c] = left
+        elif shift[c] < left:
+            return None
+        left = shift[c]
+    if not left:
+        return None                           # 맨 끝에 더한 것뿐이다
+    at = {c + s: c for c, s in enumerate(shift)}
+    out = ContentPairs((at.get(c), c) if wa < wb else (c, at.get(c)) for c in range(n + more))
+    return None if any(t not in out for t in trusted) else out
 
 
 _FIT_ROWS = 2000            # 열 짝을 데이터로 확인할 때 견주는 행 수 상한
@@ -393,13 +501,13 @@ def _joined_rows(a_rows, b_rows, pairs, limit):
     return [a_rows[i] for i, _j in best], [b_rows[j] for _i, j in best]
 
 
-def _names_contradicted(a_data, b_data, kr, pairs) -> bool:
+def _names_contradicted(a_data, b_data, kr, pairs, placed=False) -> bool:
     """3파일용 — 이름으로 맞춘 열의 값은 서로 다른데 **다른 열과는 뚜렷이 같은가**.
 
     머리글 행이 없는 파일에서 첫 행에 같은 값이 여럿이면(1,0,0,5) 열 하나를 끼우거나 지웠을 때 'n번째 같은
     이름' 이 옆 열로 밀려, 다른 열의 값이 충돌 없이 자동 병합됐다. 열 수가 달라 위치로도 맞출 수 없으므로
-    사람이 보게 한다."""
-    if all(a == b for a, b in pairs):
+    사람이 보게 한다. placed: 이름이 아니라 자리로 맞춘 짝(columns_may_shift)이라 밀린 열이 없어도 본다."""
+    if not placed and all(a == b for a, b in pairs):
         return False                         # 밀린 열이 없다
     both = [(a, b) for a, b in pairs if a is not None and b is not None]
     joined = _joined_rows(a_data[kr + 1:], b_data[kr + 1:], sorted(both, key=lambda t: t[0] != t[1]), 300)
