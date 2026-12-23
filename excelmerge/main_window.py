@@ -506,8 +506,10 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
 
     def is_writing(self) -> bool:
-        """어느 탭이든 파일을 쓰는 중인가(저장 · 폴더 병합)."""
+        """어느 탭이든 파일을 쓰는 중인가(저장 · 폴더 병합). 저장 질문에 적을 내용을 읽고 있는 3파일 저장도 센다 —
+        사용자는 이미 [저장]을 눌렀는데 저장하지 않고 설치할지 묻게 된다."""
         return any(getattr(w, "_save_in_flight", False) or getattr(w, "_merging", False)
+                   or getattr(w, "_save_waiting", None) is not None
                    for w in (self.tabs.widget(i) for i in range(self.tabs.count())))
 
     def confirm_update(self) -> bool:

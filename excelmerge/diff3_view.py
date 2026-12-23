@@ -360,6 +360,7 @@ class Diff3View(QWidget, ChangeNav):
         # 자동 병합이 위험한 이유("" = 없음) — 지금 매트릭스 기준. 열을 위치로 맞췄는데 머리글이
         # 다르거나, 행 순서로 맞췄는데 행 수가 다르면 짝이 어긋날 수 있다.
         self._auto_risk = ""
+        self._risk_note = ""               # 그 이유와 내용으로 짝지은 행 수를 적은 상태바 안내
         self._pending_risk = ""            # 계산 중인 비교의 위험(결과가 도착하면 확정)
         self._ambiguous: set = set()       # 내용으로 짝지은 행(키가 비었거나 겹침) — 자동 병합 제외
         self._session_paths = None         # 지금 비교 중인 (왼쪽, 가운데, 오른쪽) — 경로칸 글자와 별개
@@ -598,7 +599,14 @@ class Diff3View(QWidget, ChangeNav):
                 return ext_tab_icon(os.path.splitext(p)[1].lower())
         return QIcon()
 
+    def _forget_waiting_save(self):
+        """수식 위치를 기다리던 저장을 그만둔다 — 공유 상태바에 켜 둔 막대와 안내도 함께 지운다."""
+        if self._save_waiting is not None:
+            self._save_waiting = None
+            self.status.discard_progress(self._save_owner)
+
     def shutdown(self):
+        self._forget_waiting_save()
         finish_workers(self, self._merge_worker)
         self._drop_template()
 
@@ -780,9 +788,7 @@ class Diff3View(QWidget, ChangeNav):
         self._result_synced = False
         self._formulas.clear()
         self._prepared_msg = None
-        if self._save_waiting is not None:
-            self._save_waiting = None
-            self.status.discard_progress(self._save_owner)
+        self._forget_waiting_save()
         self._carry = None
         self._sheet_cache.clear()
         self._visited.clear()
@@ -969,7 +975,8 @@ class Diff3View(QWidget, ChangeNav):
             "excluded": set(self._excluded_cols), "col_match": self._matrix_col_match,
             "col_meta3": self._col_meta3, "matrix": self._matrix,
             "row_meta": self._row_meta, "row_masks": self._row_masks,
-            "risk": self._auto_risk, "ambiguous": self._ambiguous, "moved": self._moved,
+            "risk": self._auto_risk, "risk_note": self._risk_note,
+            "ambiguous": self._ambiguous, "moved": self._moved,
             "conf_masks": self._conf_masks,
             "staged": dict(self._staged), "merged": dict(self._merged),
             # 왼쪽·오른쪽이 대상인 결정 {역할: (staged, merged)}
@@ -998,6 +1005,7 @@ class Diff3View(QWidget, ChangeNav):
         # 자동 병합 위험·내용으로 짝지은 행도 그 매트릭스 것으로 — 안 되돌리면 막아 둔 자동
         # 병합이 어긋난 열로 돌았다(검토 실측).
         self._auto_risk = snap.get("risk", "")
+        self._risk_note = snap["risk_note"]
         self._ambiguous = snap.get("ambiguous", set())
         self._moved = snap.get("moved", (0, 0))
         # 키 기준 열(가운데 파일의 몇 번째 열)도 이 시트 것으로 — 열을 위치로 맞춘 시트(cm 없음)에서 앞
@@ -1032,7 +1040,10 @@ class Diff3View(QWidget, ChangeNav):
             p.table.set_excluded_cols(self._excluded_cols)
         self._refresh_tables()
         self._set_buttons_enabled(True)
-        self.status.showMessage(self._summary())
+        # 처음 열 때와 같은 안내 — 자동 병합 제외나 저절로 찾은 머리글 행을 시트를 옮겨 다녀도 알 수 있게
+        self.status.showMessage(self._summary() + order_notes(
+            self._risk_note, self._header_note(), self._uncached_label(), self._sheet_note(),
+            self._decode_notes_label()))
 
     def _sheets_to_write(self, role: str = ROLE_BASE, *, staged_only: bool = False) -> list:
         """role 파일에 쓸 [(시트, matrix, row_meta3, col_meta3, 결정)] — 모두 그 파일을 가운데에 둔
@@ -1312,9 +1323,10 @@ class Diff3View(QWidget, ChangeNav):
             else:
                 self.diff_only_btn.setChecked(True)
         self._set_buttons_enabled(True)
-        warn = f"  | ⚠ {self._auto_risk}(자동 병합 제외)" if self._auto_risk else ""
+        self._risk_note = f"  | ⚠ {self._auto_risk}(자동 병합 제외)" if self._auto_risk else ""
         if dropped:
-            warn += f"  | ⚠ 키가 중복되거나 비어 있는 행 {dropped}개는 내용 기준으로 비교함(자동 병합 제외)"
+            self._risk_note += f"  | ⚠ 키가 중복되거나 비어 있는 행 {dropped}개는 내용 기준으로 비교함(자동 병합 제외)"
+        warn = self._risk_note
         summary, uncached, decoded = self._summary(), self._uncached_label(), self._decode_notes_label()
         header = self._header_note()
         cells = dict(self._staged) if ready else {}
@@ -2322,6 +2334,7 @@ class Diff3View(QWidget, ChangeNav):
             self.refresh_read_only()
             return
         if _stat(out) != self._out_stats.get(role):
+            self.status.showMessage("파일이 외부에서 변경되었습니다. 새로고침(F5)하세요.")
             QMessageBox.warning(self, "저장 중단", _CHANGED_OUTSIDE + out)
             return
         left_out = None

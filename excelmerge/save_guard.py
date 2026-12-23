@@ -168,7 +168,7 @@ def on_two_way_ref_breaks(view, side, worker, breaks):
     # 함께 쓰려던 다른 시트들 — 아무것도 쓰지 않았으니 저장 오류 때처럼 비운다(다시 저장하면 새로 모은다)
     view._saving_jobs = []
     view._saving_rebase = []
-    view.status.end_progress(owner=view._save_owner)
+    view.status.discard_progress(view._save_owner)     # '저장 중...' 도 — 답한 뒤 저장을 시작하지 못할 수 있다
     view._set_buttons_enabled(True)
     if view._closing:                        # 닫는 중 — 물을 화면이 없다. 쓰지 않는다.
         QMessageBox.warning(view, "저장 중단",
@@ -176,17 +176,18 @@ def on_two_way_ref_breaks(view, side, worker, breaks):
         return
     if ask_ref_breaks(view, breaks):
         view._save_staged(side, allow_ref_breaks=True)
-        return
-    view.status.showMessage(_declined(breaks))
-    if getattr(view, "_compare_after_save", False):
-        view._run_compare()                  # 저장 중에 미뤄 둔 비교
+    else:
+        view.status.showMessage(_declined(breaks))
+    # 저장 중에 미뤄 둔 비교 — '예' 라도 그 사이 경로나 파일이 바뀌었으면 저장은 시작되지 않는다
+    if getattr(view, "_compare_after_save", False) and not view._save_in_flight:
+        view._run_compare()
 
 
 def on_three_way_ref_breaks(view, role, worker, breaks):
     """3파일 저장이 물을 것(SaveRisks) 때문에 멈췄다 — 저장 상태를 풀고 묻는다."""
     _wait(worker)
     view._save_in_flight = False
-    view.status.end_progress(owner=view._save_owner)
+    view.status.discard_progress(view._save_owner)     # '저장 중...' 도 — 답한 뒤 저장을 시작하지 못할 수 있다
     view._set_buttons_enabled(True)
     if view._closing:
         QMessageBox.warning(view, "저장 중단",
@@ -195,7 +196,8 @@ def on_three_way_ref_breaks(view, role, worker, breaks):
     if ask_ref_breaks(view, breaks):
         # P4V '결과에 빠지는 변경' 질문은 이미 답했다 — 다시 묻지 않는다.
         view._save(role, allow_ref_breaks=True)
-        return
-    view.status.showMessage(_declined(breaks))
-    if getattr(view, "_session_after_save", False):
-        view._start_session()                # 저장 중에 미뤄 둔 다시 열기
+    else:
+        view.status.showMessage(_declined(breaks))
+    # 저장 중에 미뤄 둔 다시 열기 — 2파일과 같다
+    if getattr(view, "_session_after_save", False) and not view._save_in_flight:
+        view._start_session()
