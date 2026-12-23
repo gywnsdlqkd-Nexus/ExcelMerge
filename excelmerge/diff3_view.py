@@ -598,7 +598,14 @@ class Diff3View(QWidget, ChangeNav):
                 return ext_tab_icon(os.path.splitext(p)[1].lower())
         return QIcon()
 
+    def _forget_waiting_save(self):
+        """수식 위치를 기다리던 저장을 그만둔다 — 공유 상태바에 켜 둔 막대와 안내도 함께 지운다."""
+        if self._save_waiting is not None:
+            self._save_waiting = None
+            self.status.discard_progress(self._save_owner)
+
     def shutdown(self):
+        self._forget_waiting_save()
         finish_workers(self, self._merge_worker)
         self._drop_template()
 
@@ -780,9 +787,7 @@ class Diff3View(QWidget, ChangeNav):
         self._result_synced = False
         self._formulas.clear()
         self._prepared_msg = None
-        if self._save_waiting is not None:
-            self._save_waiting = None
-            self.status.discard_progress(self._save_owner)
+        self._forget_waiting_save()
         self._carry = None
         self._sheet_cache.clear()
         self._visited.clear()

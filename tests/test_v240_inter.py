@@ -162,3 +162,46 @@ def test_a_change_in_a_folded_title_row_is_shown(win, tmp_path, files):
     assert all(3 in rows for rows in _band_rows(v))
     QTest.keyClick(v._nav_tables()[0], Qt.Key_Down, Qt.ControlModifier)
     assert _band_rows(v) == folded, "한 패널에서 방향키로 나가도 두 패널이 함께 돌아온다"
+
+
+# ── 수식 위치를 기다리는 3파일 저장 ──────────────────────────────────────────
+
+def _waiting(win, tmp_path):
+    base = copy.deepcopy(ORDERS)
+    left, right = copy.deepcopy(base), copy.deepcopy(base)
+    left[1][3], left[2][2], right[2][2] = 77, 88, 99         # D2 는 왼쪽만, C3 은 충돌
+    f = {(1, "D2"): "C2*10"}
+    res = str(tmp_path / "res.xlsx")
+    v = win.open_merge3(_book(tmp_path / "l.xlsx", left), _book(tmp_path / "m.xlsx", base, f),
+                        _book(tmp_path / "r.xlsx", right, f), res)
+    assert _wait(lambda: v._staged)
+    v._save()
+    assert v._save_waiting is not None and v.status._bar.isVisible()
+    return v, res
+
+
+def test_closing_a_tab_while_its_save_waits_clears_the_status_bar(win, ask, tmp_path, held):
+    v, res = _waiting(win, tmp_path)
+    win._new_tab()
+    held.set()
+    win._close_tab(win.tabs.indexOf(v))
+    assert win.tabs.indexOf(v) < 0
+    assert not win.status._bar.isVisible(), "닫은 탭의 진행 막대가 남았다"
+    assert "확인하는 중" not in win.status.currentMessage()
+    assert not os.path.exists(res)
+
+
+def test_an_update_waits_for_a_save_that_is_about_to_ask(win, ask, tmp_path, held, monkeypatch):
+    from excelmerge import updater
+    started = []
+    monkeypatch.setattr(updater, "apply_update", lambda p: started.append(p) or True)
+    monkeypatch.setattr(QApplication, "quit", staticmethod(lambda: None))
+    monkeypatch.setitem(updater._ready, "path", "Setup.exe")
+    v, res = _waiting(win, tmp_path)
+    updater._install(win, "Setup.exe")
+    _wait(lambda: False, 0.5)
+    assert not ask.log and not started, "저장을 시작했는데 저장하지 않고 설치할지 물었다"
+    held.set()
+    assert _wait(lambda: started)
+    assert ask.titles() == ["포함되지 않는 변경 내용", "저장 완료"]
+    assert _values(res)[1][3] == "77"
