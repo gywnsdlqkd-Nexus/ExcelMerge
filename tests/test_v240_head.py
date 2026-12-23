@@ -501,3 +501,12 @@ def test_a_three_file_choice_of_row_1_is_kept(win, tmp_path):
     view._on_refresh_shortcut()
     assert _wait(lambda: _msg(view).startswith("비교 완료")), _msg(view)
     assert view._key_row == 0 and "머리글:" not in _msg(view)
+
+
+def test_the_last_column_with_a_value():
+    """가장 넓은 행의 끝까지 찾으면 멈춘다 — 값 없는 꼬리와 길이가 다른 행이 섞여도 결과는 같아야 한다."""
+    from excelmerge.diff_engine import _last_value_col
+    assert _last_value_col([["Title", "", ""], ["a", "b", "c"], ["x"]], 0) == 2
+    assert _last_value_col([["a", "", ""], ["", None], [], ["", "b", ""]], 0) == 1
+    assert _last_value_col([["a", "b", ""], ["", "", "", "d"]], 1) == 3
+    assert _last_value_col([["a", "b"]], 5) == 4 and _last_value_col([], 0) == -1

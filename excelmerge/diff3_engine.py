@@ -128,7 +128,7 @@ def match_columns3(left: list, base: list, right: list, key_row: int = 0) -> lis
         out.extend((None, None, rc) for rc in rs if rc not in used)
         return out
 
-    n_base = max((len(r) for r in base), default=0) if base else 0
+    n_base = max(map(len, base), default=0) if base else 0
     base_cols = sorted(set(l_map) | set(r_map)) or list(range(n_base))
     meta = []
     for b in base_cols:
@@ -157,7 +157,7 @@ def _unnamed_tail(left: list, base: list, right: list, kr: int) -> list:
 
     datas = (left, base, right)
     starts = [named(d) for d in datas]
-    extra = [max(0, max((len(r) for r in d), default=0) - s) for d, s in zip(datas, starts)]
+    extra = [max(0, max(map(len, d), default=0) - s) for d, s in zip(datas, starts)]
     return [tuple(starts[i] + k if k < extra[i] else None for i in range(3))
             for k in range(max(extra))]
 
@@ -222,8 +222,8 @@ def compute_diff3(left: list, base: list, right: list, key_col: int = 0, key_row
                   col_meta3: list | None = None, ambiguous: set | None = None):
     """세 파일 비교 → (matrix, row_meta3). key_col 은 **화면 열** 번호, -1 이면 행 순서.
 
-    ambiguous 에 집합을 주면, 키가 비었거나 겹쳐 **내용으로 짝지은 행**의 화면 행 번호를 채운다.
-    그 짝은 틀릴 수 있으므로 자동 병합에서 뺀다(사람이 보고 고른다).
+    ambiguous 에 집합을 주면, 키가 비었거나 겹쳐 **내용으로 짝지은 행**과 열이 옮겨 갈 때 제자리에 남은
+    제목 줄(_title_stayed)의 화면 행 번호를 채운다. 그 짝은 틀릴 수 있으므로 자동 병합에서 뺀다(사람이 보고 고른다).
     """
     if not left and not base and not right:
         return [], []
@@ -248,6 +248,8 @@ def compute_diff3(left: list, base: list, right: list, key_col: int = 0, key_row
     matrix, meta = [], []
     for i in range(min(n_head, max(len(left), len(base), len(right)))):
         rows = [d[i] if i < len(d) else None for d in (left, base, right)]
+        if ambiguous is not None and i < kr and _title_stayed(cols, *rows):
+            ambiguous.add(i)
         matrix.append(_make_row(cols, *rows))
         meta.append(tuple(i if i < len(d) else None for d in (left, base, right)))
     for k in keys:
@@ -259,6 +261,21 @@ def compute_diff3(left: list, base: list, right: list, key_col: int = 0, key_row
         matrix.append(_make_row(cols, lrow, brow, rrow))
         meta.append((li, bi, ri))
     return matrix, meta
+
+
+def _title_stayed(cols, l_row, b_row, r_row) -> bool:
+    """표의 열은 옮겨 갔는데 머리글 위의 이 줄은 제자리에 남았나 — 다시 내보낸 파일은 제목을 늘 A열에 쓴다.
+    그 줄까지 표의 열 짝으로 견주면 '왼쪽이 제목을 지움' 이 되어 자동 병합이 제목을 지웠다. 옮겨 간 열만 보고,
+    열 짝으로 견준 다른 칸이 자리끼리 견준 것보다 적지 않거나 줄의 글자가 모두 그대로면 그렇다고 본다."""
+    def cell(row, c):
+        return row[c] if row and c is not None and c < len(row) else ""
+    for i, row in ((0, l_row), (2, r_row)):
+        moved = [(t[1], t[i]) for t in cols if t[1] != t[i]]
+        by_name = sum(1 for b, x in moved if cell(b_row, b) != cell(row, x))
+        by_place = sum(1 for c in {c for t in moved for c in t if c is not None} if cell(b_row, c) != cell(row, c))
+        if by_name and (by_name >= by_place or sorted(filter(None, b_row or ())) == sorted(filter(None, row or ()))):
+            return True
+    return False
 
 
 def _pair_rows(left, base, right, cols, key_col, kr):
