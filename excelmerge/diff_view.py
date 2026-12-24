@@ -24,8 +24,8 @@ from .diff_engine import (ContentPairs, column_tags, count_changed_masked, keep_
                           row_change_masks)
 from .header_row import auto_key
 from .loaders import (
-    SAVABLE_EXTS, array_ranges, list_sheet_names, clear_values_cache, json_section_note, text_decode_note,
-    uncached_formulas, with_extra_keys,
+    SAVABLE_EXTS, array_ranges, list_sheet_names, clear_values_cache, delimiter_note, json_section_note,
+    text_decode_note, uncached_formulas, with_extra_keys,
 )
 from .panels import FilePanel
 from .prefs import (load_key_prefs, load_last_key, save_last_key, forget_last_key,
@@ -1340,10 +1340,11 @@ class DiffView(QWidget, ChangeNav):
         return f"  | 열 {how} 기준 비교{tail}"
 
     def _decode_notes_label(self) -> str:
-        """CSV · JSON 을 읽은 방법 안내(추정한 인코딩 · 손상된 바이트 · 서로 다른 표 항목) — 칸만 보아서는
-        모르는 일을 알린다. 두 파일의 이름이 같아 문구도 같으면 한 번만 쓴다."""
-        notes = [text_decode_note(p) for p in self._memory_paths()]
-        notes.append(json_section_note(self._raw_data["a"], self._raw_data["b"]))
+        """CSV · JSON 을 읽은 방법 안내(구분자 · 서로 다른 표 항목 · 추정한 인코딩 · 손상된 바이트) — 칸만
+        보아서는 모르는 일을 알린다. 두 파일의 이름이 같아 문구도 같으면 한 번만 쓴다."""
+        tables = self._raw_data["a"], self._raw_data["b"]
+        notes = [delimiter_note(*tables), json_section_note(*tables),
+                 *(text_decode_note(p) for p in self._memory_paths())]
         return "".join(f"  | {n}" for n in dict.fromkeys(notes) if n)
 
     def _uncached_label(self) -> str:

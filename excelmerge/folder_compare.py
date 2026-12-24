@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from .logutil import log
 
 from .loaders import (
-    SUPPORTED_EXTS, EXCEL_EXTS, align_json_tables, load_values_any, list_sheet_names,
+    SUPPORTED_EXTS, EXCEL_EXTS, align_tables, load_values_any, list_sheet_names,
     same_uncached_formulas, text_damage,
 )
 from . import native, native_read
@@ -118,7 +118,7 @@ def _content_equal_py(path_a: str, path_b: str) -> bool:
     - xlsx 계열: 시트 이름 목록이 같고, 각 시트의 계산값 매트릭스가 모두 같으면 True.
       계산 결과가 저장되지 않은 수식은 값으로 비교할 수 없어 수식 본문까지 같아야 한다.
     - json: 같은 항목을 표로 맞춘 매트릭스(표 밖의 항목 포함)와 표 항목의 이름이 모두 같으면 True.
-    - csv/tsv/uasset: 비교용 매트릭스가 같으면 True.
+    - csv/tsv: 구분자를 맞춘 매트릭스와 구분자가 모두 같으면 True. uasset: 매트릭스가 같으면 True.
     - 글자 파일에 손상된 바이트가 있으면 그 값까지 같아야 True.
     로드 실패/미지원 확장자는 False(=바이트 판정 유지 → modified)."""
     ext = os.path.splitext(path_a)[1].lower()
@@ -135,10 +135,9 @@ def _content_equal_py(path_a: str, path_b: str) -> bool:
             return True
         if ext in (".json", ".uasset", ".csv", ".tsv"):
             a, b = load_values_any(path_a), load_values_any(path_b)
-            if ext == ".json":
-                a, b = align_json_tables((path_a, path_b), (a, b))
-                if a.section != b.section:
-                    return False
+            a, b = align_tables((path_a, path_b), (a, b))
+            if any(getattr(a, k, None) != getattr(b, k, None) for k in ("section", "delim")):
+                return False                 # 표 항목이나 구분자가 다르면 셀이 같아도 다른 파일이다
             return a == b and text_damage(path_a) == text_damage(path_b)
     except Exception:
         return False

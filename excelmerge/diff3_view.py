@@ -63,8 +63,8 @@ from .widgets import FreezeController, MinimapScrollBar, SheetTabBar
 from .xlsx_writer import _is_file_locked
 from . import save_guard
 from .diff_engine import name_text
-from .loaders import (array_ranges, json_section_note, text_decode_note, uncached_formulas,
-                      with_extra_keys)
+from .loaders import (array_ranges, delimiter_note, json_section_note, text_decode_note,
+                      uncached_formulas, with_extra_keys)
 from .merge_notes import order_notes, uncached_note
 
 _WRITABLE = (".xlsx", ".xlsm")
@@ -1338,9 +1338,9 @@ class Diff3View(QWidget, ChangeNav):
 
     def _decode_notes_label(self) -> str:
         """CSV · JSON 을 읽은 방법 안내(2파일과 같다). 가운데는 사본을 읽으므로 파일 이름 대신 자리로 적는다."""
-        names = [f"{_ROLE_NAME[role]} 파일" for role in _ROLES]
-        notes = [text_decode_note(p, n) for p, n in zip(self._read_paths(), names)]
-        notes.append(json_section_note(*self._raw, names=[_ROLE_NAME[role] for role in _ROLES]))
+        names = [_ROLE_NAME[role] for role in _ROLES]
+        notes = [delimiter_note(*self._raw, names=names), json_section_note(*self._raw, names=names),
+                 *(text_decode_note(p, f"{n} 파일") for p, n in zip(self._read_paths(), names))]
         return "".join(f"  | {n}" for n in notes if n)
 
     def _uncached_label(self) -> str:

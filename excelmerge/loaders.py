@@ -16,6 +16,7 @@ import zipfile
 import threading
 import contextlib
 from collections import OrderedDict
+from itertools import chain
 
 from . import cell_scan, ooxml
 from .constants import ErrorText, bool_to_str
@@ -994,19 +995,90 @@ def json_section_note(*tables, names=("A", "B")) -> str:
     return "표 항목 이름이 다름: " + ", ".join(f"{name} {section or '(없음)'}" for name, section in found)
 
 
-def load_csv_as_matrix(path: str, progress=None) -> list[list[str]]:
-    """CSV/TSV → 문자열 매트릭스(비교/미리보기용).
-    - 구분자: 확장자로 결정(.tsv=탭, 그 외=쉼표).
+class CsvTable(list):
+    """CSV/TSV 에서 만든 매트릭스 — 값은 보통 리스트와 같고, 어떤 구분자로 읽었는지를 함께 든다.
+
+      delim    읽은 구분자
+      default  확장자의 구분자(.tsv 는 탭, 그 외는 쉼표)
+      guessed  내용을 보고 고른 구분자인가(확장자나 'sep=' 줄로 정했으면 거짓)
+      options  이 파일만으로는 확실하지 않은 다른 구분자 {구분자: 그 구분자로 읽은 앞부분}
+      joined   구분자를 바꿔 읽어 나뉜 값 — 쉼표로 읽었으면 한 셀이었을 '1;Apfel' 같은 글자들
+    """
+    delim = default = ","
+    guessed = False
+    options: dict = {}
+    joined: frozenset = frozenset()
+
+
+_DELIM_NAMES = {",": "쉼표", ";": "세미콜론", "\t": "탭", "|": "세로줄"}
+_SEP_LINE = re.compile(r'"?sep=([^\w\s"]|\t)"?(?:\r\n|\r|\n|\Z)', re.IGNORECASE)
+_CSV_SNIFF_CHARS = 64 * 1024     # 구분자를 고를 때 보는 앞부분
+
+
+def _csv_head(text: str, delim: str) -> list:
+    """앞부분을 그 구분자로 읽은 행들(빈 줄 제외). 읽히지 않으면 []."""
+    try:
+        rows = list(csv.reader(io.StringIO(text[:_CSV_SNIFF_CHARS], newline=""), delimiter=delim))
+    except csv.Error:
+        return []
+    if len(text) > _CSV_SNIFF_CHARS:
+        rows = rows[:-1]                 # 중간에 끊긴 행
+    return [r for r in rows if r]
+
+
+def _is_table(rows: list) -> bool:
+    """두 행 이상이 모두 같은 열 수이고, 값이 있는 열이 둘 이상인가."""
+    return (len(rows) > 1 and len({len(r) for r in rows}) == 1
+            and sum(any(col) for col in zip(*rows)) > 1)
+
+
+def _guess_delimiter(text: str) -> tuple:
+    """(구분자, options, joined) — 쉼표로는 표가 되지 않고 다른 하나로만 표가 될 때만 바꾼다. 애매하면 쉼표다."""
+    head = text[:_CSV_SNIFF_CHARS]
+    found = {d: _csv_head(text, d) for d in ("\t", ";") if d in head}
+    if not found:
+        return ",", {}, frozenset()
+    comma = _csv_head(text, ",")
+    if _is_table(comma):
+        return ",", {d: rows for d, rows in found.items() if _is_table(rows)}, frozenset()
+    # 쉼표로 나눈 칸이 더 많은 행이 있으면(설명 글의 쉼표일 수도, 들쭉날쭉한 쉼표 파일일 수도 있다)
+    # 첫 행에 쉼표가 없고 세 행 이상일 때만 바꾼다
+    widest = max((len(r) for r in comma), default=0)
+    plain_head = bool(comma) and len(comma[0]) == 1
+    good = [d for d, rows in found.items() if _is_table(rows)
+            and (len(rows[0]) >= widest or plain_head and len(rows) > 2)]
+    if len(good) == 1:
+        return good[0], {}, frozenset(v for r in comma for v in r if good[0] in v)
+    return ",", {d: rows for d, rows in found.items() if rows}, frozenset()
+
+
+def load_csv_as_matrix(path: str, progress=None, delimiter: str | None = None) -> list[list[str]]:
+    """CSV/TSV → 문자열 매트릭스(비교/미리보기용, CsvTable).
+    - 구분자: 첫 줄의 'sep=;' 표시(표에는 넣지 않는다) → delimiter 인수(align_tables 가 짝에 맞출 때) →
+      .tsv 는 탭 → 내용(_guess_delimiter).
     - 인코딩: _decode_text_bytes — BOM(UTF-8 · UTF-16 LE/BE) → BOM 없는 UTF-16 → utf-8 →
       추정(PC 의 ANSI 코드 페이지 · cp949 · 서유럽).
     - ragged(열 수 불균일) 행은 최대 열 수로 빈칸 패딩 — 그리드/비교가 직사각형을 가정."""
-    ext = os.path.splitext(path)[1].lower()
-    delim = "\t" if ext == ".tsv" else ","
+    default = "\t" if os.path.splitext(path)[1].lower() == ".tsv" else ","
     with open(path, "rb") as f:
         text = _decode_text_bytes(f.read(), path)
+    options, joined, sep = {}, frozenset(), _SEP_LINE.match(text)
+    if sep:
+        delim, text = sep.group(1), text[sep.end():]
+    elif delimiter or default == "\t":
+        delim = delimiter or default
+    else:
+        delim, options, joined = _guess_delimiter(text)
+    guessed = not sep and delim != default
     # newline="" — 파일을 newline="" 로 연 것과 같다(따옴표 안 줄바꿈을 csv 가 그대로 받는다).
     try:
-        rows = list(csv.reader(io.StringIO(text, newline=""), delimiter=delim))
+        try:
+            rows = list(csv.reader(io.StringIO(text, newline=""), delimiter=delim))
+        except csv.Error:
+            if not guessed:
+                raise
+            delim, guessed, joined = default, False, frozenset()   # 고른 구분자로는 끝까지 읽히지 않는다
+            rows = list(csv.reader(io.StringIO(text, newline=""), delimiter=delim))
     except csv.Error as e:
         # 예: BOM 은 UTF-16 인데 중간에 바이트가 하나 끼어 정렬이 깨진 파일 — 줄바꿈·쉼표가 엉뚱한 글자로
         # 풀려 나머지 전부가 한 칸이 된다. 예전엔 'field larger than field limit (131072)' 만 떴다.
@@ -1014,10 +1086,57 @@ def load_csv_as_matrix(path: str, progress=None) -> list[list[str]]:
             f"CSV 파일을 불러오지 못했습니다. 셀이 너무 길거나 따옴표가 닫히지 않았습니다. "
             f"파일 형식과 인코딩을 확인하세요.\n{path}\n({e})") from e
     width = max((len(r) for r in rows), default=0)
-    matrix = [r + [""] * (width - len(r)) for r in rows]
+    matrix = CsvTable(r + [""] * (width - len(r)) for r in rows)
+    matrix.delim, matrix.default, matrix.guessed = delim, default, guessed
+    matrix.options, matrix.joined = options, joined
     if progress is not None:
         progress(len(matrix), len(matrix))
     return matrix
+
+
+def _same_layout(rows: list, other: list) -> bool:
+    """앞부분을 이렇게 나눈 것이 이미 읽은 다른 파일의 표와 맞나 — 첫 행에 같은 셀이 있거나 똑같은 행이 있다."""
+    if not other:
+        return False
+    if len(rows[0]) > 1 and {v for v in rows[0] if v.strip()} & set(other[0]):
+        return True
+    mine = {tuple(r) for r in rows if len(r) > 1 and any(r)}
+    return any(tuple(r) in mine for r in other[:2 * len(rows)])
+
+
+def align_tables(paths, tables) -> list:
+    """함께 비교할 파일들을 같은 방법으로 읽게 맞춘다 — CSV 의 구분자, JSON 의 표 항목.
+
+    구분자가 확실하지 않은 CSV 는, 그 구분자로 읽은 다른 파일의 표와 맞으면 같은 구분자로 다시 읽는다.
+    거꾸로 다른 파일(엑셀 등)이 나누지 않은 값('a;b')을 한 셀에 그대로 두고 있으면, 내용을 보고 고른
+    구분자를 거두고 쉼표로 읽는다 — 'a;b' 꼴의 값이 든 1열 목록이다."""
+    out = list(tables)
+    for i, d in enumerate(tables):
+        for delim, rows in getattr(d, "options", {}).items():
+            if any(getattr(o, "delim", None) == delim and _same_layout(rows, o) for o in tables):
+                out[i] = load_csv_as_matrix(paths[i], delimiter=delim)
+                break
+    for delim in {d.delim for d in tables if getattr(d, "joined", None)}:
+        joined = frozenset().union(*(d.joined for d in tables if getattr(d, "delim", None) == delim))
+        if any(getattr(o, "delim", None) != delim and not joined.isdisjoint(chain.from_iterable(o))
+               for o in out):
+            for i, d in enumerate(out):
+                if getattr(d, "delim", None) == delim and d.guessed:
+                    out[i] = load_csv_as_matrix(paths[i], delimiter=d.default)
+    return align_json_tables(paths, out)
+
+
+def delimiter_note(*tables, names=("A", "B")) -> str:
+    """CSV 를 확장자와 다른 구분자로 읽었을 때의 안내(없으면 "")."""
+    found = [(n, d) for n, d in zip(names, tables) if isinstance(d, CsvTable) and d]
+    if all(d.delim == d.default for _n, d in found):
+        return ""
+
+    def text(d, guessed):
+        return _DELIM_NAMES.get(d.delim, f"'{d.delim}'") + ("(추정)" if guessed else "")
+    if len({d.delim for _n, d in found}) == 1:
+        return "구분자: " + text(found[0][1], any(d.guessed for _n, d in found))
+    return "구분자가 다름: " + ", ".join(f"{n} {text(d, d.guessed)}" for n, d in found)
 
 
 def _load_values_uncached(path: str, progress=None, sheet_name=None) -> list[list]:

@@ -13,7 +13,7 @@ from PyQt5.QtCore import QThread, pyqtSignal
 from .colref import column_index_from_string
 from .diff3_engine import compute_diff3, conflict_masks, count_dropped3, renumbered_keys
 from .diff_engine import count_changed_masked, keep_mask, row_change_masks
-from .loaders import (align_json_tables, array_ranges, load_formula_flags_any, load_values_any,
+from .loaders import (align_tables, array_ranges, load_formula_flags_any, load_values_any,
                       uncached_formulas)
 from .merge3_build import build_merge3_patches, deleted_rows3
 from .file_replace import changed_by, replace_file
@@ -71,7 +71,7 @@ class Load3Worker(QThread):
             try:
                 with ThreadPoolExecutor(max_workers=3) as ex:
                     futs = [ex.submit(loader(i)) for i in range(3)]
-                    data = align_json_tables(self.paths, [f.result() for f in futs])
+                    data = align_tables(self.paths, [f.result() for f in futs])
             finally:
                 log.info(scope.finish())
             self.done.emit(*data)
