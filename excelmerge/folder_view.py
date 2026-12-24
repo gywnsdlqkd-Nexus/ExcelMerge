@@ -200,6 +200,7 @@ class FolderCompareView(QWidget):
         self._scan_token = 0              # 낡은 스캔 결과 방어 토큰
         self._listed_token = 0            # 지금 목록을 만든 스캔
         self._note_msg = ""               # 값 외 차이를 확인하는 동안 쓴 문구 — 그대로일 때만 다음 문구로 바꾼다
+        self._noting = False              # 값 외 차이를 확인하는 중
         self._build_ui()
         self.setStyleSheet(APP_QSS)
         find_sc = QShortcut(QKeySequence("Ctrl+F"), self)
@@ -460,6 +461,7 @@ class FolderCompareView(QWidget):
         # 백그라운드 스캔 — UI가 얼지 않도록. 최신 스캔만 반영(토큰).
         self._scan_token += 1
         token = self._scan_token
+        self._noting = False
         roots = (self._root_a, self._root_b)
         self._say("폴더를 비교하는 중...")
         self._progress(0, 0)
@@ -511,9 +513,14 @@ class FolderCompareView(QWidget):
         """3단계(값 외 차이) 진행 — 값의 판정은 이미 끝나 목록을 쓸 수 있다. 그동안 다른 안내가 떴으면 덮지 않는다."""
         if done < total:
             msg = f"값 외 차이를 확인하는 중... {done:,}/{total:,}"
-            self._progress(done, total)
         else:
             msg = self._scan_summary_message()
+        self._noting = done < total
+        if self._merging:                    # 막대는 복사의 진행률이다
+            return
+        if self._noting:
+            self._progress(done, total)
+        else:
             self._end_progress()
         if self.status.currentMessage() == self._note_msg:
             self._say(msg)
@@ -522,6 +529,7 @@ class FolderCompareView(QWidget):
     def _on_scan_error(self, msg, token):
         if token != self._scan_token:
             return
+        self._noting = False
         self._end_progress()
         if self._listed_token != token:      # 2단계(내용 비교)의 오류면 이번 목록은 그대로 쓴다
             self._entries = []               # 옛 목록을 두면 없어진 폴더로 병합을 준비할 수 있다
@@ -848,7 +856,11 @@ class FolderCompareView(QWidget):
             return
         order = self._changed_pairs()
         if not order:
-            self.status.showMessage("변경된 파일이 없습니다.")
+            if self._noting:                 # 아직 나올 수 있다 — 확인이 끝나면 이 문구를 요약으로 바꾼다
+                self._note_msg = "변경된 파일이 없습니다. 값 외 차이를 확인하는 중입니다."
+                self._say(self._note_msg)
+            else:
+                self._say("변경된 파일이 없습니다.")
             return
         cur = self._current_pair()
         if direction > 0:

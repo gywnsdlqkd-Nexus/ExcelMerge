@@ -145,8 +145,9 @@ def _check_size(too_large) -> None:
         raise TooLarge("시트가 커서 수식과 값 종류는 확인하지 않음")
 
 
-# 수식 속 외부 통합 문서의 번호 — 뒤에 시트나 이름이 온다. 표 참조의 열 이름 [1] 과 구분한다
-_LINK = re.compile(r"(?<![\w\]\[])\[(\d+)\](?=[^\[\],()]*!)")
+# 수식 속 외부 통합 문서의 번호 — 뒤에 시트나 이름이 온다. 표 참조의 열 이름 [1] 과 구분한다.
+# 글자 상수는 건너뛰고, 따옴표로 감싼 시트 이름은 괄호나 쉼표가 있어도 끝까지 본다('[1]Plan (2)'!B3)
+_LINK = re.compile(r'''"(?:[^"]|"")*"|'\[(\d+)\]((?:[^']|'')*'!)|'(?:[^']|'')*'|(?<![\w\]\[])\[(\d+)\](?=[^\[\],()]*!)''')
 
 
 @functools.lru_cache(maxsize=64)
@@ -167,9 +168,13 @@ def _links(paths) -> dict:
 def _name_links(formulas, books) -> None:
     """[1] 을 [파일 이름.xlsx] 로 바꾼다 — 번호는 파일마다 달라 [1] 끼리도 다른 문서일 수 있다."""
     def name(m):
-        n = int(m.group(1))
+        quoted, rest, bare = m.groups()
+        n = int(quoted or bare or 0)
         book = books[n - 1] if 0 < n <= len(books) else ""
-        return "[%s]" % book.replace("'", "''") if book else m.group()
+        if not book:
+            return m.group()
+        book = "[%s]" % book.replace("'", "''")
+        return "'" + book + rest if quoted else book
     known = {}
     for at, (body, r, c) in formulas.items():
         if "[" in body:

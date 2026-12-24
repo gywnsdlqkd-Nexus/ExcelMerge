@@ -339,6 +339,21 @@ def _linked(path, books, body, value=5):
     return str(path)
 
 
+@pytest.mark.parametrize("sheet", ["Plan (2)", "Umsatz, netto", "Q1''Q2", "Kurse"])
+def test_linked_sheets_with_any_name(tmp_path, sheet):
+    a, b = (_linked(tmp_path / name, [book], "'[1]%s'!$B$3" % sheet)
+            for name, book in (("a.xlsx", "Budget 2023.xlsx"), ("b.xlsx", "Budget 2024.xlsx")))
+    note = _compare([a, b])[0][1, 1]
+    assert vn.stop_text(note, 1, 1).endswith(
+        "  | A: ='[Budget 2023.xlsx]%s'!$B$3  | B: ='[Budget 2024.xlsx]%s'!$B$3" % (sheet, sheet))
+
+
+def test_numbers_in_text_are_not_linked_workbooks(tmp_path):
+    body = "\"Hinweis [1] neu!\"&$B$3"
+    a, b = _linked(tmp_path / "a.xlsx", ["Budget 2023.xlsx"], body), _linked(tmp_path / "b.xlsx", [], body)
+    assert _compare([a, b])[0] == {} and vn.file_differences(a, b) == ()
+
+
 def test_linked_workbooks_are_compared_by_name(tmp_path):
     """[1] 은 파일마다 다른 문서일 수 있다. 폴더만 다른 것은 같은 문서로 본다."""
     a = _linked(tmp_path / "a.xlsx", ["Kurse%202025.xlsx", "Tax.xlsx"], "[1]Rates!$B$2*2")

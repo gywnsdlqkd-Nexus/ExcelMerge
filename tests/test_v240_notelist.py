@@ -307,6 +307,33 @@ def test_messages_shown_meanwhile_stay(win, tmp_path, monkeypatch):  # noqa: F81
     assert _wait(lambda: not v.findChildren(QThread)) and v.status.currentMessage() == "병합 준비 1개"
 
 
+def test_moving_meanwhile_says_that_the_check_goes_on(win, tmp_path, monkeypatch):  # noqa: F811
+    a, b = str(tmp_path / "north"), str(tmp_path / "south")
+    for root, tax in ((a, "*2"), (b, "+B{r}")):
+        os.mkdir(root)
+        _book(os.path.join(root, "f.xlsx"), {"Plan": _rooms(tax)})
+    go, _begun, _stopped = _slow(monkeypatch)
+    win.open_folder_compare(a, b)
+    v = win.tabs.currentWidget()
+    assert _wait(lambda: v.status.currentMessage().startswith("값 외 차이를 확인하는 중... "))
+    v._goto_change(1)
+    assert v.status.currentMessage() == "변경된 파일이 없습니다. 값 외 차이를 확인하는 중입니다."
+    go.set()
+    assert _wait(_scanned(v)) and "값 외 차이 1 · " in v.status.currentMessage()
+
+
+def test_the_bar_shows_the_copy_while_copying(win, tmp_path):  # noqa: F811
+    v = _open_folders(win, *_folders(tmp_path))
+    v._merging = True
+    v._say("B 폴더로 복사하는 중...")
+    v._progress(1, 3)
+    v._on_note_progress(2, 6)
+    assert v.status.progress == (1, 3)
+    v._on_note_progress(6, 6)
+    assert v.status.progress == (1, 3) and v.status.currentMessage() == "B 폴더로 복사하는 중..."
+    v._merging = False
+
+
 def test_closing_and_refreshing_do_not_wait_for_the_check(win, tmp_path, monkeypatch):  # noqa: F811
     go, begun, stopped = _slow(monkeypatch)
     win.open_folder_compare(*_folders(tmp_path))
