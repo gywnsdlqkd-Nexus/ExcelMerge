@@ -504,6 +504,7 @@ class FolderCompareView(QWidget):
             self._set_nav_enabled(False)
             self._populate_trees()
         self._say(msg.line + self._scan_note)
+        self.title_changed.emit()
 
     def _on_scan_done(self, entries, token, after=None, roots=None):
         # 더 새 스캔이 시작됐으면(낡은 결과) 무시 — 낡은 after 콜백도 폐기.

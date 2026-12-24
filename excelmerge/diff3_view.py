@@ -1336,7 +1336,8 @@ class Diff3View(QWidget, ChangeNav):
     def _compare_notes(self, extra: str) -> str:
         """비교 상태바에서 요약 뒤에 붙일 안내 전부 — 순서는 2파일과 같다. extra 는 방금 한 일."""
         return order_notes(self._risk_note, self._uncached_label(), extra, self._value_note,
-                           self._header_note(), self._decode_notes_label(), self._size_note())
+                           self._header_note(), self._excluded_cols_label(), self._decode_notes_label(),
+                           self._size_note())
 
     def _header_note(self) -> str:
         return auto_header_note(self._key_row) if self._key_auto else ""

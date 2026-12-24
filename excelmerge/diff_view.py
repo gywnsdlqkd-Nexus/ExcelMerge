@@ -1360,14 +1360,6 @@ class DiffView(QWidget, ChangeNav):
             [(f"{s.upper()} 파일", len(uncached_formulas(p.get_path(), self._current_sheet, scan=False)))
              for s, p in self.panels.items() if p.get_path()])
 
-    def _excluded_cols_label(self) -> str:
-        """상태 메시지에 붙일 " | 검사 제외 열: C, D" — 제외가 없으면 빈 문자열."""
-        if not self._excluded_cols:
-            return ""
-        letters = ", ".join(get_column_letter(c + 1)
-                            for c in sorted(self._excluded_cols))
-        return f"  | 비교 제외 열: {letters}"
-
     def _apply_remembered_key_name(self) -> bool:
         """기억해 둔 **키 열 이름**이 지금 화면에 있으면 그 자리로 옮긴다.
 
@@ -2185,7 +2177,7 @@ class DiffView(QWidget, ChangeNav):
         self.panel_b.cell_edit.setEnabled(False)
         self._set_save_btn_state()
         self._show_staged(
-            f"병합 준비 취소: 셀 {len(removed)}개 | 남은 병합 준비: 셀 {len(self._staged)}개")
+            f"병합 준비 취소: 셀 {len(removed)}개  | 남은 병합 준비: 셀 {len(self._staged)}개")
 
     # ── 저장 ─────────────────────────────────────────────────────────────────
 

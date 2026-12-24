@@ -8,6 +8,8 @@ from typing import NamedTuple
 
 from PyQt5.QtWidgets import QAbstractItemView
 
+from .colref import get_column_letter
+
 NEXT_SHEET_KEY, PREV_SHEET_KEY = "Alt+PgDn", "Alt+PgUp"
 _SHEET_KEYS_TIP = (f"다음 변경 시트로 이동 ({NEXT_SHEET_KEY})\n"
                    f"이전 변경 시트로 이동 ({PREV_SHEET_KEY})")
@@ -212,6 +214,11 @@ class ChangeNav:
     def _size_note(self) -> str:
         matrix = self._nav_data()[0]
         return f"  | {len(matrix):,}행 × {len(matrix[0]) if matrix else 0:,}열"
+
+    def _excluded_cols_label(self) -> str:
+        """'  | 비교 제외 열: C, D' — 제외가 없으면 빈 문자열. 변경이 줄어 보이는 까닭이라 함께 적는다."""
+        letters = ", ".join(get_column_letter(c + 1) for c in sorted(self._excluded_cols))
+        return f"  | 비교 제외 열: {letters}" if letters else ""
 
     def _show_composed(self, compose):
         """뒤에서 확인하는 내용(수식 위치 · 값 외 차이)이 늦게 오면 고쳐 쓸 문구를 띄운다."""

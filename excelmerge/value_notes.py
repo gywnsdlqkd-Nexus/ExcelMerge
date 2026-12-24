@@ -348,11 +348,11 @@ def summary_text(formulas: int, kinds: int, moved=(0,), sheet_order=(False,), ma
     '행 순서(왼쪽 3개, 오른쪽 1개) · 매크로(왼쪽)' 처럼 어느 쪽인지 적는다."""
     def sides(title, values, unit=""):
         if names is None:
-            return title + (" " + unit % values[0] if unit else "") if values[0] else ""
-        found = [name + (" " + unit % v if unit else "") for name, v in zip(names, values) if v]
+            return title + (f" {values[0]:,}{unit}" if unit else "") if values[0] else ""
+        found = [name + (f" {v:,}{unit}" if unit else "") for name, v in zip(names, values) if v]
         return "%s(%s)" % (title, ", ".join(found)) if found else ""
-    parts = [formulas and "%s %d개" % (FORMULA, formulas), kinds and "%s %d개" % (KIND, kinds),
-             sides("행 순서", moved, "%d개"), sides("시트 순서", sheet_order), sides(MACRO, macros)]
+    parts = [formulas and f"{FORMULA} {formulas:,}개", kinds and f"{KIND} {kinds:,}개",
+             sides("행 순서", moved, "개"), sides("시트 순서", sheet_order), sides(MACRO, macros)]
     parts = [p for p in parts if p]
     return "값 외 차이: " + " · ".join(parts) if parts else ""
 
