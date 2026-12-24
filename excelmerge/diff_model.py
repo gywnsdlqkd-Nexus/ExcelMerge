@@ -17,6 +17,7 @@ from .theme import (
     HEADER_KEY_BG, HEADER_EXCL_BG, HEADER_NORMAL_BG, HEADER_ONESIDE_BG,
     HEADER_FG, HEADER_EXCL_FG,
 )
+from .value_notes import cell_tip
 from .constants import (
     STATUS_SAME, STATUS_ADDED, STATUS_MODIFIED,
     MODE_EMPTY, MODE_DIFF, MODE_PREVIEW, DIR_A2B, DIR_B2A,
@@ -66,6 +67,8 @@ class DiffTableModel(QAbstractTableModel):
         # 이 side의 '수식 셀' 원본 좌표 집합 {(row0, col0)}. 지연 로딩되며
         # 비면(로드 전/json·uasset) 모든 셀을 비수식으로 취급한다.
         self._formula_flags: set = set()
+        self._noted: dict = {}               # 값 외 차이 셀 — set_noted
+        self._note_names: tuple = ()
         self._key_col: int = 0
         self._key_row: int = 0
         self._data_rows: int = 0
@@ -100,6 +103,7 @@ class DiffTableModel(QAbstractTableModel):
         self._excluded = excluded_cols
         self._preview = []
         self._formula_flags = []   # 새 비교 — 수식 플래그는 지연 로딩으로 다시 채운다
+        self._noted = {}
         self._data_rows = len(diff_matrix)
         self._data_cols = len(diff_matrix[0]) if diff_matrix else 0
         self._sync_counts()
@@ -115,6 +119,7 @@ class DiffTableModel(QAbstractTableModel):
         self._row_meta = []
         self._col_meta = []
         self._formula_flags = []
+        self._noted = {}
         self._data_rows = len(data)
         self._data_cols = max((len(r) for r in data), default=0)
         self._sync_counts()
@@ -124,6 +129,15 @@ class DiffTableModel(QAbstractTableModel):
         """수식 여부 매트릭스를 지연 세팅(백그라운드 로딩 완료 시).
         is_formula가 live로 참조하므로 리셋 없이 교체만 하고, 그리드 전체를 다시 칠한다."""
         self._formula_flags = flags or []
+        self._repaint()
+
+    def set_noted(self, notes: dict, names: tuple):
+        """값 외 차이 셀 {(r, c): value_notes.Note} — 배경색과 툴팁에만 쓴다. names 는 툴팁에 적을 파일 이름들."""
+        if notes is not self._noted:
+            self._noted, self._note_names = notes, names
+            self._repaint()
+
+    def _repaint(self):
         if self._data_rows and self._data_cols:
             # 역할 지정 없이(전체) 방출 — 델리게이트가 is_formula로 파랑/기본을 다시 칠한다.
             self.dataChanged.emit(
@@ -140,6 +154,7 @@ class DiffTableModel(QAbstractTableModel):
         self._col_meta = []
         self._preview = []
         self._formula_flags = []
+        self._noted = {}
         self._data_rows = 0
         self._data_cols = 0
         self._sync_counts()
@@ -416,7 +431,12 @@ class DiffTableModel(QAbstractTableModel):
                 # A에만 값 → A패널만 초록, B에만 값 → B패널만 초록. 빈 쪽은 흰색.
                 own_val = a_val if self.side == "a" else b_val
                 return DIFF_COLORS[STATUS_ADDED] if own_val != "" else DIFF_COLORS[STATUS_SAME]
+            if (r, c) in self._noted:
+                return DIFF_COLORS["noted"]
             return DIFF_COLORS[status]
+        if role == Qt.ToolTipRole:
+            note = self._noted.get((r, c))
+            return note and cell_tip(note, self._note_names)
         if role == Qt.ForegroundRole:
             # 수식으로 계산된 값 셀은 파랑 폰트로 구분(기본 델리게이트가 비선택 셀에 적용).
             # 변경 문자 구간의 빨강은 델리게이트(diff_char_ranges 경로)가 별도로 덮어쓴다.

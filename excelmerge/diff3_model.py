@@ -17,6 +17,7 @@ is_added_placeholder·own_col·orig_row …)만 보므로 그대로 동작한다
   가운데 바뀐 칸 전부(어느 쪽이 바꿨든) — 병합 결과가 들어갈 자리다.
   준비·완료 칸은 **값을 받는 쪽**(가져온 값을 보인다)과 **값을 준 쪽**에 준비(주황)·병합(파랑).
   그 파일에 없는 행·열은 빗금(2파일의 '반대쪽에만 있는 행'과 같은 뜻).
+  값 외 차이(연갈색)는 어느 파일이 다르든 세 패널에 함께 칠한다 — 병합할 칸이 아니라 알림이다.
 """
 from PyQt5.QtCore import Qt
 
@@ -236,7 +237,7 @@ class Diff3TableModel(DiffTableModel):
             st = self._diff_matrix[r][c][0]
             if st in _OWN_CHANGES[self.role] and not self._absent(r, c):
                 return _STATUS_BG[st]
-            return DIFF_COLORS[S3_SAME]
+            return DIFF_COLORS["noted" if (r, c) in self._noted else S3_SAME]
         return super().data(index, role)
 
     # ── 헤더 ───────────────────────────────────────────────────────────────

@@ -6,9 +6,13 @@
 import bisect
 from typing import NamedTuple
 
+from PyQt5.QtCore import QThread
 from PyQt5.QtWidgets import QAbstractItemView
 
+from . import value_notes
 from .colref import get_column_letter
+from .worker_delivery import connect_read
+from .workers import ValueNotesWorker
 
 NEXT_SHEET_KEY, PREV_SHEET_KEY = "Alt+PgDn", "Alt+PgUp"
 _SHEET_KEYS_TIP = (f"다음 변경 시트로 이동 ({NEXT_SHEET_KEY})\n"
@@ -106,7 +110,8 @@ def step(stops: list, anchor: tuple, direction: int):
 
 
 class ChangeNav:
-    """DiffView · Diff3View 에 섞는 이동 기능. 뷰는 _nav_tables() 와 _nav_data() 를 준다."""
+    """DiffView · Diff3View 에 섞는 이동 기능과 값 외 차이의 표시.
+    뷰는 _nav_tables() · _nav_data() · _notes_files() 를 준다."""
 
     def _init_nav(self):
         self._nav_pos = None             # 선택을 지울 때 서 있던 칸 — 준비 · 취소 · 저장 뒤 여기서 이어 간다
@@ -114,7 +119,11 @@ class ChangeNav:
         self._conf_cells = None          # 충돌 칸 캐시(〃) — _open_conflicts
         self._sheet_check = ""           # 시트 변경 판정: "" 하지 않음 · "busy" · "done" · "failed"
         self._sheet_counts: dict = {}    # 이번에 비교해 본 시트 → ChangeCounts(상태바와 같은 값)
-        self._value_note = ""            # 값 외 차이 안내('  | …') — 비교가 끝난 뒤 뒤에서 확인한다
+        self._notes = None               # 지금 시트의 값 외 차이(value_notes.Found) — None 이면 아직 모른다
+        self._notes_worker = None
+        self._shown_notes: dict = {}     # 그중 화면에 표시하는 셀 — _sync_value_notes
+        self._note_stops = None          # 그 셀의 정차 목록 캐시
+        self._value_note = ""            # 값 외 차이 안내('  | …')
         self._composed = None            # 다시 만들 수 있는 문구 (만드는 함수, 띄운 글자) — _redraw_status
 
     # ── 정차 목록 ─────────────────────────────────────────────────────────────
@@ -155,7 +164,7 @@ class ChangeNav:
 
     def _drop_stops(self):
         """매트릭스 · 필터 · 제외 열이 바뀌었다 — 다음에 이동할 때 다시 만든다."""
-        self._stops = self._conf_cells = None
+        self._stops = self._conf_cells = self._note_stops = None
 
     # ── 지금 위치 ─────────────────────────────────────────────────────────────
 
@@ -194,8 +203,21 @@ class ChangeNav:
             else:
                 t.scrollTo(t.model().index(r, c), QAbstractItemView.PositionAtCenter)
 
-    def _goto_stop(self, stops: list, direction: int, what: str, label: str, none_text: str):
-        tail = "" if label != "변경" else self._more_sheets_note()
+    def _goto_change(self, direction: int):
+        """다음(+1) · 이전(-1) 변경. 변경이 없는 시트에서는 값 외 차이가 있는 셀로 간다."""
+        stops, notes = self._change_stops(), self._nav_notes()
+        if stops or not notes:
+            self._goto_stop(stops, direction, "변경 셀", "변경", "변경된 셀이 없습니다.")
+            return
+        if self._note_stops is None:
+            self._note_stops = value_notes.note_stops(notes)
+        stops = self._note_stops
+        self._goto_stop(stops, direction, "값 외 차이", "값 외 차이", "", lambda i: value_notes.stop_text(
+            notes[stops[i]], i + 1, len(stops), self._FILE_NAMES))
+
+    def _goto_stop(self, stops: list, direction: int, what: str, label: str, none_text: str, text=None):
+        """text(번호) 를 주면 'label 3/18' 대신 그 문구를 쓴다."""
+        tail = "" if label == "미해결 충돌" else self._more_sheets_note()
         if not stops:
             self.status.showMessage(none_text + tail)
             return
@@ -207,7 +229,65 @@ class ChangeNav:
         # 이동 후 표에 키보드 포커스를 줘 방향키로 이어서 탐색할 수 있게 한다
         self._nav_tables()[0].setFocus()
         last = tail if i == len(stops) - 1 else ""
-        self.status.showMessage(f"{label} {i + 1}/{len(stops)}{last}")
+        self.status.showMessage((text(i) if text else f"{label} {i + 1}/{len(stops)}") + last)
+
+    # ── 값 외 차이 ────────────────────────────────────────────────────────────
+    # 알리기만 한다: 셀 색 · 툴팁 · 상태바. 변경 수 · 병합 · 저장에는 들어가지 않는다.
+
+    _merged_cells = frozenset()          # 병합해 값이 같아진 셀(2파일) — 3파일은 병합한 셀도 변경으로 남는다
+
+    def _start_value_notes(self):
+        """비교 결과가 화면에 뜬 뒤 그 시트의 값 외 차이를 뒤에서 확인한다."""
+        paths, stats = self._notes_files()
+        if not paths or not stats or not all(paths):
+            return
+        matrix, _masks, _conf, row_meta, col_meta, tables = self._nav_data()
+        args = (paths, self._current_sheet, tables, matrix, row_meta, col_meta, self._key_row, self._BASE_FILE)
+        w = ValueNotesWorker(lambda stop: value_notes.check(*args, stop), dict(zip(paths, stats)))
+        connect_read(self, w, lambda: self._notes_worker is w, self._on_value_notes)
+        self._notes_worker = w
+        w.start(QThread.LowestPriority)
+
+    def _on_value_notes(self, found):
+        self._notes_worker = None
+        if found is None:
+            return
+        self._notes = found
+        self._sync_value_notes()
+        if self._nav_notes():
+            self._apply_diff_filter()
+        self._redraw_status()
+
+    def _drop_value_notes(self):
+        """표를 비우거나 다시 비교한다 — 도는 확인을 멈추고 표시를 지운다."""
+        if self._notes_worker is not None:
+            self._notes_worker.requestInterruption()
+        self._notes = self._notes_worker = self._note_stops = None
+        self._sync_value_notes()
+
+    def _sync_value_notes(self):
+        """색 · 툴팁 · 상태바 글자를 지금 제외한 열과 병합한 셀에 맞춘다 — 둘은 표시하지 않는다."""
+        found, shown, note = self._notes, {}, ""
+        if found is not None:
+            shown = found.cells
+            if self._excluded_cols or self._merged_cells:
+                shown = {p: n for p, n in shown.items()
+                         if p[1] not in self._excluded_cols and p not in self._merged_cells}
+            sides = [n for i, n in enumerate(self._FILE_NAMES) if i != self._BASE_FILE]
+            summary = value_notes.summary_text(*value_notes.count(shown), found.moved, found.sheet_order,
+                                               names=sides if len(sides) > 1 else None)
+            note = "".join(f"  | {t}" for t in (found.skipped, summary) if t)
+        self._shown_notes, self._value_note = shown, note
+        for t in self._nav_tables():
+            t.model().set_noted(shown, self._FILE_NAMES)
+
+    def _nav_notes(self) -> dict:
+        """이동과 '변경점만 보기' 가 변경 대신 쓰는 값 외 차이 — 변경이 하나라도 있는 시트에서는 쓰지 않는다."""
+        keep = self._keep_mask()
+        return {} if any(m & keep for m in self._nav_data()[1]) else self._shown_notes
+
+    def _note_rows(self) -> set:
+        return {r for r, _c in self._nav_notes()}
 
     # ── 상태바 ────────────────────────────────────────────────────────────────
 

@@ -8,6 +8,7 @@
 · sheet_differences  : 값이 자리까지 모두 같은 시트에서 다른 점의 이름 집합(시트 탭).
 · file_differences   : 값이 같은 두 파일에서 다른 점의 이름(폴더 비교). 매크로도 본다.
 · moved_rows · sheet_order_differs : 순서만 바뀐 행 수 · 시트 순서. 읽는 파일이 없거나 작아 어디서든 부를 수 있다.
+· check              : 비교 화면이 쓰는 묶음 — 셀 · 행 순서 · 시트 순서를 한 번에 확인한다.
   매크로는 vba.macros_differ 가 본다.
 
 보이기
@@ -326,19 +327,36 @@ def sheet_order_differs(path_a: str, path_b: str) -> bool:
     return [s for s in a if s in set(b)] != [s for s in b if s in set(a)]
 
 
+# ── 비교 화면 ─────────────────────────────────────────────────────────────────
+
+# cells = compare_cells 의 결과, skipped = 셀을 확인하지 않은 까닭("" 이면 확인함). moved · sheet_order 는 기준과
+# 비교한 파일마다 하나씩이다.
+Found = namedtuple("Found", "cells skipped moved sheet_order")
+
+
+def check(paths, sheet, tables, matrix, row_meta, col_meta, key_row, ref, stop) -> Found:
+    """비교 화면의 시트 하나와 그 파일들의 값 외 차이. 인수와 예외는 compare_cells 와 같다(큰 파일은 skipped 로 준다)."""
+    try:
+        cells, skipped = compare_cells(paths, sheet, tables, matrix, row_meta, col_meta, ref, stop), ""
+    except TooLarge as e:
+        cells, skipped = {}, str(e)
+    sides = [i for i in range(len(paths)) if i != ref]
+    return Found(cells, skipped, [moved_rows(row_meta, key_row, ref, i) for i in sides],
+                 [sheet_order_differs(paths[ref], paths[i]) for i in sides])
+
+
 # ── 문구 ─────────────────────────────────────────────────────────────────────
 
-def count(notes: dict, excluded_cols=()) -> tuple:
-    """(수식이 다른 셀 수, 값 종류가 다른 셀 수) — 비교에서 제외한 화면 열은 뺀다."""
-    n = Counter(note.kind for (_r, c), note in notes.items() if c not in excluded_cols)
+def count(notes: dict) -> tuple:
+    """(수식이 다른 셀 수, 값 종류가 다른 셀 수)."""
+    n = Counter(note.kind for note in notes.values())
     return n[FORMULA], n[KIND]
 
 
-def note_stops(notes: dict, skip=lambda _pos: False) -> list:
-    """이동할 셀 [(화면 행, 화면 열)], 위에서부터. 같은 열에서 이어진 같은 종류의 셀은 한 묶음이라 첫 셀만 넣는다.
-    skip(자리)가 참인 셀(병합됨 · 제외한 열)은 없는 것으로 본다."""
-    shown = {pos: note.kind for pos, note in notes.items() if not skip(pos)}
-    return sorted((r, c) for (r, c), kind in shown.items() if shown.get((r - 1, c)) != kind)
+def note_stops(notes: dict) -> list:
+    """이동할 셀 [(화면 행, 화면 열)], 위에서부터. 같은 열에서 이어진 같은 종류의 셀은 한 묶음이라 첫 셀만 넣는다."""
+    return sorted((r, c) for (r, c), note in notes.items()
+                  if (r - 1, c) not in notes or notes[r - 1, c].kind != note.kind)
 
 
 def summary_text(formulas: int, kinds: int, moved=(0,), sheet_order=(False,), macros=(False,), names=None) -> str:
@@ -357,7 +375,7 @@ def summary_text(formulas: int, kinds: int, moved=(0,), sheet_order=(False,), ma
     return "값 외 차이: " + " · ".join(parts) if parts else ""
 
 
-_MAX_TEXT = 300
+_MAX_TEXT = 200
 
 
 def _shown(note: Note, names) -> list:

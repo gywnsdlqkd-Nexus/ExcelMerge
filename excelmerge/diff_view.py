@@ -282,6 +282,7 @@ class DiffView(QWidget, ChangeNav):
         # 다시 찾는다(_post_save_carry 와 같은 모양 + "key").
         self._sheet_carry: dict = {}
         self._saving_jobs: list = []            # 이번 저장이 함께 쓰는 다른 시트 [(이름, snap, 준비)]
+        self._compared_paths = self._compared_stats = None      # 비교한 두 파일과 읽을 때의 상태 — _on_loaded
         self._init_nav()
 
         self._build_ui()
@@ -386,7 +387,7 @@ class DiffView(QWidget, ChangeNav):
 
         # 범례 (공용)
         add_legend(toolbar, [(lbl, DIFF_COLORS[key]) for lbl, key in (
-            ("신규/삭제", "added"), ("변경", "modified"),
+            ("신규/삭제", "added"), ("변경", "modified"), ("값 외 차이", "noted"),
             ("준비", "staged"), ("병합", "merged"))])
 
         root.addLayout(toolbar)
@@ -540,6 +541,7 @@ class DiffView(QWidget, ChangeNav):
         키를 바꾸면 그 원본으로 다시 비교했다."""
         self._raw_data = {"a": [], "b": []}
         self._compared_paths = self._compared_stats = None
+        self._drop_value_notes()
         self._diff_matrix = []
         self._row_masks = []
         self._diff_row_meta = []
@@ -754,7 +756,7 @@ class DiffView(QWidget, ChangeNav):
             "undo": list(self._undo_stack),
             "display": (dict(self.panel_a._staged_display), dict(self.panel_b._staged_display)),
             "diff_only": self.diff_only_btn.isChecked(), "flags": dict(self._formula_flags),
-            "nav_pos": self._nav_pos,
+            "nav_pos": self._nav_pos, "notes": self._notes,
         }
 
     def _count_holds(self) -> bool:
@@ -773,6 +775,8 @@ class DiffView(QWidget, ChangeNav):
         self._diff_token += 1            # 떠나기 전 시트의 늦은 결과는 버린다
         self._shown_token = self._diff_token
         self._load_worker = None
+        self._drop_value_notes()
+        self._notes = snap["notes"]
         self._formula_flag_worker = None
         self._formula_flags = dict(snap["flags"])    # 못 읽고 떠났으면 None — 셀을 고르면 다시 읽는다
         self._formula_flags_requested = None not in self._formula_flags.values()
@@ -814,6 +818,8 @@ class DiffView(QWidget, ChangeNav):
         else:
             self.diff_only_btn.setChecked(snap["diff_only"])
         self._show_compared("비교 완료: ", f"  | 병합 준비 셀 {len(self._staged)}개 유지됨")
+        if self._notes is None:
+            self._start_value_notes()    # 확인하기 전에 떠났던 시트
         self._flush_sheet_diff()
         self._focus_grid()
 
@@ -1009,6 +1015,7 @@ class DiffView(QWidget, ChangeNav):
 
         self._set_buttons_enabled(False)
         self._diff_token += 1
+        self._drop_value_notes()
         self._formula_flag_worker = None
         self._formula_flags_requested = False   # 새 비교 — 수식 플래그 지연 로드 재무장
         self._formula_flags = {"a": None, "b": None}
@@ -1100,6 +1107,7 @@ class DiffView(QWidget, ChangeNav):
     def _start_diff(self, mode: str):
         """A/B 비교와 무거운 카운트 스캔을 DiffWorker에 위임한다.
         mode='load'=최초 비교(디폴트 필터 ON·드롭 경고), 'recompute'=키 변경 재계산."""
+        self._drop_value_notes()
         self._read_message("비교하는 중...")
         self.status.begin_busy(owner=self._read_owner)   # DiffWorker는 진행 숫자가 없어 불확정 표시
         self._diff_token += 1
@@ -1162,6 +1170,7 @@ class DiffView(QWidget, ChangeNav):
             self._focus_grid()
         else:
             self._show_compared(f"키: {self._key_anchor_label()}  | ", carry_note)
+        self._start_value_notes()
         # 첫 결과가 화면에 떴으니 미뤄둔 시트 탭 색칠을 이제 시작(임계 경로 밖).
         self._flush_sheet_diff()
 
@@ -1635,6 +1644,7 @@ class DiffView(QWidget, ChangeNav):
             self._refresh_freeze()
             return
         self._note_sheet_count()
+        self._sync_value_notes()
         # 목표 숨김 집합(desired)을 계산하고, 각 행의 '실제' 뷰 숨김 상태와 다를 때만
         # setRowHidden을 호출한다. 캐시(과거 _hidden_rows) 대신 isRowHidden으로 실제
         # 상태를 조회하므로, 모델 리셋이 숨김 상태를 초기화하는 플랫폼(실 Windows)에서도
@@ -1647,7 +1657,7 @@ class DiffView(QWidget, ChangeNav):
             # 병합됨(연파랑) 셀이 있는 행은 값이 같아졌어도 계속 표시 —
             # 저장 직후 행이 사라져 병합 결과를 확인할 수 없던 문제 방지.
             # (새 비교/새로고침으로 _merged_cells가 리셋되면 일반 규칙으로 복귀)
-            merged_rows = {r for (r, c) in self._merged_cells if c not in excl}
+            shown_rows = {r for (r, c) in self._merged_cells if c not in excl} | self._note_rows()
             # 행별 변경열 마스크로 판정 — 행마다 O(C) 튜플 언패킹을 돌던 것을
             # 정수 AND 하나로 줄인다(6328행 x 71열: 66ms -> 0.5ms).
             masks = self._row_masks_checked()
@@ -1655,7 +1665,7 @@ class DiffView(QWidget, ChangeNav):
             for r in range(len(self._diff_matrix)):
                 if r <= self._key_row:   # 고정 행 — 이미 desired에 포함(본체 숨김)
                     continue
-                if r in merged_rows:
+                if r in shown_rows:
                     continue
                 if not (masks[r] & keep):
                     desired.add(r)
@@ -1733,6 +1743,10 @@ class DiffView(QWidget, ChangeNav):
             self._goto_changed(+1)
 
     _BASE_FILE = 0      # A(원본)에 없으면 새 행 · 열, B 에 없으면 삭제
+    _FILE_NAMES = ("A", "B")
+
+    def _notes_files(self) -> tuple:
+        return self._compared_paths, self._compared_stats
 
     def _nav_tables(self) -> tuple:
         return (self.panel_a.table, self.panel_b.table)
@@ -1744,8 +1758,7 @@ class DiffView(QWidget, ChangeNav):
     def _goto_changed(self, direction: int):
         """direction=+1: 다음 변경 셀, -1: 이전 변경 셀."""
         if self._diff_matrix:
-            self._goto_stop(self._change_stops(), direction, "변경 셀", "변경",
-                            "변경된 셀이 없습니다.")
+            self._goto_change(direction)
 
     def _focus_grid(self):
         """비교가 끝나면 키보드 포커스를 A 표로 넘긴다.
@@ -2529,6 +2542,7 @@ class DiffView(QWidget, ChangeNav):
         # 지우려 들며 아무 반응 없이 항목만 소모한다.
         self._undo_stack.clear()
 
+        self._drop_value_notes()     # 바뀐 파일로 다시 확인한다 — 그사이 옛 표시로 행을 보이지 않는다
         # 저장으로 status가 modified→same이 되어 행 가시성·미니맵이 바뀔 수 있어 refilter 필요.
         self._notify_cells(staged_cells, refilter=True)
         self._silent_clear_selection()

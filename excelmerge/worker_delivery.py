@@ -31,6 +31,7 @@ def finish_workers(view, save):
         if worker is save:
             continue
         worker.blockSignals(True)
+        worker.requestInterruption()         # 값 외 차이 확인은 도중에 그만둔다
         worker.wait()
         # 워커의 파이썬 슬롯은 뷰를 참조한다. 종료 시 GUI 스레드에서 연결도 함께 정리한다.
         QCoreApplication.sendPostedEvents(worker, QEvent.MetaCall)

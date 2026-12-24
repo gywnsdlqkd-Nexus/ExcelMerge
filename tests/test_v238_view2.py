@@ -7,6 +7,7 @@
 """
 import os
 import stat
+import threading
 import time
 
 import openpyxl
@@ -338,13 +339,13 @@ def test_preview_of_one_file_and_the_first_block_after_open(win, dialogs, tmp_pa
 
 
 def test_activation_stats_each_file_once(win, tmp_path, monkeypatch):
-    """네트워크 경로에서 창을 오갈 때마다 멈추지 않게 — 파일마다 상태를 한 번만 묻는다."""
+    """네트워크 경로에서 창을 오갈 때마다 멈추지 않게 — 화면 스레드가 파일마다 상태를 한 번만 묻는다."""
     a, b = _xlsx(tmp_path / "a.xlsx", {"S": A1}), _xlsx(tmp_path / "b.xlsx", {"S": B1})
     v = _open(win, a, b)
     seen, real = [], os.stat
 
     def counted(p, *args, **kw):
-        if str(p) in (a, b):
+        if str(p) in (a, b) and threading.current_thread() is threading.main_thread():
             seen.append(str(p))
         return real(p, *args, **kw)
     monkeypatch.setattr(os, "stat", counted)

@@ -59,6 +59,7 @@ from .panels import FilePanel
 from .prefs import (add_path_history, load_last_key, load_last_key_name,
                     load_last_sheet, load_sheet_key, save_last_sheet, save_sheet_key)
 from .theme import APP_QSS, DIFF_COLORS, ext_tab_icon, ui_font
+from .value_notes import moved_rows
 from .widgets import FreezeController, MinimapScrollBar, SheetTabBar
 from .xlsx_writer import _is_file_locked
 from . import save_guard
@@ -351,6 +352,7 @@ class Diff3View(QWidget, ChangeNav):
         self._risk_note = ""               # 그 이유와 내용으로 짝지은 행 수를 적은 상태바 안내
         self._pending_risk = ""            # 계산 중인 비교의 위험(결과가 도착하면 확정)
         self._ambiguous: set = set()       # 내용으로 짝지은 행(키가 비었거나 겹침) — 자동 병합 제외
+        self._read_stats = None            # 읽는 세 파일의 처음 상태 — 값 외 차이가 같은 파일을 읽었는지 본다
         self._session_paths = None         # 지금 비교 중인 (왼쪽, 가운데, 오른쪽) — 경로칸 글자와 별개
         self._sheet_in: dict = {}          # 시트 → (왼쪽, 가운데, 오른쪽 에 있나)
         self._open_conf: dict = {}         # 시트 → (남은 충돌, 고르지 않은 변경, 그중 병합 불가) 칸 수
@@ -467,7 +469,7 @@ class Diff3View(QWidget, ChangeNav):
             with_word=True))
         bar.addStretch()
         add_legend(bar, [(lbl, DIFF_COLORS[key]) for lbl, key in (
-            ("변경", "modified"), ("같게 바뀜", "both"), ("충돌", "conflict"),
+            ("변경", "modified"), ("같게 바뀜", "both"), ("충돌", "conflict"), ("값 외 차이", "noted"),
             ("준비", "staged"), ("병합", "merged"))])
         root.addLayout(bar)
 
@@ -814,6 +816,7 @@ class Diff3View(QWidget, ChangeNav):
 
     def _reset_compare_state(self):
         """표와 원본을 비운다 — 남기면 새 파일(시트) 아래에 앞 표가 보인다."""
+        self._drop_value_notes()
         self._raw = ([], [], [])
         for p in self.panels.values():
             p.preview([])
@@ -869,6 +872,7 @@ class Diff3View(QWidget, ChangeNav):
                     return
                 self._snap[role] = copy
         self._session_paths = (l, b, r)
+        self._read_stats = tuple(map(_stat, self._read_paths()))
         self._rebuild_sheet_tabs()
         self._run_compare()
 
@@ -978,7 +982,7 @@ class Diff3View(QWidget, ChangeNav):
             # 왼쪽·오른쪽이 대상인 결정 {역할: (staged, merged)}
             "side": {role: (dict(self._targets[role][0]), dict(self._targets[role][1]))
                      for role in (ROLE_LEFT, ROLE_RIGHT)},
-            "nav_pos": self._nav_pos,
+            "nav_pos": self._nav_pos, "notes": self._notes,
         }
 
     def _count_holds(self) -> bool:
@@ -993,6 +997,8 @@ class Diff3View(QWidget, ChangeNav):
         return not self._excluded_cols and not (cm and 0 <= kc < len(cm) and cm[kc][1] is None)
 
     def _restore_sheet(self, snap):
+        self._drop_value_notes()
+        self._notes = snap["notes"]
         self._raw = snap["raw"]
         self._key_col, self._key_row = snap["key"]
         self._matrix_key = snap["key"]
@@ -1039,6 +1045,8 @@ class Diff3View(QWidget, ChangeNav):
         # 처음 열 때와 같은 안내 — 자동 병합 제외나 저절로 찾은 머리글 행을 시트를 옮겨 다녀도 알 수 있게
         summary, sheet_note = self._summary(), self._sheet_note()
         self._show_composed(lambda: summary + self._compare_notes(sheet_note))
+        if self._notes is None:
+            self._start_value_notes()      # 확인하기 전에 떠났던 시트
 
     def _sheets_to_write(self, role: str = ROLE_BASE, *, staged_only: bool = False) -> list:
         """role 파일에 쓸 [(시트, matrix, row_meta3, col_meta3, 결정)] — 모두 그 파일을 가운데에 둔
@@ -1085,6 +1093,7 @@ class Diff3View(QWidget, ChangeNav):
         if not self._template:
             return
         self._set_buttons_enabled(False)
+        self._drop_value_notes()
         self._matrix = []
         self._compared = False
         self._row_meta = []
@@ -1228,6 +1237,7 @@ class Diff3View(QWidget, ChangeNav):
 
     def _start_diff(self, mode: str):
         self._computing = True
+        self._drop_value_notes()
         self._read_message("비교하는 중...")
         self.status.begin_busy(owner=self._read_owner)
         self._diff_token += 1
@@ -1296,7 +1306,8 @@ class Diff3View(QWidget, ChangeNav):
         # 이 매트릭스의 위험 — 결과가 도착해야 확정
         self._auto_risk = self._pending_risk or (_RISK_NUMBERS if renumbered else "")
         self._ambiguous = set(ambiguous or ())
-        self._moved = self._count_moved()
+        # 왼쪽 · 오른쪽이 순서만 바꾼 행 수 — 결과는 가운데 순서를 따르므로 그 이동은 저장되지 않는다(저장 확인)
+        self._moved = tuple(moved_rows(row_meta, self._key_row, 1, i) for i in (0, 2))
         self._matrix_key = (self._key_col, self._key_row)
         self._matrix_col_match = self._col_match
         note = self._apply_carry() if self._carry is not None else ""
@@ -1330,6 +1341,7 @@ class Diff3View(QWidget, ChangeNav):
             self._show_prepared(compose)
         else:
             self._show_composed(compose)
+        self._start_value_notes()
         self._flush_sheet_diff()
         self._focus_grid()
 
@@ -1354,29 +1366,6 @@ class Diff3View(QWidget, ChangeNav):
         return uncached_note([(_ROLE_NAME[role],
                                len(uncached_formulas(p, self._current_sheet, scan=False)))
                               for role, p in zip(_ROLES, self._read_paths()) if p])
-
-    def _count_moved(self) -> tuple:
-        """왼쪽·오른쪽이 **순서만 바꾼** 행 수 — 결과는 가운데 순서를 따르므로 그 이동은 들어가지 않는다.
-        세 파일 모두에 있는 행을 본다 — 내용으로 짝지은 행(같은 키 묶음)도 넣는다. 묶음 안에서는 내용이
-        같고 양쪽에 한 번씩만 있는 행만 순서와 상관없이 짝짓고(정렬·맞바꿈) 나머지는 순서를 지켜 짝짓는다.
-        그래서 묶음 안의 정렬과 묶음끼리 자리를 바꾼 것(묶음 합치기)이 잡힌다 — 빼면 그런 정렬이 화면에도
-        질문에도 안 나온 채 사라졌다(검토 실측). 가운데 순서로 늘어놓고, 각 쪽
-        행 번호의 가장 긴 증가 부분열 밖에 있는 행 수."""
-        import bisect
-        rows = sorted((m for r, m in enumerate(self._row_meta)
-                       if None not in m and r > self._key_row),
-                      key=lambda m: m[1])
-        out = []
-        for i in (0, 2):
-            tails = []
-            for m in rows:
-                k = bisect.bisect_left(tails, m[i])
-                if k == len(tails):
-                    tails.append(m[i])
-                else:
-                    tails[k] = m[i]
-            out.append(len(rows) - len(tails))
-        return tuple(out)
 
     def _count_open(self) -> tuple:
         """저장 확인용 — (고르지 않은 충돌, 고르지 않은 변경, 그중 어느 쪽에서도 병합할 수 없는 칸,
@@ -1633,11 +1622,12 @@ class Diff3View(QWidget, ChangeNav):
             self._refresh_freeze()
             return
         self._note_sheet_count()
+        self._sync_value_notes()
         desired = set(range(min(self._key_row + 1, len(self._matrix))))
         if self._diff_only:
-            keep = self._keep_mask()
+            keep, noted = self._keep_mask(), self._note_rows()
             for r, m in enumerate(self._row_masks):
-                if r > self._key_row and not (m & keep):
+                if r > self._key_row and not (m & keep) and r not in noted:
                     desired.add(r)
         flipped = {}
         for role, p in self.panels.items():
@@ -1862,6 +1852,10 @@ class Diff3View(QWidget, ChangeNav):
         return (self.panel_b.table, self.panel_l.table, self.panel_r.table)
 
     _BASE_FILE = 1      # 가운데(기준)에 없으면 새 행 · 열
+    _FILE_NAMES = tuple(_ROLE_NAME[role] for role in _ROLES)
+
+    def _notes_files(self) -> tuple:
+        return self._read_paths(), self._read_stats
 
     def _nav_data(self) -> tuple:
         return (self._matrix, self._row_masks, self._conf_masks, self._row_meta, self._col_meta3,
@@ -1874,8 +1868,7 @@ class Diff3View(QWidget, ChangeNav):
             self._goto_stop(self._open_conflicts(), direction, "미해결 충돌", "미해결 충돌",
                             "미해결 충돌이 없습니다.")
         else:
-            self._goto_stop(self._change_stops(), direction, "변경 셀", "변경",
-                            "변경된 셀이 없습니다.")
+            self._goto_change(direction)
 
     # ── 병합 준비 ──────────────────────────────────────────────────────────
     def _selected_cells(self) -> set:

@@ -210,9 +210,9 @@ def test_formula_only_differences_two_files(tmp_path):
     b = [head] + [[f"SKU-{i}", 2, F("B%d+2" % (i + 1), 4)] for i in range(1, 5)] + [["SKU-5", 2, 4]]
     notes = _pair(tmp_path, a, b)
     assert set(notes) == {(r, 2) for r in range(1, 6)}
-    assert vn.count(notes) == (5, 0) and vn.count(notes, {2}) == (0, 0)
+    assert vn.count(notes) == (5, 0)
     assert vn.note_stops(notes) == [(1, 2)], "이어진 셀은 한 번만 멈춘다"
-    assert vn.note_stops(notes, skip=lambda pos: pos == (2, 2)) == [(1, 2), (3, 2)]
+    assert vn.note_stops({p: n for p, n in notes.items() if p != (2, 2)}) == [(1, 2), (3, 2)]
     assert vn.stop_text(notes[1, 2], 1, 1) == "값 외 차이 1/1: 수식  | A: =B2*2  | B: =B2+2"
     assert vn.cell_tip(notes[5, 2]) == "수식이 다릅니다. 값이 같아 병합 대상이 아닙니다.\nA: =B6*2\nB: 수식 없음"
 
@@ -453,7 +453,7 @@ def test_summary_text():
 def test_long_formula_is_cut():
     note = vn.Note(vn.FORMULA, ("_xlfn.CONCAT(" + "A1," * 200 + "A1)", "A1\n + 1"))
     tip = vn.cell_tip(note).split("\n")
-    assert tip[1].startswith("A: =CONCAT(A1,") and tip[1].endswith("…") and len(tip[1]) < 310
+    assert tip[1].startswith("A: =CONCAT(A1,") and tip[1].endswith("…") and len(tip[1]) < 210
     assert vn.stop_text(note, 2, 3).endswith("  | B: =A1 + 1"), "상태바에서는 한 줄이다"
 
 

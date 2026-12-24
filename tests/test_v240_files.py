@@ -790,6 +790,8 @@ def test_where_the_original_was_kept_is_shown(win, tmp_path, dialogs, monkeypatc
     else:
         view, target = _open3(win, tmp_path, "")
         view._auto_merge()
+    # 가짜 replace 는 읽는 중인 파일을 기다리지 않는다 — 뒤에서 하는 확인이 끝난 뒤에 저장한다
+    assert _wait(lambda: view._notes is not None and view._sheet_check != "busy" and view._sheet_notes_worker is None)
     kept = target + ".kept"
 
     def replace(_src, dst, **_k):

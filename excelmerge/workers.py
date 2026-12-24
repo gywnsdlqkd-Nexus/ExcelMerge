@@ -15,7 +15,8 @@ from .diff_engine import (
 )
 from .folder_compare import compare_folders, refine_modified
 from . import merge_notes, native_read
-from .file_replace import changed_by, copy_over, replace_file
+from .value_notes import Stopped
+from .file_replace import changed_by, changed_file, copy_over, replace_file
 from .xlsx_writer import (RefBreaksError, SaveRisks, _is_file_locked, _promote_empty_cols_to_delete,
                           _write_patches_to_file)
 from . import file_errors, native
@@ -253,6 +254,38 @@ class SheetDiffWorker(QThread):
                 self.error.emit(str(e))
         finally:
             log.info(scope.finish())
+
+
+class ValueNotesWorker(QThread):
+    """값 외 차이(value_notes)를 뒤에서 확인한다 — find(stop) 의 결과를 보낸다.
+
+    알리기만 하는 확인이라 읽지 못하면 오류 창 없이 None 을 보낸다. 파일이 expect {경로: 비교하려고 읽기 전의 상태} 와
+    달라졌어도 그렇다 — 자리가 어긋난 셀을 표시하지 않는다."""
+    done = pyqtSignal(object)
+
+    def __init__(self, find, expect: dict):
+        super().__init__()
+        self.find, self.expect = find, expect
+        self._since = 0.0                # 마지막으로 쉰 때 — 처음에는 비교 결과가 먼저 그려지게 넉넉히 쉰다
+
+    def _stop(self) -> bool:
+        """그만둘까 — 물을 때마다 일한 만큼 쉰다. 쉬지 않으면 그동안 화면을 그리는 데 1초쯤 걸린다: 셀을 그릴 때마다
+        파이썬 실행권을 새로 받는데, 매번 이 스레드가 내놓기를 기다린다(5만 행 실측)."""
+        time.sleep(min(time.monotonic() - self._since, 0.1))
+        self._since = time.monotonic()
+        return self.isInterruptionRequested()
+
+    def run(self):
+        found = None
+        try:
+            found = self.find(self._stop)
+            if changed_file(self.expect):
+                found = None
+        except Stopped:
+            pass
+        except Exception:
+            log.warning("값 외 차이를 확인하지 못했습니다", exc_info=True)
+        self.done.emit(found)
 
 
 class FolderScanWorker(QThread):
