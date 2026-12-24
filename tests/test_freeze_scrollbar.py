@@ -25,8 +25,8 @@ import pytest
 from PyQt5.QtWidgets import QApplication
 
 
-def _wait_diff(win, timeout_ms=5000):
-    w = getattr(win, "_diff_worker", None)
+def _wait_diff(dv, timeout_ms=5000):
+    w = dv._diff_worker              # 비교는 탭의 뷰가 한다(메인 창에는 없다)
     if w is not None:
         w.wait(timeout_ms)
     app = QApplication.instance()
@@ -51,7 +51,7 @@ def frozen_view(qapp):
             [[str(i), "a%d" % i, "p", "q"] for i in range(30)]
         b = [row[:] for row in a]
         b[5][2] = "CH"
-        dv._on_loaded(a, b); _wait_diff(win)
+        dv._on_loaded(a, b); _wait_diff(dv)
         qapp.processEvents(); dv._freeze["a"].refresh(); qapp.processEvents()
         assert dv._freeze["a"].active
         dv.diff_only_btn.setChecked(False)   # 전체 행 표시

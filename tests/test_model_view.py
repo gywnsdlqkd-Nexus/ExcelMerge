@@ -34,6 +34,13 @@ def _diff_view():
     return win.tabs.currentWidget()
 
 
+def teardown_module():
+    """시험의 win.close() 는 탭만 닫는다. 메인 창을 닫아 남은 워커를 기다린다 — 도는 채로 끝나면 Qt 가 프로세스를 죽인다."""
+    for win in _WINDOWS:
+        win._close_confirmed = True      # 병합 준비가 남아 있어도 묻지 않는다
+        win.close()
+
+
 def _wait_diff(win, timeout_ms=5000):
     """_on_loaded/_recompute_diff의 compute_diff가 DiffWorker(백그라운드)로 옮겨져
     비동기가 됐으므로, 테스트가 동기 상태(매트릭스·틀 고정)를 검증하려면 워커 종료를
