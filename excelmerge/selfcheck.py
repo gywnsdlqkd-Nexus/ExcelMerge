@@ -244,7 +244,7 @@ def _col_letter(i):
 
 
 def _xlsx(path, sheets, shared=False, num_suffix=""):
-    """값만 있는 최소 xlsx(표준 라이브러리 zipfile). shared=True 면 문자열을 공유 문자열 표로,
+    """최소 xlsx(표준 라이브러리 zipfile). 수식 셀은 (수식, 결과)다. shared=True 면 문자열을 공유 문자열 표로,
     num_suffix(예: ".0")는 정수 숫자 칸의 표기만 바꾼다 — 값은 같고 바이트만 다른 파일을 만든다."""
     import zipfile
     from xml.sax.saxutils import escape
@@ -256,7 +256,9 @@ def _xlsx(path, sheets, shared=False, num_suffix=""):
             cs = []
             for c, v in enumerate(row):
                 ref = "%s%d" % (_col_letter(c), r)
-                if isinstance(v, bool):
+                if isinstance(v, tuple):
+                    cs.append('<c r="%s"><f>%s</f><v>%s</v></c>' % (ref, escape(v[0]), v[1]))
+                elif isinstance(v, bool):
                     cs.append('<c r="%s" t="b"><v>%d</v></c>' % (ref, int(v)))
                 elif isinstance(v, (int, float)):
                     txt = repr(v) if isinstance(v, float) else "%d%s" % (v, num_suffix)
@@ -437,6 +439,7 @@ def run_checks(a_src, b_src, workdir, timeout=90.0):
         try:
             _drive(win, a, b, sha_a0, sha_b0, dialogs, errors, status, ok, timeout)
             _drive3(win, a_src, b_src, workdir, dialogs, ok, timeout)
+            _drive_value_notes(win, workdir, ok, timeout)
         finally:
             win.close()
             win.deleteLater()
@@ -643,6 +646,28 @@ def _drive3(win, a_src, b_src, workdir, dialogs, ok, timeout):
        [f"{d[0]}:{d[1]}:{d[2][:80]}" for d in after])
     ok("3파일 결과 파일 생김", os.path.isfile(result))
     ok("3파일 가운데 원본은 그대로", _sha(base) == sha_m0)
+
+
+def _drive_value_notes(win, workdir, ok, timeout):
+    """값은 같고 수식만 다른 두 파일 — 뒤에서 확인한 값 외 차이가 상태바 · 필터 · 셀 색 · 이동에 나와야 한다."""
+    from PyQt5.QtCore import Qt
+
+    from excelmerge.theme import DIFF_COLORS
+    a, b = (_xlsx(os.path.join(workdir, "NOTES_%d.xlsx" % n), {"Order": [["Item", "Qty", "Total"]] + [
+        [i, i * 3, ("B%d*%s" % (i + 1, "(1+1)" if n and i in (4, 9) else "2"), i * 6)] for i in range(1, 13)]})
+        for n in (0, 1))
+    view = win.open_file_compare(a, b)
+    if not ok("값 외 차이: 상태바", _wait(lambda: "  | 값 외 차이: 수식 2개" in view.status.currentMessage(), timeout),
+              view.status.currentMessage()):
+        return
+    table = view.panel_b.table
+    shown = [r for r in range(1, 13) if not table.isRowHidden(r)]
+    ok("값 외 차이: 변경이 없으면 '변경점만 보기' 에 나온다", shown == [4, 9], shown)
+    model = table.model()
+    ok("값 외 차이: 셀 색과 툴팁", model.data(model.index(4, 2), Qt.BackgroundRole) == DIFF_COLORS["noted"]
+       and "B: =B5*(1+1)" in str(model.data(model.index(4, 2), Qt.ToolTipRole)))
+    _press(view.panel_a.table, Qt.Key_Down, Qt.AltModifier)
+    ok("값 외 차이: 이동", view.status.currentMessage().startswith("값 외 차이 1/2: 수식"), view.status.currentMessage())
 
 
 # ── 진입점 ──────────────────────────────────────────────────────────────────

@@ -13,7 +13,7 @@ from excelmerge.constants import DIR_A2B
 from excelmerge.folder_view import _ROLE_ENTRY
 from excelmerge.theme import DIFF_COLORS, FOLDER_STATUS_COLORS
 from test_v240_nav import _key, _wait, win  # noqa: F401  win 은 fixture
-from test_v240_notes import F, _book
+from test_v240_notes import CODE, F, _book, _project
 from test_v240_noteview import _mixed, _ready, _rooms
 
 
@@ -225,6 +225,15 @@ def test_folder_list(win, tmp_path):  # noqa: F811
         v._goto_change(1)
         seen.append(_name(v, v.tree_a.currentItem()))
     assert seen == _visible(v)
+
+
+def test_folder_macros(win, tmp_path):  # noqa: F811
+    for root, code in (("north", CODE), ("south", CODE.replace("Fertig", "Bereit"))):
+        (tmp_path / root).mkdir()
+        _book(str(tmp_path / root / "tool.xlsm"), {"Plan": _rooms()}, _project({"Module1": code}))
+    v = _open_folders(win, str(tmp_path / "north"), str(tmp_path / "south"))
+    assert v._entries[0].status == fc.VALUES_SAME
+    assert _row(v, "tool.xlsm")[1].toolTip(0).endswith("\n값 외 차이: 매크로")
 
 
 def test_folder_without_notes_says_nothing_about_them(win, tmp_path):  # noqa: F811

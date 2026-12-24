@@ -12,7 +12,7 @@ from excelmerge import value_notes as vn
 from excelmerge.constants import DIR_A2B
 from excelmerge.theme import DIFF_COLORS
 from test_v240_nav import _key, _pick, _wait, win  # noqa: F401  win 은 fixture
-from test_v240_notes import F, _book
+from test_v240_notes import CODE, F, _book, _project
 
 HEAD = ["Zimmer", "Preis", "Brutto"]
 TIP = "수식이 다릅니다. 값이 같아 병합 대상이 아닙니다."
@@ -310,3 +310,26 @@ def test_three_files_changed_while_checking(win, tmp_path, held):  # noqa: F811
     assert old_note and v._value_note == "" and v._notes is None
     QApplication.processEvents()
     assert _wait(_ready(v))
+
+
+# ── 매크로 ───────────────────────────────────────────────────────────────────
+
+def _macro_books(tmp_path, *codes):
+    return [_book(str(tmp_path / ("%d.xlsm" % i)), {"Plan": _rooms()}, _project({"Module1": c}, cache=b"\x01\x16%c" % (3 + i)))
+            for i, c in enumerate(codes)]
+
+
+def test_macros(win, tmp_path):  # noqa: F811
+    v = win.open_file_compare(*_macro_books(tmp_path, CODE, CODE.replace("Fertig", "Bereit")))
+    assert _wait(_ready(v)) and _parts(v) == ["비교 완료: 변경된 셀 없음", "값 외 차이: 매크로", "12행 × 3열"]
+    assert _shown(v) == [] and _key(v, "Alt+Down").startswith("변경된 셀이 없습니다."), "갈 셀은 없다"
+
+
+def test_macros_saved_again_are_the_same(win, tmp_path):  # noqa: F811
+    v = win.open_file_compare(*_macro_books(tmp_path, CODE, CODE))
+    assert _wait(_ready(v)) and _parts(v) == ["비교 완료: 변경된 셀 없음", "12행 × 3열"]
+
+
+def test_macros_in_three_files(win, tmp_path):  # noqa: F811
+    v = win.open_merge3(*_macro_books(tmp_path, CODE.replace("Fertig", "Bereit"), CODE, CODE))
+    assert _wait(_ready(v)) and "값 외 차이: 매크로(왼쪽)" in _parts(v)

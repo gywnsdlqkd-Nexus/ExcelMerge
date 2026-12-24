@@ -277,7 +277,7 @@ class ChangeNav:
                          if p[1] not in self._excluded_cols and p not in self._merged_cells}
             sides = [n for i, n in enumerate(self._FILE_NAMES) if i != self._BASE_FILE]
             summary = value_notes.summary_text(*value_notes.count(shown), found.moved, found.sheet_order,
-                                               names=sides if len(sides) > 1 else None)
+                                               found.macros, sides if len(sides) > 1 else None)
             note = "".join(f"  | {t}" for t in (found.skipped, summary) if t)
         self._shown_notes, self._value_note = shown, note
         for t in self._nav_tables():

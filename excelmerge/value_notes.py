@@ -8,7 +8,7 @@
 · sheet_differences  : 값이 자리까지 모두 같은 시트에서 다른 점의 이름 집합. check_sheets 는 여러 시트를 본다(시트 탭).
 · file_differences   : 값이 같은 두 파일에서 다른 점의 이름(폴더 비교). 매크로도 본다.
 · moved_rows · sheet_order_differs : 순서만 바뀐 행 수 · 시트 순서. 읽는 파일이 없거나 작아 어디서든 부를 수 있다.
-· check              : 비교 화면이 쓰는 묶음 — 셀 · 행 순서 · 시트 순서를 한 번에 확인한다.
+· check              : 비교 화면이 쓰는 묶음 — 셀 · 행 순서 · 시트 순서 · 매크로를 한 번에 확인한다.
   매크로는 vba.macros_differ 가 본다.
 
 보이기
@@ -351,9 +351,9 @@ def sheet_order_differs(path_a: str, path_b: str) -> bool:
 
 # ── 비교 화면 ─────────────────────────────────────────────────────────────────
 
-# cells = compare_cells 의 결과, skipped = 셀을 확인하지 않은 까닭("" 이면 확인함). moved · sheet_order 는 기준과
-# 비교한 파일마다 하나씩이다.
-Found = namedtuple("Found", "cells skipped moved sheet_order")
+# cells = compare_cells 의 결과, skipped = 셀을 확인하지 않은 까닭("" 이면 확인함). moved · sheet_order · macros
+# 는 기준과 비교한 파일마다 하나씩이다.
+Found = namedtuple("Found", "cells skipped moved sheet_order macros")
 
 
 def check(paths, sheet, tables, matrix, row_meta, col_meta, key_row, ref, stop) -> Found:
@@ -364,7 +364,8 @@ def check(paths, sheet, tables, matrix, row_meta, col_meta, key_row, ref, stop) 
         cells, skipped = {}, str(e)
     sides = [i for i in range(len(paths)) if i != ref]
     return Found(cells, skipped, [moved_rows(row_meta, key_row, ref, i) for i in sides],
-                 [sheet_order_differs(paths[ref], paths[i]) for i in sides])
+                 [sheet_order_differs(paths[ref], paths[i]) for i in sides],
+                 [vba.macros_differ(paths[ref], paths[i]) for i in sides])
 
 
 # ── 문구 ─────────────────────────────────────────────────────────────────────
