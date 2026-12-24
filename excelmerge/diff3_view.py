@@ -811,6 +811,7 @@ class Diff3View(QWidget, ChangeNav):
         for p in self.panels.values():
             p.table.set_excluded_cols(self._excluded_cols)
         self.sheet_tabs.clear_changed()
+        self._drop_sheet_notes()
         self._reset_compare_state()
         self._set_buttons_enabled(False)
 
@@ -931,6 +932,7 @@ class Diff3View(QWidget, ChangeNav):
         self._changed_sheets = set(changed)
         self.sheet_tabs.set_changed_indices([i for i, n in enumerate(names) if n in changed])
         self._set_sheet_check("done")
+        self._start_sheet_notes(changed)
 
     # ── 시트 ───────────────────────────────────────────────────────────────
     def _on_sheet_tab_changed(self, index: int):

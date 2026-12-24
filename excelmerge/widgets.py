@@ -24,7 +24,8 @@ from .diff_model import DiffTableModel
 from .loaders import _SUPPORTED_EXTS
 from .constants import DIR_A2B, DIR_B2A
 from .theme import (
-    CELL_DIFF_HL, CELL_DIFF_FG, HATCH_COLOR, MENU_QSS, SHEET_TAB_CHANGED_BG,
+    CELL_DIFF_HL, CELL_DIFF_FG, HATCH_COLOR, MENU_QSS,
+    SHEET_TAB_CHANGED_BG, SHEET_TAB_NOTED_BG,
     MINIMAP_MARKER_COLOR, ui_font, key_header_icon, exclude_header_icon,
     reset_header_icon, force_active_highlight,
     HEADER_NORMAL_BG, HEADER_TINT_ALPHA,
@@ -3438,12 +3439,13 @@ class CellEditWidget(QPlainTextEdit):
 
 
 class SheetTabBar(QTabBar):
-    """하단 시트 탭 바 — 변경점이 있는 시트 탭을 노란 배경으로 강조.
-    기본 탭을 그린 뒤 변경 탭 위에 반투명 노랑을 덧칠해 텍스트 가독을 유지한다."""
+    """하단 시트 탭 바 — 변경점이 있는 시트 탭을 노란 배경으로, 값 외 차이만 있는 시트 탭을 연갈색으로 강조.
+    기본 탭을 그린 뒤 강조할 탭 위에 반투명 색을 덧칠해 텍스트 가독을 유지한다."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._changed_idx: set[int] = set()   # 변경점 있는 탭 인덱스
+        self._noted_idx: set[int] = set()     # 값 외 차이만 있는 탭 인덱스
 
     def set_changed_indices(self, indices):
         new = set(indices)
@@ -3453,6 +3455,13 @@ class SheetTabBar(QTabBar):
 
     def changed_indices(self) -> set:
         return self._changed_idx
+
+    def set_noted_indices(self, indices):
+        self._noted_idx = set(indices)
+        self.update()
+
+    def noted_indices(self) -> set:
+        return self._noted_idx
 
     def clear_changed(self):
         self.set_changed_indices(set())
@@ -3468,12 +3477,12 @@ class SheetTabBar(QTabBar):
         for i in order:
             self.initStyleOption(opt, i)
             p.drawControl(QStyle.CE_TabBarTab, opt)
-        # 변경 탭: 노랑을 덧칠하면 기존 글자가 묻히므로, 그 위에 진한 볼드 텍스트를 다시 그린다.
-        for i in self._changed_idx:
+        # 강조한 탭: 색을 덧칠하면 기존 글자가 묻히므로, 그 위에 진한 볼드 텍스트를 다시 그린다.
+        for i in self._changed_idx | self._noted_idx:
             if not (0 <= i < self.count()):
                 continue
             r = self.tabRect(i)
-            p.fillRect(r, SHEET_TAB_CHANGED_BG)
+            p.fillRect(r, SHEET_TAB_CHANGED_BG if i in self._changed_idx else SHEET_TAB_NOTED_BG)
             p.save()
             f = self.font()
             f.setBold(True)

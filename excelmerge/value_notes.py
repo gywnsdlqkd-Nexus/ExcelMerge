@@ -5,7 +5,7 @@
 
 찾기(백그라운드에서 부른다)
 · compare_cells      : 비교 화면의 매트릭스에서 수식 · 값 종류가 다른 셀 {(화면 행, 화면 열): Note}.
-· sheet_differences  : 값이 자리까지 모두 같은 시트에서 다른 점의 이름 집합(시트 탭).
+· sheet_differences  : 값이 자리까지 모두 같은 시트에서 다른 점의 이름 집합. check_sheets 는 여러 시트를 본다(시트 탭).
 · file_differences   : 값이 같은 두 파일에서 다른 점의 이름(폴더 비교). 매크로도 본다.
 · moved_rows · sheet_order_differs : 순서만 바뀐 행 수 · 시트 순서. 읽는 파일이 없거나 작아 어디서든 부를 수 있다.
 · check              : 비교 화면이 쓰는 묶음 — 셀 · 행 순서 · 시트 순서를 한 번에 확인한다.
@@ -19,7 +19,7 @@ import bisect
 import functools
 import os
 import re
-import threading
+import time
 from collections import Counter, namedtuple
 
 from . import cell_scan, loaders, native, native_read, vba
@@ -36,8 +36,6 @@ _KINDS = frozenset((KIND_TEXT, KIND_NUMBER, KIND_BOOL, KIND_NULL, KIND_OBJECT, K
 MAX_SHEET = 200 << 20
 MAX_FORMULAS = 500_000
 MAX_JSON = 50 << 20
-_LARGE = 32 << 20                       # 폴더 비교의 여러 스레드가 이보다 큰 시트를 한꺼번에 펼치지 않게 한다
-_one_large = threading.Lock()
 
 # kind = FORMULA | KIND, values = 파일마다 — 수식이면 본문, 공유 수식의 뒤 셀이면 cell_scan.formula_text 의 두 인수,
 # 수식이 없으면 None. 값 종류면 종류 이름. 알 수 없는 파일은 "".
@@ -50,6 +48,19 @@ class TooLarge(Exception):
 
 class Stopped(Exception):
     """stop() 이 참이라 그만두었다."""
+
+
+def taking_turns(stop):
+    """물을 때마다 그동안 일한 만큼 쉬는 stop(). 쉬지 않고 돌면 화면을 그리는 데 1초쯤 걸린다(5만 행 실측): 셀을 그릴
+    때마다 화면 스레드가 파이썬 실행권을 새로 받는데, 매번 이쪽이 내놓기를 기다린다."""
+    since = time.monotonic()
+
+    def ask() -> bool:
+        nonlocal since
+        time.sleep(min(time.monotonic() - since, 0.1))
+        since = time.monotonic()
+        return stop()
+    return ask
 
 
 # ── 셀 ──────────────────────────────────────────────────────────────────────
@@ -255,15 +266,7 @@ def sheet_differences(path_a: str, path_b: str, sheet=None, unchanged=lambda _pr
     infos = [loaders._sheet_info(p, sheet) for p in (path_a, path_b)]
     if None in infos or _same_xml(*infos):
         return set()
-    size = max(info.file_size for info in infos)
-    _check_size(size > MAX_SHEET)
-    if size > _LARGE:
-        with _one_large:
-            return _sheet_differences(path_a, path_b, sheet, unchanged, step)
-    return _sheet_differences(path_a, path_b, sheet, unchanged, step)
-
-
-def _sheet_differences(path_a, path_b, sheet, unchanged, step) -> set:
+    _check_size(any(info.file_size > MAX_SHEET for info in infos))
     sheets = (fa, ta), (fb, tb) = [_read_sheet(p, sheet, step) for p in (path_a, path_b)]
     same = SameFormula(_same_line, _same_line, unchanged, "")
     out = set()
@@ -281,9 +284,28 @@ def _sheet_differences(path_a, path_b, sheet, unchanged, step) -> set:
     return out
 
 
-def file_differences(path_a: str, path_b: str) -> tuple:
+def check_sheets(paths, names, changed, ref, stop) -> dict:
+    """값이 같은 시트들의 다른 점 {시트: (FORMULA, KIND) 의 일부}. names 는 확인할 시트, changed 는 값이 다른 시트,
+    paths · ref 는 compare_cells 와 같다. 큰 시트는 건너뛴다."""
+    moved = {sheet_prefix(s) for s in changed}
+    out = {}
+    for name in names:
+        found = set()
+        for p in paths[:ref] + paths[ref + 1:]:
+            try:
+                found |= sheet_differences(paths[ref], p, name, lambda prefix: prefix not in moved, stop)
+            except TooLarge:
+                continue
+        if found:
+            out[name] = tuple(k for k in (FORMULA, KIND) if k in found)
+    return out
+
+
+def file_differences(path_a: str, path_b: str, stop=lambda: False) -> tuple:
     """값이 같은 두 파일(folder_compare.content_equal 이 참)에서 다른 점의 이름 — (FORMULA, KIND, MACRO) 의 일부.
-    큰 시트는 건너뛴다. 읽지 못하면 예외를 던진다."""
+    큰 시트는 건너뛴다. 읽지 못하면 예외를, stop() 이 참이면 Stopped 를 던진다."""
+    if stop():
+        raise Stopped
     if _is_json(path_a):
         if max(map(os.path.getsize, (path_a, path_b))) > MAX_JSON:
             return ()
@@ -297,7 +319,7 @@ def file_differences(path_a: str, path_b: str) -> tuple:
     found = set()
     for sheet in loaders.list_sheet_names(path_a) or [None]:
         try:
-            found |= sheet_differences(path_a, path_b, sheet)
+            found |= sheet_differences(path_a, path_b, sheet, stop=stop)
         except TooLarge:
             continue
         if len(found) == 2:

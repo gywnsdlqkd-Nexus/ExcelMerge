@@ -20,7 +20,7 @@ from PyQt5.QtCore import Qt, pyqtSignal, QSize, QItemSelectionModel, QThread
 from PyQt5.QtGui import QBrush, QKeySequence
 
 from .folder_compare import (
-    summarize, SAME, MODIFIED, ONLY_A, ONLY_B,
+    summarize, SAME, VALUES_SAME, MODIFIED, ONLY_A, ONLY_B,
 )
 from . import file_errors
 from .workers import FolderScanWorker, FolderMergeWorker
@@ -258,10 +258,11 @@ class FolderCompareView(QWidget):
             with_word=False))
 
         toolbar.addStretch()
-        # 범례 (공용) — 신규/삭제(연두) · 변경(노랑) · 준비(주황) · 병합(연파랑)
+        # 범례 (공용) — 신규/삭제(연두) · 변경(노랑) · 값 외 차이(연갈색) · 준비(주황) · 병합(연파랑)
         add_legend(toolbar, [
             ("신규/삭제", FOLDER_STATUS_COLORS["only_a"]),
             ("변경", FOLDER_STATUS_COLORS["modified"]),
+            ("값 외 차이", FOLDER_STATUS_COLORS["values_same"]),
             ("준비", DIFF_COLORS["staged"]),
             ("병합", DIFF_COLORS["merged"]),
         ])
@@ -525,7 +526,8 @@ class FolderCompareView(QWidget):
 
     def _scan_summary_message(self) -> str:
         c = summarize(self._entries)
-        return (f"폴더 비교 완료: 동일 {c[SAME]} · 변경 {c[MODIFIED]} · "
+        noted = f"값 외 차이 {c[VALUES_SAME]} · " if c[VALUES_SAME] else ""
+        return (f"폴더 비교 완료: 동일 {c[SAME]} · {noted}변경 {c[MODIFIED]} · "
                 f"A에만 있음 {c[ONLY_A]} · B에만 있음 {c[ONLY_B]}  (전체 파일 {len(self._entries)}개)"
                 + self._unread_note + self._scan_note)
 
@@ -565,7 +567,7 @@ class FolderCompareView(QWidget):
         return ", ".join(rels[:limit]) + (" …" if len(rels) > limit else "")
 
     def _on_scan_refined(self, indices, token):
-        """2단계 결과 반영 — 바이트만 다르고 값은 같은 항목을 MODIFIED → SAME 으로 정정.
+        """2단계 결과 반영 — 바이트만 다르고 값은 같은 항목을 MODIFIED → SAME(값 외 차이가 있으면 VALUES_SAME) 으로 정정.
 
         정정 방향이 한쪽(좁히는 방향)뿐이라 1단계 목록으로 먼저 작업해도 안전하다.
         정정이 없으면 트리를 다시 만들지 않는다(대형 폴더에서 헛일 방지)."""
@@ -575,7 +577,7 @@ class FolderCompareView(QWidget):
         fixed = 0
         for i in indices or ():
             if 0 <= i < len(self._entries) and self._entries[i].status == MODIFIED:
-                self._entries[i].status = SAME
+                self._entries[i].status = VALUES_SAME if self._entries[i].notes else SAME
                 fixed += 1
         if fixed:
             self._populate_trees()
@@ -643,7 +645,9 @@ class FolderCompareView(QWidget):
             item.setText(0, name)
             color = DIFF_COLORS["merged"] if merged else FOLDER_STATUS_COLORS[entry.status]
             item.setBackground(0, QBrush(color))
-            item.setToolTip(0, present + (f"\n읽지 못해 변경으로 표시합니다. {entry.error}" if entry.error else ""))
+            more = (f"\n읽지 못해 변경으로 표시합니다. {entry.error}" if entry.error
+                    else f"\n값 외 차이: {' · '.join(entry.notes)}" if entry.notes else "")
+            item.setToolTip(0, present + more)
         elif merged:
             # 병합됨 표시(연파랑) — 반대쪽에 갓 복사돼 나타난 파일
             item.setText(0, name)

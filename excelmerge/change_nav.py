@@ -124,6 +124,8 @@ class ChangeNav:
         self._shown_notes: dict = {}     # 그중 화면에 표시하는 셀 — _sync_value_notes
         self._note_stops = None          # 그 셀의 정차 목록 캐시
         self._value_note = ""            # 값 외 차이 안내('  | …')
+        self._sheet_notes: dict = {}     # 값이 같은 시트 → 다른 점의 이름들(value_notes.check_sheets)
+        self._sheet_notes_worker = None
         self._composed = None            # 다시 만들 수 있는 문구 (만드는 함수, 띄운 글자) — _redraw_status
 
     # ── 정차 목록 ─────────────────────────────────────────────────────────────
@@ -281,6 +283,29 @@ class ChangeNav:
         for t in self._nav_tables():
             t.model().set_noted(shown, self._FILE_NAMES)
 
+    def _start_sheet_notes(self, changed):
+        """시트의 변경 여부를 판정한 뒤, 값이 같은 시트에 값 외 차이가 있는지 이어서 확인한다."""
+        paths, names = tuple(self._notes_files()[0] or ()), [n for n in self._sheet_names if n not in changed]
+        if not paths or not all(paths) or not names:
+            return
+        w = ValueNotesWorker(lambda stop: value_notes.check_sheets(paths, names, changed, self._BASE_FILE, stop), {})
+        connect_read(self, w, lambda: self._sheet_notes_worker is w, self._on_sheet_notes)
+        self._sheet_notes_worker = w
+        w.start(QThread.LowestPriority)
+
+    def _on_sheet_notes(self, found):
+        self._sheet_notes_worker = None
+        self._sheet_notes = found or {}
+        self.sheet_tabs.set_noted_indices(i for i, n in enumerate(self._sheet_names) if n in self._sheet_notes)
+        self._sync_sheet_tips()
+
+    def _drop_sheet_notes(self):
+        """파일이나 시트 목록이 바뀐다 — 도는 확인을 멈추고 탭의 표시를 지운다."""
+        if self._sheet_notes_worker is not None:
+            self._sheet_notes_worker.requestInterruption()
+        self._sheet_notes_worker, self._sheet_notes = None, {}
+        self.sheet_tabs.set_noted_indices(())
+
     def _nav_notes(self) -> dict:
         """이동과 '변경점만 보기' 가 변경 대신 쓰는 값 외 차이 — 변경이 하나라도 있는 시트에서는 쓰지 않는다."""
         keep = self._keep_mask()
@@ -374,4 +399,7 @@ class ChangeNav:
                 head = "변경된 시트입니다. 시트를 열면 변경 개수를 표시합니다.\n"
             else:
                 head = ""
+            notes = self._sheet_notes.get(self._sheet_names[i])
+            if notes:
+                head += f"값 외 차이: {' · '.join(notes)}\n"
             self.sheet_tabs.setTabToolTip(i, head + _SHEET_KEYS_TIP)

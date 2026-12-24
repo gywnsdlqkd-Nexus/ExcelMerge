@@ -45,6 +45,7 @@ DIFF_COLORS = {k: QColor(*v) for k, v in DIFF_RGB.items()}
 
 # 변경점이 있는 하단 시트 탭 배경 강조(반투명 노랑) — 기본 탭 렌더 위에 덧칠해 텍스트 가독 유지.
 SHEET_TAB_CHANGED_BG = QColor(255, 235, 156, 140)   # modified 노랑 계열, alpha
+SHEET_TAB_NOTED_BG = QColor(*DIFF_RGB["noted"], 200)   # 값 외 차이만 있는 시트 — 회색 탭과 가까운 색이라 더 진하게
 
 MINIMAP_MARKER_COLOR = QColor(255, 140, 0, 220)   # 진한 주황 — 범례의 주황(staged)보다 채도↑
 
@@ -59,11 +60,12 @@ CELL_FORMULA_FG = QColor(0x15, 0x65, 0xC0)   # #1565C0
 EXCLUDED_CELL_BG = QColor(0xD9, 0xD9, 0xD9)   # #D9D9D9
 
 # 폴더 비교(FolderCompareView) 파일 목록 상태별 배경색 — folder_compare 상태 키에 매핑.
-# only_a/only_b(한쪽만) = 연두(added 재사용), modified = 노랑(재사용),
+# only_a/only_b(한쪽만) = 연두(added 재사용), modified = 노랑(재사용), values_same(값 외 차이) = 연갈색(noted 재사용),
 # same = 옅은 회색(중립), placeholder(반대쪽에 없는 칸) = 더 옅은 회색.
 FOLDER_STATUS_RGB = {
     "same":     (245, 245, 245),   # 옅은 회색 - 동일
     "modified": DIFF_RGB["modified"],
+    "values_same": DIFF_RGB["noted"],
     "only_a":   DIFF_RGB["added"],
     "only_b":   DIFF_RGB["added"],
 }

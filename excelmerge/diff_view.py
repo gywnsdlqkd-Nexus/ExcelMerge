@@ -612,6 +612,7 @@ class DiffView(QWidget, ChangeNav):
         # 잡는다. 첫 비교/미리보기 로드와 동시에 돌리면 그 로드를 2배 가까이 늦춘다(실측).
         # → 색칠은 첫 결과가 화면에 뜬 뒤로 미룬다(_flush_sheet_diff). 색은 부가 정보라 무해.
         self.sheet_tabs.clear_changed()
+        self._drop_sheet_notes()
         self._sheet_counts.clear()
         self._sheet_diff_token += 1      # 돌고 있던 판정은 옛 시트 목록 것이다
         self._set_sheet_check("busy" if path_a and path_b and len(names) > 1 else "")
@@ -679,6 +680,7 @@ class DiffView(QWidget, ChangeNav):
         idx = [i for i, n in enumerate(names) if n in changed_names]
         self.sheet_tabs.set_changed_indices(idx)
         self._set_sheet_check("done")
+        self._start_sheet_notes(changed_names)
 
     def _on_sheet_tab_changed(self, index: int):
         """시트 탭 클릭 — 선택 시트로 비교/미리보기를 재실행한다."""

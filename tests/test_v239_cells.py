@@ -155,7 +155,7 @@ def _same(a, b, tmp_path):
         with open(p, "rb") as f:
             (d / "x.xlsx").write_bytes(f.read())
     e, = folder_compare.compare_folders(str(da), str(db))
-    return e.status == folder_compare.SAME
+    return e.status in (folder_compare.SAME, folder_compare.VALUES_SAME)     # 값이 같다 — 수식이나 값 종류는 다를 수 있다
 
 
 @pytest.mark.parametrize("va,vb,same", [

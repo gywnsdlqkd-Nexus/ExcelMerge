@@ -1,15 +1,17 @@
 """폴더 단위 비교 백엔드 — 순수 로직(UI 비의존).
 
 두 폴더를 재귀 순회해 지원 확장자(SUPPORTED_EXTS) 파일을 상대경로로 매칭하고,
-각 파일 쌍을 same/modified/only_a/only_b 로 분류한다.
+각 파일 쌍을 same/values_same/modified/only_a/only_b 로 분류한다.
 
 동일/변경 판정은 **바이트 해시**를 먼저 쓴다(크기 우선 비교 후 같으면 청크 단위 SHA1).
 바이트가 같으면 즉시 SAME(가장 빠른 경로). 바이트가 다르면 지원 형식(xlsx/json/uasset)에
 한해 **내용 비교**로 재확인한다 — xlsx 재저장(메타데이터·수식 캐시·스타일만 바뀜)처럼
 논리적으로 동일한데 바이트만 다른 파일을 SAME으로 바로잡기 위함(v165~).
 내용 비교는 바이트가 다른 소수 파일에만 수행되므로 대부분 파일은 빠른 바이트 경로를 탄다.
+값이 같으면 이어서 수식 · 값 종류 · 매크로를 확인하고, 다르면 SAME 이 아니라 VALUES_SAME 으로 둔다.
 """
 import os
+import threading
 from concurrent.futures import ThreadPoolExecutor
 
 from .logutil import log
@@ -18,10 +20,11 @@ from .loaders import (
     SUPPORTED_EXTS, EXCEL_EXTS, align_tables, load_values_any, list_sheet_names,
     same_uncached_formulas, text_damage,
 )
-from . import file_errors, native, native_read
+from . import file_errors, native, native_read, value_notes
 
 # 상태 상수 — 뷰/테마가 색 매핑에 사용.
 SAME = "same"
+VALUES_SAME = "values_same"      # 값은 같고 수식 · 값 종류 · 매크로가 다르다(값 외 차이)
 MODIFIED = "modified"
 ONLY_A = "only_a"
 ONLY_B = "only_b"
@@ -34,6 +37,9 @@ _CMP_WORKERS = min(8, (os.cpu_count() or 2))
 # 새로고침·병합 직후 재스캔에서 안 바뀐 파일은 재해시/재로드를 건너뛴다. dict get/set는 GIL 하
 # 원자적이라 스레드 풀에서 락 없이 안전(동일 키 중복 계산은 같은 값이라 무해).
 _pair_equal_cache: dict = {}
+_pair_notes_cache: dict = {}     # 값이 같은 쌍의 값 외 차이 이름들 — 같은 키
+# 값 외 차이는 한 쌍씩 확인한다 — 파이썬으로 훑어 함께 돌려도 빨라지지 않고, 큰 시트를 여럿 펼치면 메모리만 늘어난다.
+_one_pair = threading.Lock()
 _CACHE_CAP = 20000   # 무한 증식 방지 상한 — 초과 시 전체 비움
 
 
@@ -43,9 +49,9 @@ class FolderEntry:
     rel_path : 폴더 기준 상대경로(표시·매칭용, 항상 '/' 구분자).
     path_a   : A 폴더 내 절대경로(없으면 "").
     path_b   : B 폴더 내 절대경로(없으면 "").
-    status   : SAME | MODIFIED | ONLY_A | ONLY_B.
+    status   : SAME | VALUES_SAME | MODIFIED | ONLY_A | ONLY_B.
     """
-    __slots__ = ("rel_path", "path_a", "path_b", "status", "error")
+    __slots__ = ("rel_path", "path_a", "path_b", "status", "error", "notes")
 
     def __init__(self, rel_path: str, path_a: str, path_b: str, status: str):
         self.rel_path = rel_path
@@ -53,6 +59,7 @@ class FolderEntry:
         self.path_b = path_b
         self.status = status
         self.error = ""          # 읽지 못해 비교하지 못한 이유(있으면 status 는 MODIFIED)
+        self.notes = ()          # 값은 같은데 다른 점의 이름들(value_notes.file_differences)
 
     @property
     def name(self) -> str:
@@ -157,12 +164,28 @@ def _cache_key(path_a: str, path_b: str):
         return None
 
 
-def _cache_put(key, value: bool) -> bool:
+def _cache_put(key, value, cache=_pair_equal_cache):
     if key is not None:
-        if len(_pair_equal_cache) > _CACHE_CAP:
-            _pair_equal_cache.clear()
-        _pair_equal_cache[key] = value
+        if len(cache) > _CACHE_CAP:
+            cache.clear()
+        cache[key] = value
     return value
+
+
+def _pair_notes(path_a: str, path_b: str, stop=lambda: False) -> tuple:
+    """바이트는 다르고 값이 같은 쌍의 값 외 차이. 확인하지 못하면 다르다고 하지 않는다."""
+    key = _cache_key(path_a, path_b)
+    if key in _pair_notes_cache:
+        return _pair_notes_cache[key]
+    try:
+        with _one_pair:
+            notes = value_notes.file_differences(path_a, path_b, value_notes.taking_turns(stop))
+        return _cache_put(key, notes, _pair_notes_cache)
+    except value_notes.Stopped:
+        return ()
+    except Exception:
+        log.warning("값 외 차이를 확인하지 못했습니다: %s", path_a, exc_info=True)
+        return ()
 
 
 def _pair_same(path_a: str, path_b: str, *, native_scope=None) -> bool:
@@ -173,8 +196,10 @@ def _pair_same(path_a: str, path_b: str, *, native_scope=None) -> bool:
         cached = _pair_equal_cache.get(key)
         if cached is not None:
             return cached
-    return _cache_put(key, files_equal(path_a, path_b)
-                      or content_equal(path_a, path_b, native_scope=native_scope))
+    if files_equal(path_a, path_b):
+        _cache_put(key, (), _pair_notes_cache)       # 바이트까지 같으면 값 외 차이도 없다
+        return _cache_put(key, True)
+    return _cache_put(key, content_equal(path_a, path_b, native_scope=native_scope))
 
 
 def compare_folders(root_a: str, root_b: str, progress=None, deep: bool = True, *,
@@ -217,10 +242,13 @@ def _compare_folders(root_a, root_b, progress, deep, native_scope, unread=None):
         if failed:
             bad = next((p for p in (pa, pb) if p == failed[0].filename), "")
             errors[key] = file_errors.read_reason(failed[0], bad)[0] or str(failed[0])
-        return key, SAME if same else MODIFIED
+        if same and deep:
+            notes[key] = _pair_notes(pa, pb)
+        return key, MODIFIED if not same else VALUES_SAME if notes.get(key) else SAME
 
     status_map: dict = {}
     errors: dict = {}
+    notes: dict = {}
     if matched:
         total = len(matched)
         done = 0
@@ -238,6 +266,7 @@ def _compare_folders(root_a, root_b, progress, deep, native_scope, unread=None):
         if a and b:
             entries.append(FolderEntry(a[0], a[1], b[1], status_map[key]))
             entries[-1].error = errors.get(key, "")
+            entries[-1].notes = notes.get(key, ())
         elif a:
             entries.append(FolderEntry(a[0], a[1], "", ONLY_A))
         else:
@@ -245,10 +274,11 @@ def _compare_folders(root_a, root_b, progress, deep, native_scope, unread=None):
     return entries
 
 
-def refine_modified(entries: list, progress=None, *, native_scope=None) -> list:
+def refine_modified(entries: list, progress=None, *, native_scope=None, stop=lambda: False) -> list:
     """1차(바이트) 판정에서 MODIFIED 로 남은 쌍을 내용 비교로 재확인한다.
 
-    반환: **실제로는 동일해서 SAME 으로 정정해야 할** entries 인덱스 리스트.
+    반환: **실제로는 값이 같아 SAME 이나 VALUES_SAME 으로 정정해야 할** entries 인덱스 리스트. 값 외 차이가 있으면
+    그 entry.notes 를 채워 둔다(그것이 VALUES_SAME 이다). stop() 이 참이면 값 외 차이는 더 확인하지 않는다.
     정정 방향이 MODIFIED→SAME 뿐이라(넓게 잡은 것을 좁히는 방향) 정정 전 목록으로
     작업해도 위험하지 않다 — 같은 파일을 병합해도 내용이 같아 무해하다.
 
@@ -260,11 +290,15 @@ def refine_modified(entries: list, progress=None, *, native_scope=None) -> list:
 
     def _check(item):
         i, pa, pb = item
+        same = _same(pa, pb)
+        return i, same, _pair_notes(pa, pb, stop) if same else ()
+
+    def _same(pa, pb):
         key = _cache_key(pa, pb)
         if key is not None:
             cached = _pair_equal_cache.get(key)
             if cached is not None:
-                return i, cached
+                return cached
         try:
             # 바이트는 이미 다름이 확정 → 내용만 보면 된다
             same = content_equal(pa, pb, native_scope=native_scope)
@@ -272,14 +306,15 @@ def refine_modified(entries: list, progress=None, *, native_scope=None) -> list:
             raise                          # 모드 1 · strict 의 실패는 False 로 바꾸지 않는다
         except Exception:
             same = False
-        return i, _cache_put(key, same)
+        return _cache_put(key, same)
 
     fixed = []
     total = len(targets)
     done = 0
     with ThreadPoolExecutor(max_workers=_CMP_WORKERS) as ex:
-        for i, same in ex.map(_check, targets):
+        for i, same, notes in ex.map(_check, targets):
             if same:
+                entries[i].notes = notes
                 fixed.append(i)
             done += 1
             if progress is not None:
@@ -289,7 +324,7 @@ def refine_modified(entries: list, progress=None, *, native_scope=None) -> list:
 
 def summarize(entries: list) -> dict:
     """상태별 개수 요약 — 상태바/툴팁 표시용."""
-    counts = {SAME: 0, MODIFIED: 0, ONLY_A: 0, ONLY_B: 0}
+    counts = {SAME: 0, VALUES_SAME: 0, MODIFIED: 0, ONLY_A: 0, ONLY_B: 0}
     for e in entries:
         counts[e.status] = counts.get(e.status, 0) + 1
     return counts
