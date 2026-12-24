@@ -37,7 +37,7 @@ from PyQt5.QtWidgets import (
 from .change_nav import ChangeNav
 from .colref import get_column_letter
 from . import confirm, file_errors
-from .compare_toolbar import add_legend, build_find_box, make_find_matcher
+from .compare_toolbar import DIFF_ONLY_TIP, add_legend, build_find_box, make_find_matcher
 from .diff3_engine import (S3_BOTH, S3_CONFLICT, S3_LEFT, S3_RIGHT, S3_SAME, SRC_LEFT,
                            SRC_RIGHT, auto_merge_plan, columns_may_shift, match_columns3, perspective,
                            unnamed_tail_differs, usable_col_meta3)
@@ -451,7 +451,7 @@ class Diff3View(QWidget, ChangeNav):
         # 변경점만 보기 · 새로고침 · 이전/다음 변경 · 찾기 · (범례). 저장도 2파일처럼 패널 경로칸 옆
         # 아이콘이다(아래). 두 화면을 오가도 손이 같은 자리로 가게 한다.
         bar = QHBoxLayout()
-        self.diff_only_btn = self._button("변경점만 보기", "변경된 행만 표시 / 전체 표시 전환 (Ctrl+D)",
+        self.diff_only_btn = self._button("변경점만 보기", DIFF_ONLY_TIP,
                                           checkable=True)
         self.diff_only_btn.toggled.connect(self._on_diff_only_toggled)
         self.refresh_btn = self._button("새로고침", "파일을 다시 불러와 비교합니다 (F5)",
@@ -838,10 +838,10 @@ class Diff3View(QWidget, ChangeNav):
         if not (l and b and r):
             self.status.showMessage("왼쪽, 가운데(기준), 오른쪽 파일을 모두 선택하면 비교합니다.")
             return
-        missing = [p for p in (l, b, r) if not os.path.isfile(p)]
-        if missing:
-            self.status.showMessage("파일을 찾을 수 없습니다: " + ", ".join(missing))
-            return
+        for role, path in zip((ROLE_LEFT, ROLE_BASE, ROLE_RIGHT), (l, b, r)):
+            if not os.path.isfile(path):
+                self._on_error(file_errors.not_a_file(path, f"{_ROLE_NAME[role]} 파일을"))
+                return
         # 읽기 **전에** 뜬다 — 사본을 뜨는 사이에 바뀌어도 저장할 때 다르게 잡힌다(2파일과 같다)
         self._out_stats = {role: _stat(self._out_path_of(role)) for role in _ROLES}
         try:

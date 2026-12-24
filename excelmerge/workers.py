@@ -13,7 +13,7 @@ from .diff_engine import (
     compute_diff, count_changed_masked, count_dropped_key_rows, keep_mask,
     row_change_masks,
 )
-from .folder_compare import compare_folders, refine_modified
+from .folder_compare import compare_folders, pair_differences, refine_modified
 from . import merge_notes, native_read
 from .value_notes import Stopped, taking_turns
 from .file_replace import changed_by, changed_file, copy_over, replace_file
@@ -282,33 +282,40 @@ class ValueNotesWorker(QThread):
 
 
 class FolderScanWorker(QThread):
-    """폴더 비교를 백그라운드에서 2단계로 수행 — 목록을 먼저 띄우고 정밀 판정을 뒤로 미룬다.
+    """폴더 비교를 백그라운드에서 3단계로 수행 — 목록을 먼저 띄우고 오래 걸리는 판정을 뒤로 미룬다.
 
     1단계: 바이트 비교까지만(deep=False) → done 으로 목록 즉시 전달.
     2단계: 바이트가 다른 쌍만 내용 비교로 재확인 → refined 로 정정 인덱스 전달.
-    전체 폴더(353쌍) 기준 1단계 0.6초 / 예전 단일 단계 7.5초. 취소는 미지원."""
+    3단계: 값이 같은 쌍의 값 외 차이를 한 쌍씩 확인 → 다른 점이 있는 쌍마다 noted.
+    전체 폴더(353쌍) 기준 1단계 0.6초 / 예전 단일 단계 7.5초. requestInterruption 이면 2 · 3단계를 그만둔다."""
     done = pyqtSignal(object)        # list[FolderEntry] — 1단계(바이트) 결과
-    refined = pyqtSignal(object)     # list[int] — SAME · VALUES_SAME 으로 정정할 entries 인덱스
+    refined = pyqtSignal(object)     # list[int] — SAME 으로 정정할 entries 인덱스
+    noted = pyqtSignal(int, object)  # (entries 인덱스, 값 외 차이 이름들) — VALUES_SAME 으로 바꿀 쌍
     progress = pyqtSignal(int, int)  # (done, total) — 1단계
     refine_progress = pyqtSignal(int, int)   # (done, total) — 2단계
+    note_progress = pyqtSignal(int, int)     # (done, total) — 3단계. done == total 이면 끝났다
     error = pyqtSignal(object)
 
     def __init__(self, root_a, root_b):
         super().__init__()
         self.root_a = root_a
         self.root_b = root_b
-        self.unread: list = []           # 열지 못한 하위 폴더(OSError)
+        self.unread: list = []           # 열지 못한 하위 폴더의 이름
 
     def run(self):
+        stop = self.isInterruptionRequested
         try:
-            last = [0.0]
+            def report(signal):
+                last = 0.0
 
-            def _cb(done, total):
-                now = time.monotonic()
-                # 완료 시점(done==total)은 항상 보내고, 그 외엔 0.1s 스로틀.
-                if done >= total or now - last[0] >= _PROGRESS_INTERVAL:
-                    last[0] = now
-                    self.progress.emit(done, total)
+                def emit(done, total):
+                    nonlocal last
+                    now = time.monotonic()
+                    # 완료 시점(done==total)은 항상 보내고, 그 외엔 0.1s 스로틀.
+                    if done >= total or now - last >= _PROGRESS_INTERVAL:
+                        last = now
+                        signal.emit(done, total)
+                return emit
 
             for root in (self.root_a, self.root_b):
                 failure = root and file_errors.folder_failure(root)
@@ -316,26 +323,22 @@ class FolderScanWorker(QThread):
                     self.error.emit(failure)
                     return
             entries = compare_folders(self.root_a, self.root_b,
-                                      progress=_cb, deep=False, unread=self.unread)
+                                      progress=report(self.progress), deep=False, unread=self.unread)
             self.done.emit(entries)
 
             # 2단계 — 재저장 오탐(바이트는 다른데 값은 같음) 정정. 목록은 이미 떠 있다.
-            last2 = [0.0]
-
-            def _cb2(done, total):
-                now = time.monotonic()
-                if done >= total or now - last2[0] >= _PROGRESS_INTERVAL:
-                    last2[0] = now
-                    self.refine_progress.emit(done, total)
-
             # 네이티브 집계 단위 = 정밀 판정 한 번(읽기 설계 v2 8.2).
             scope = native.Scope("read:folder-refine")
             try:
-                fixed = refine_modified(entries, progress=_cb2, native_scope=scope,
-                                        stop=self.isInterruptionRequested)
+                fixed = refine_modified(entries, progress=report(self.refine_progress), native_scope=scope, stop=stop)
             finally:
                 log.info(scope.finish())
+            if stop():
+                return
             self.refined.emit(fixed)
+            if fixed:
+                for i, notes in pair_differences(entries, fixed, report(self.note_progress), stop):
+                    self.noted.emit(i, notes)
         except Exception as e:
             log.warning("폴더를 비교하지 못했습니다", exc_info=True)
             self.error.emit(file_errors.read_failure(e, "", "폴더를"))

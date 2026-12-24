@@ -20,9 +20,10 @@ import functools
 import os
 import re
 import time
+import zipfile
 from collections import Counter, namedtuple
 
-from . import cell_scan, loaders, native, native_read, vba
+from . import cell_scan, loaders, native, native_read, ooxml, vba
 from .colref import column_index_from_string
 from .constants import (BOOL_FALSE, BOOL_TRUE, KIND_ARRAY, KIND_BOOL, KIND_DATE, KIND_ERROR, KIND_NULL, KIND_NUMBER,
                         KIND_OBJECT, KIND_TEXT, STATUS_SAME)
@@ -74,7 +75,7 @@ def compare_cells(paths, sheet, tables, matrix, row_meta, col_meta, ref=0, stop=
     ref              기준 파일의 자리 — 2파일은 0, 3파일은 1(가운데). 나머지를 하나씩 기준과 비교해 합친다
     stop()           참이면 Stopped 를 던지고 그만둔다. 512KB 또는 수천 셀마다 부른다
 
-    상태가 STATUS_SAME 인 셀만 본다. 한 셀에 둘 다 있으면 수식이다. Excel(.xlsx · .xlsm)끼리와 JSON 끼리만 보고 나머지는
+    상태가 STATUS_SAME 인 셀만 본다. 수식 셀은 수식만 본다 — 결과의 종류는 다시 계산하면 정해진다. Excel(.xlsx · .xlsm)끼리와 JSON 끼리만 보고 나머지는
     빈 결과다. 큰 파일은 TooLarge, 읽지 못하면 그 예외를 그대로 던진다. 파일이 비교한 뒤에 바뀌었는지는 부르는 쪽이
     확인한다(바뀌었으면 자리가 어긋난다)."""
     n = len(paths)
@@ -91,11 +92,13 @@ def compare_cells(paths, sheet, tables, matrix, row_meta, col_meta, ref=0, stop=
     if _is_json(paths[ref]):
         return _json_cells(paths, tables, rows, cols, ref, same_value, step)
     infos = [p and loaders._sheet_info(p, sheet) for p in paths]
-    sides = [i for i in range(n) if i != ref and infos[i] and infos[ref] and not _same_xml(infos[i], infos[ref])]
+    links = _links([p for p, info in zip(paths, infos) if info])
+    sides = [i for i in range(n) if i != ref and infos[i] and infos[ref]
+             and not (_same_xml(infos[i], infos[ref]) and links.get(paths[i]) == links.get(paths[ref]))]
     if not sides:
         return {}
     _check_size(any(info and info.file_size > MAX_SHEET for info in infos))
-    sheets = [_read_sheet(paths[i], sheet, step) if i in sides or i == ref else ({}, {}) for i in range(n)]
+    sheets = [_read_sheet(paths[i], sheet, step, links) if i in sides or i == ref else ({}, {}) for i in range(n)]
     for i in range(n):
         if infos[i] and i not in sides:
             sheets[i] = sheets[ref]                     # 시트 XML 이 기준과 같다
@@ -107,7 +110,8 @@ def compare_cells(paths, sheet, tables, matrix, row_meta, col_meta, ref=0, stop=
         found = _formula_cells(sheets[i][0], sheets[ref][0], rows, cols, i, ref, same, same_value, step)
         formulas.update(found)
         kinds.update(p for p in _text_cells(sheets[i][1], sheets[ref][1], rows, cols, i, ref)
-                     if same_value(*p) and matrix[p[0]][p[1]][1] != "")
+                     if same_value(*p) and matrix[p[0]][p[1]][1] != ""
+                     and (rows[p[0]][i], cols[p[1]][i]) not in sheets[i][0])
 
     def formula(i, r, c):
         if not infos[i]:
@@ -141,7 +145,40 @@ def _check_size(too_large) -> None:
         raise TooLarge("시트가 커서 수식과 값 종류는 확인하지 않음")
 
 
-def _read_sheet(path, sheet, step) -> tuple:
+# 수식 속 외부 통합 문서의 번호 — 뒤에 시트나 이름이 온다. 표 참조의 열 이름 [1] 과 구분한다
+_LINK = re.compile(r"(?<![\w\]\[])\[(\d+)\](?=[^\[\],()]*!)")
+
+
+@functools.lru_cache(maxsize=64)
+def _linked_books(path, _stat):
+    try:
+        with zipfile.ZipFile(path) as z:
+            return ooxml.linked_books(z)
+    except Exception:  # noqa: BLE001 - 알 수 없으면 번호만 본다
+        return None
+
+
+def _links(paths) -> dict:
+    """파일 → 외부 통합 문서의 이름들. 하나라도 읽지 못하면 {} — 번호로는 같은 문서인지 알 수 없다."""
+    out = {p: _linked_books(p, (os.stat(p).st_mtime_ns, os.path.getsize(p))) for p in paths}
+    return {} if None in out.values() else out
+
+
+def _name_links(formulas, books) -> None:
+    """[1] 을 [파일 이름.xlsx] 로 바꾼다 — 번호는 파일마다 달라 [1] 끼리도 다른 문서일 수 있다."""
+    def name(m):
+        n = int(m.group(1))
+        book = books[n - 1] if 0 < n <= len(books) else ""
+        return "[%s]" % book.replace("'", "''") if book else m.group()
+    known = {}
+    for at, (body, r, c) in formulas.items():
+        if "[" in body:
+            if body not in known:
+                known[body] = _LINK.sub(name, body)
+            formulas[at] = known[body], r, c
+
+
+def _read_sheet(path, sheet, step, links) -> tuple:
     data = loaders._sheet_xml(path, sheet)
     if data is None:
         raise ValueError("시트 XML 을 읽지 못했습니다: %s" % path)
@@ -151,6 +188,8 @@ def _read_sheet(path, sheet, step) -> tuple:
         _check_size(n > MAX_FORMULAS)
     formulas, texts = cell_scan.formulas_and_texts(data, check)
     check(len(formulas))
+    if links.get(path):
+        _name_links(formulas, links[path])
     return formulas, texts
 
 
@@ -264,23 +303,26 @@ def sheet_differences(path_a: str, path_b: str, sheet=None, unchanged=lambda _pr
         if stop():
             raise Stopped
     infos = [loaders._sheet_info(p, sheet) for p in (path_a, path_b)]
-    if None in infos or _same_xml(*infos):
+    if None in infos:
+        return set()
+    links = _links((path_a, path_b))
+    if _same_xml(*infos) and links.get(path_a) == links.get(path_b):
         return set()
     _check_size(any(info.file_size > MAX_SHEET for info in infos))
-    sheets = (fa, ta), (fb, tb) = [_read_sheet(p, sheet, step) for p in (path_a, path_b)]
+    sheets = (fa, ta), (fb, tb) = [_read_sheet(p, sheet, step, links) for p in (path_a, path_b)]
     same = SameFormula(_same_line, _same_line, unchanged, "")
     out = set()
     if fa.keys() != fb.keys() or any(not same(f, fb[at], at, at) for at, f in fa.items()):
         out.add(FORMULA)
-    _release(sheets)
     step()
     if ta != tb:
         values = loaders.load_values_any(path_a, None, sheet)
         for r in ta.keys() | tb.keys():
             bits, row = ta.get(r, 0) ^ tb.get(r, 0), values[r] if r < len(values) else ()
-            if bits and any(v != "" and bits >> c & 1 for c, v in enumerate(row)):
-                out.add(KIND)                           # 빈 글자 칸과 빈 셀은 같게 본다
+            if bits and any(v != "" and bits >> c & 1 and (r, c) not in fa for c, v in enumerate(row)):
+                out.add(KIND)                           # 빈 글자 칸과 빈 셀은 같게 보고, 수식 셀은 보지 않는다
                 break
+    _release(sheets)
     return out
 
 
@@ -413,6 +455,8 @@ def _shown(note: Note, names) -> list:
             text = "수식 없음"
         else:
             text = "=" + _NEW_FUNCTION.sub("", value if isinstance(value, str) else cell_scan.formula_text(*value))
+            if text[1:2] == cell_scan.ARRAY:
+                text = "{=%s}" % text[2:]               # Excel 의 수식 입력줄과 같은 모양
         out.append("%s: %s" % (name, text if len(text) <= _MAX_TEXT else text[:_MAX_TEXT] + "…"))
     return out
 
@@ -451,7 +495,7 @@ def sheet_prefix(name: str) -> str:
 def _parse(formula, pos) -> tuple:
     """수식 → (글자 조각들, 참조들). 참조 = (시트 접두, 0 행 | 1 열, 절대인가, 0부터 센 번호).
 
-    적는 방법만 다른 것은 같은 조각이 되게 한다: 문자열 밖의 대소문자, 시트 이름의 따옴표, 외부 통합문서의 번호,
+    적는 방법만 다른 것은 같은 조각이 되게 한다: 문자열 밖의 대소문자, 시트 이름의 따옴표, 이름을 모르는 외부 통합 문서의 번호,
     새 함수 앞의 _xlfn. · _xlws., TRUE() 와 TRUE, 쉼표 뒤의 공백(다른 공백은 교차 연산자일 수 있어 둔다)."""
     text, moved = formula[0].replace("\r\n", "\n"), formula[1:]
     shape, refs, last, i, sheet = [], [], 0, 0, ""
@@ -491,7 +535,8 @@ def _parse(formula, pos) -> tuple:
     return shape, refs
 
 
-_RELATIVE_ROW = re.compile(r'''("(?:[^"]|"")*"|'(?:[^']|'')*'|\[[^\]]*\])|(?<![\w$.])(\$?[A-Za-z]{1,3})(\d+)(?![\w.(\[])''')
+_RELATIVE_ROW = re.compile(r'''("(?:[^"]|"")*"|'(?:[^']|'')*'|\[[^\]]*\])|(?<![\w$.])(\$?[A-Za-z]{1,3})(\d+)(?![\w.(\[!])''')
+_ROW_RANGE = re.compile(r"\d:\$?\d")                   # 5:5 — _by_distance 가 거리로 적지 못하는 행 번호
 
 
 def _by_distance(formula, row) -> tuple:
@@ -505,8 +550,9 @@ class SameFormula:
     """두 셀의 수식이 같은 식인가 — 행 · 열이 밀려 번호만 바뀐 참조는 같게 본다.
 
     same_row · same_col (A 번호, B 번호) = 이 시트에서 짝지은 줄인가(_line_map).
-    unchanged(시트 접두) = 그 시트가 두 파일에서 같은가. 바뀐 시트와 외부 통합문서를 가리키는 번호는 그쪽의 행이 밀려
-    바뀌었을 수 있어 세지 않는다. own = 이 시트를 이름으로 적은 접두."""
+    unchanged(시트 접두) = 그 시트가 두 파일에서 같은가. 같은 시트를 가리키면 번호까지 같아야 한다 — 이 시트의 행이 밀려도
+    그쪽 번호는 바뀌지 않는다. 바뀐 시트와 외부 통합문서를 가리키는 번호는 그쪽의 행이 밀려 바뀌었을 수 있어 세지 않는다.
+    own = 이 시트를 이름으로 적은 접두."""
 
     def __init__(self, same_row, same_col, unchanged, own):
         self._same_line, self._unchanged, self._own = (same_row, same_col), unchanged, own
@@ -520,9 +566,12 @@ class SameFormula:
             return True
         # 한 열을 채운 수식은 답이 모두 같다 — 거리로 적은 것끼리 한 번만 본다
         da, db = _by_distance(a, at_a[0]), _by_distance(b, at_b[0])
-        if da == db and (at_a[1] == at_b[1] or not a[2]):
+        ranges = _ROW_RANGE.search(a[0]) or _ROW_RANGE.search(b[0])
+        if da == db and (at_a[1] == at_b[1] or not a[2]) and not ranges and (at_a[0] == at_b[0] or "!" not in a[0]):
             return True
-        key = (da, db, at_a[1], at_b[1])
+        key = (da, db, at_a[0] - at_b[0], at_a[1], at_b[1])
+        if ranges:
+            return self._judge(a, b, at_a, at_b)[0]
         same = self._known.get(key)
         if same is None:
             same, everywhere = self._judge(a, b, at_a, at_b)
@@ -531,19 +580,20 @@ class SameFormula:
         return same
 
     def _judge(self, a, b, at_a, at_b) -> tuple:
-        """(같은가, 거리로 적은 모양이 같은 다른 행에서도 그런가)."""
+        """(같은가, 거리로 적은 모양과 행이 밀린 만큼이 같은 다른 행에서도 그런가)."""
         (shape_a, refs_a), (shape_b, refs_b) = _parse(a, at_a), _parse(b, at_b)
         if shape_a != shape_b or [r[1:3] for r in refs_a] != [r[1:3] for r in refs_b]:
             return False, True
         everywhere = True
         for (sheet, axis, fixed, na), (_sheet, _axis, _fixed, nb) in zip(refs_a, refs_b):
+            if sheet not in ("", self._own):
+                if na != nb and sheet[0] != "[" and self._unchanged(sheet):
+                    return False, True
+                continue
             if not fixed and na - at_a[axis] == nb - at_b[axis]:
                 continue
-            other = sheet not in ("", self._own)
-            if na != nb and other and (sheet[0] == "[" or not self._unchanged(sheet)):
-                continue
             everywhere = everywhere and (fixed or axis == 1)    # 상대 참조의 행 번호는 셀마다 달라 답도 다를 수 있다
-            if na != nb and (other or not self._same_line[axis](na, nb)):
+            if na != nb and not self._same_line[axis](na, nb):
                 return False, everywhere
         return True, everywhere
 

@@ -317,6 +317,8 @@ class FilePanel(QWidget):
             self._on_file_dropped(p)
         else:
             QMessageBox.warning(self, "알림", file_errors.path_failure(p))
+            if self._accepted_path:              # 그대로 두면 새로고침이 이 경로를 읽어 지금 비교가 사라진다
+                self.path_edit.setText(self._accepted_path)
 
     def _browse(self):
         """찾아보기 — 네이티브 윈도우 파일 대화상자.

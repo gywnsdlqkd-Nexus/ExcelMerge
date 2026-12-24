@@ -121,9 +121,9 @@ def test_pair_equal_cache(tmp_path):
     real_files_equal = fc.files_equal
     count = {"n": 0}
 
-    def _spy(pa, pb):
+    def _spy(*args):
         count["n"] += 1
-        return real_files_equal(pa, pb)
+        return real_files_equal(*args)
 
     fc.files_equal = _spy
     try:
@@ -132,14 +132,14 @@ def test_pair_equal_cache(tmp_path):
         assert first == 3, f"첫 스캔은 매칭 3쌍 비교: {first}"
 
         count["n"] = 0
-        compare_folders(a, b)                 # 변경 없음 → 전부 캐시 히트
-        assert count["n"] == 0, f"재스캔인데 재비교 발생: {count['n']}"
+        compare_folders(a, b)                 # 변경 없음 → 캐시 히트. 읽지 못한 sub/deep.xlsx 의 답만 기억하지 않는다
+        assert count["n"] == 1, f"재스캔인데 재비교 발생: {count['n']}"
 
         # 한 파일 실제 변경(내용+크기 → mtime/size 달라짐) → 그 쌍만 재계산
         _write(os.path.join(b, "changed.json"), b"3333333333")
         count["n"] = 0
         compare_folders(a, b)
-        assert count["n"] == 1, f"변경 1건만 재계산돼야: {count['n']}"
+        assert count["n"] == 2, f"변경 1건만 재계산돼야: {count['n']}"
     finally:
         fc.files_equal = real_files_equal
 

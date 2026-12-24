@@ -6,12 +6,16 @@
 """
 import re
 
-from PyQt5.QtWidgets import QHBoxLayout, QLineEdit, QPushButton, QLabel, QShortcut
+from PyQt5.QtWidgets import QHBoxLayout, QLineEdit, QPushButton, QLabel, QShortcut, QSizePolicy, QSpacerItem
 from PyQt5.QtCore import Qt, QSize
 from PyQt5.QtGui import QKeySequence
 
 from .theme import ui_font
 from .widgets import make_find_icon
+
+# '변경점만 보기' — 2파일 · 3파일 공용
+DIFF_ONLY_TIP = ("변경된 행만 표시 / 전체 표시 전환 (Ctrl+D)\n"
+                 "변경이 없는 시트에서는 값 외 차이가 있는 행을 표시합니다.")
 
 _CASE_TIP = ("대소문자 무시 (Ignore case)\n"
              "켜짐: 대소문자를 구분하지 않고 검색\n"
@@ -99,4 +103,5 @@ def add_legend(toolbar: QHBoxLayout, entries) -> None:
         txt.setFont(ui_font(9))
         toolbar.addWidget(dot)
         toolbar.addWidget(txt)
-        toolbar.addSpacing(8)
+        # 창이 좁으면 먼저 줄어드는 간격 — 고정 간격이면 논리 폭 1280 화면에 3파일 창이 들어가지 않는다
+        toolbar.addSpacerItem(QSpacerItem(8, 0, QSizePolicy.Maximum, QSizePolicy.Minimum))

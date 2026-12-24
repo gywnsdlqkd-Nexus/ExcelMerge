@@ -678,7 +678,7 @@ def _sniff_utf16(data: bytes):
 
 class BrokenUtf16Error(ValueError):
     """UTF-16 으로 확정한 파일인데 바이트가 맞지 않는다(중간에 바이트가 끼었거나 끝이 잘림)."""
-    explained = True                 # 문구를 그대로 보인다(file_errors.explained)
+    explained = "UTF-16 인코딩이 손상되었습니다.", "원본 파일을 확인하세요."      # file_errors.explained 의 (원인, 할 일)
 
 
 def _utf16_broken(path: str) -> ValueError:
@@ -1106,7 +1106,8 @@ def load_csv_as_matrix(path: str, progress=None, delimiter: str | None = None) -
         # 풀려 나머지 전부가 한 칸이 된다. 예전엔 'field larger than field limit (131072)' 만 떴다.
         raise explained(ValueError(
             f"CSV 파일을 불러오지 못했습니다. 셀이 너무 길거나 따옴표가 닫히지 않았습니다. "
-            f"파일 형식과 인코딩을 확인하세요.\n{path}\n({e})")) from e
+            f"파일 형식과 인코딩을 확인하세요.\n{path}\n({e})"),
+            "셀이 너무 길거나 따옴표가 닫히지 않았습니다.", "파일 형식과 인코딩을 확인하세요.") from e
     width = max((len(r) for r in rows), default=0)
     matrix = CsvTable(r + [""] * (width - len(r)) for r in rows)
     matrix.delim, matrix.default, matrix.guessed = delim, default, guessed

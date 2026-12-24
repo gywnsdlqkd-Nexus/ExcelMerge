@@ -370,14 +370,13 @@ def test_overlapping_scans_keep_their_workers_until_they_finish(qapp, tmp_path, 
         return out
     monkeypatch.setattr(workers, "compare_folders", slow)
     made = []
-    real_worker = workers.FolderScanWorker
     from excelmerge import folder_view as fvm
 
-    def make(*a):
-        w = real_worker(*a)
-        made.append(sip.unwrapinstance(w))
-        return w
-    monkeypatch.setattr(fvm, "FolderScanWorker", make)
+    class Worker(workers.FolderScanWorker):
+        def __init__(self, *a):
+            super().__init__(*a)
+            made.append(sip.unwrapinstance(self))
+    monkeypatch.setattr(fvm, "FolderScanWorker", Worker)
     from PyQt5.QtCore import QThread
     v = FolderCompareView(StatusBar())
     v.set_folders(str(tmp_path / "a"), str(tmp_path / "b"))

@@ -46,9 +46,10 @@ class Failure(str):
     line = ""
 
 
-def explained(exc):
-    """이미 사용자에게 보일 문장을 담은 예외로 표시한다 → 받은 예외. raise explained(ValueError("…"))"""
-    exc.explained = True
+def explained(exc, *reason):
+    """이미 사용자에게 보일 문장을 담은 예외로 표시한다 → 받은 예외. raise explained(ValueError("…"))
+    reason = 원인, 할 일 — 주면 읽기 실패 안내가 예외의 글자 대신 어느 파일인지와 함께 이것을 쓴다."""
+    exc.explained = reason or True
     return exc
 
 
@@ -93,6 +94,8 @@ def _system(code: int, path: str):
 
 def read_reason(exc, path: str):
     """path 를 읽다 exc 가 났다 → (원인, 할 일). 모르면 ("", "")."""
+    if isinstance(getattr(exc, "explained", None), tuple):
+        return exc.explained
     if isinstance(exc, MemoryError):
         return "메모리가 부족합니다.", "다른 프로그램을 닫은 후 다시 시도하세요."
     if _code(exc) in (112, 39):                     # 읽던 중 임시 폴더가 찼다 — 파일은 멀쩡하다
@@ -191,7 +194,7 @@ def _failure(head: str, path: str, exc, reason) -> Failure:
 def read_failure(exc, path: str = "", who: str = "", shown: str = ""):
     """읽기 실패 안내. who = 'A 파일을' 처럼 조사까지, shown = 사본을 읽었을 때 사용자가 아는 경로.
     이미 완결된 문장을 담은 예외(explained)는 그 문장 그대로다."""
-    if getattr(exc, "explained", False):
+    if getattr(exc, "explained", False) is True:
         return str(exc)
     return _failure(f"{who or '파일을'} 불러오지 못했습니다.", shown or path, exc, read_reason(exc, path))
 
@@ -212,6 +215,13 @@ def copy_line(exc, src: str, dst: str) -> str:
         return str(exc)
     if getattr(exc, "filename", None) == src:
         return read_reason(exc, src)[0] or str(exc)
+    if os.path.isdir(dst):
+        return "같은 이름의 폴더가 있습니다."
+    parent = os.path.dirname(dst)
+    while parent and not os.path.lexists(parent) and parent != os.path.dirname(parent):
+        parent = os.path.dirname(parent)
+    if os.path.isfile(parent):
+        return "폴더를 만들 자리에 같은 이름의 파일이 있습니다."
     return write_reason(exc, dst)[0] or str(exc)
 
 
@@ -232,6 +242,16 @@ def folder_failure(path: str):
     return _failure("폴더를 불러오지 못했습니다.", path, None, reason)
 
 
+def not_a_file(path: str, who: str) -> Failure:
+    """3파일 비교에 넘어온, 파일이 아닌 경로(없음 · 폴더 · nul 같은 장치 이름)."""
+    exc, reason = None, ("비교할 파일이 지정되지 않았습니다.", "3파일 비교에는 세 파일이 모두 필요합니다.")
+    try:
+        open(path, "rb").close()
+    except OSError as e:
+        exc, reason = e, read_reason(e, path)
+    return _failure(f"{who} 불러오지 못했습니다.", path, exc, reason)
+
+
 def path_failure(path: str) -> Failure:
     """경로 입력란에 넣은 경로가 파일도 폴더도 아니다."""
     reason = _system(_open_code(path, _READ), path)
@@ -243,11 +263,19 @@ def path_failure(path: str) -> Failure:
 def download_reason(exc) -> str:
     """업데이트 다운로드 실패 → 창에 보일 문장."""
     import http.client
+    import ssl
     import urllib.error
+    if isinstance(exc, urllib.error.HTTPError) and exc.code == 407:
+        return "프록시 서버의 인증이 필요하여 업데이트 파일을 받지 못했습니다(HTTP 407). 네트워크 관리자에게 문의하세요."
     if isinstance(exc, urllib.error.HTTPError):
         return f"서버에서 업데이트 파일을 받지 못했습니다(HTTP {exc.code}). 잠시 후 다시 시도하세요."
     if _code(exc) in (112, 39):
         return " ".join(_FULL)
-    if isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException)):
+    if isinstance(exc, ssl.SSLCertVerificationError) or isinstance(getattr(exc, "reason", None), ssl.SSLCertVerificationError):
+        return ("서버의 보안 인증서를 확인하지 못했습니다. PC의 날짜와 시간이 맞는지 확인하고, "
+                "같은 오류가 나오면 네트워크 관리자에게 문의하세요.")
+    if isinstance(exc, PermissionError):
+        return "임시 폴더의 설치 파일에 접근하지 못했습니다. 임시 폴더의 읽기 및 쓰기 권한을 확인하세요."
+    if isinstance(exc, (ssl.SSLError, urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException)):
         return "서버에 연결하지 못했거나 연결이 끊겼습니다. 네트워크 연결을 확인한 후 다시 시도하세요."
     return str(exc) if getattr(exc, "explained", False) else f"오류 정보: {raw(exc)}"

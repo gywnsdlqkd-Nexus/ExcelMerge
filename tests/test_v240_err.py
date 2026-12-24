@@ -9,6 +9,7 @@
 import errno
 import json
 import os
+import ssl
 import stat
 import struct
 import subprocess
@@ -225,11 +226,20 @@ def test_the_first_reader_error_is_shown_not_the_fallback(tmp_path):
     assert "openpyxl" not in file_errors.read_failure(caught.value, str(p))
 
 
-def test_finished_sentences_are_left_alone(tmp_path):
+def test_text_file_problems_name_the_side(tmp_path):
     p = _write(tmp_path / "broken.csv", b"\xff\xfe" + "SKU,Ort\n".encode("utf-16-le") + b"\x00")
     with pytest.raises(Exception) as caught:
         load_values_any(str(p))
-    assert file_errors.read_failure(caught.value, str(p), "A 파일을") == str(caught.value)
+    assert file_errors.read_failure(caught.value, str(p), "A 파일을") == (
+        f"A 파일을 불러오지 못했습니다.\n{p}\n\nUTF-16 인코딩이 손상되었습니다. 원본 파일을 확인하세요.")
+
+
+def test_csv_problems_name_the_side(tmp_path):
+    p = _write(tmp_path / "open_quote.csv", b'SKU,Ort\nK-1,"' + b"x" * (1 << 21))
+    with pytest.raises(Exception) as caught:
+        load_values_any(str(p))
+    f = file_errors.read_failure(caught.value, str(p), "가운데 파일을")
+    assert f.startswith(f"가운데 파일을 불러오지 못했습니다.\n{p}\n\n셀이 너무 길거나 따옴표가 닫히지 않았습니다.")
 
 
 def test_saving_reasons(tmp_path):
@@ -259,9 +269,13 @@ def test_saving_reasons(tmp_path):
     (urllib.error.URLError("getaddrinfo failed"), "네트워크 연결을 확인"),
     (TimeoutError("timed out"), "네트워크 연결을 확인"),
     (OSError(errno.ENOSPC, "No space left on device"), "디스크 공간이 부족합니다."),
+    (urllib.error.HTTPError("https://example.com/a", 407, "Proxy", None, None), "프록시 서버의 인증이 필요"),
+    (urllib.error.URLError(ssl.SSLCertVerificationError(1, "self-signed certificate")), "보안 인증서를 확인하지 못했습니다"),
+    (ssl.SSLError(1, "wrong version number"), "네트워크 연결을 확인"),
+    (PermissionError(13, "Permission denied"), "임시 폴더의 읽기 및 쓰기 권한"),
     (KeyError("x"), "오류 정보: KeyError"),
     (file_errors.explained(ValueError("다운로드한 파일이 손상되었습니다.")), "다운로드한 파일이 손상되었습니다."),
-], ids=["http", "url", "timeout", "disk", "unknown", "explained"])
+], ids=["http", "url", "timeout", "disk", "proxy", "certificate", "ssl", "denied", "unknown", "explained"])
 def test_update_download_reasons(exc, part):
     assert part in file_errors.download_reason(exc)
 
@@ -356,7 +370,7 @@ def test_unreadable_second_file_clears_the_old_comparison(opened, boxes, tmp_pat
     assert boxes == [("critical", "오류", f"B 파일을 불러오지 못했습니다.\n{bad}\n\n암호화된 통합 문서입니다. "
                                        "Excel에서 암호 또는 권한 보호를 해제하고 저장한 후 다시 비교하세요.")]
     assert _items(v) == ["B 파일을 불러오지 못했습니다: locked.xlsx", "암호화된 통합 문서입니다."]
-    assert _cells(v) == [[], []] and v._raw_data == {"a": [], "b": []} and v._compared_paths is None
+    assert _cells(v) == [[], []] and v._raw_data == {"a": [], "b": []} and not v._diff_matrix
     assert v.panel_a.get_path() == a and v.panel_b.get_path() == bad
     v._on_key_col_changed(1)                       # 옛 파일로 다시 비교하지 않는다
     _settle(v)
@@ -525,6 +539,69 @@ def test_other_errors_do_not_clear_a_finished_comparison(opened, boxes, tmp_path
     assert boxes[-1][2] == "작업을 완료하지 못했습니다.\n\n계산 오류" and _cells(v) == before
 
 
+def test_staged_cells_are_not_saved_over_another_file_after_a_failed_read(opened, boxes, tmp_path):
+    """두 번째 시트를 읽지 못한 뒤 경로칸을 고치고 저장해도, 준비한 파일이 아닌 곳에 쓰지 않는다."""
+    names = ("Lager", "Extra")
+    a = _book(tmp_path / "a.xlsx", "Köln", names)
+    b = _half_sheet(_book(tmp_path / "whole.xlsx", "Bonn", names), tmp_path / "b.xlsx", 2)
+    other = _book(tmp_path / "copy.xlsx", "Köln", names)
+    v = opened(DiffView)
+    v.load_pair(a, b)
+    _settle(v)
+    v._staged[(1, 1)] = DIR_B2A
+    v.sheet_tabs.setCurrentIndex(1)
+    _settle(v)
+    assert not v._diff_matrix and v._compared_paths
+    before = [open(p, "rb").read() for p in (a, other)]
+    boxes.clear()
+    v.panel_a.path_edit.setText(other)
+    v._save_staged("a")
+    _settle(v)
+    assert boxes[0][0] != "information" and [open(p, "rb").read() for p in (a, other)] == before
+    boxes.clear()
+    v.panel_a.path_edit.setText(a)
+    v._save_staged("a")
+    _settle(v)
+    assert load_values_any(a, None, "Lager")[1][1] == "Bonn1"
+
+
+@windows
+def test_changing_the_key_while_a_failing_read_runs(opened, boxes, tmp_path):
+    """읽는 동안 키를 바꾼 뒤 읽기에 실패하면 앞 시트의 원본으로 새 시트의 표를 만들지 않는다."""
+    names = ("Lager", "Extra")
+    a = _book(tmp_path / "a.xlsx", "Köln", names)
+    b = _half_sheet(_book(tmp_path / "whole.xlsx", "Bonn", names), tmp_path / "b.xlsx", 2)
+    v = opened(DiffView)
+    v.load_pair(a, b)
+    _settle(v)
+    v.sheet_tabs.setCurrentIndex(1)
+    v._on_key_col_changed(-1)
+    _settle(v)
+    assert _cells(v) == [[], []] and not v._diff_matrix and v._raw_data == {"a": [], "b": []}
+
+
+def test_a_refused_path_is_put_back(opened, boxes, tmp_path):
+    v = opened(DiffView)
+    a, b = _book(tmp_path / "a.xlsx", "Köln"), _book(tmp_path / "b.xlsx", "Bonn")
+    v.load_pair(a, b)
+    _settle(v)
+    before = _cells(v)
+    _enter(v.panel_b, tmp_path / "gone.xlsx")
+    assert boxes[-1][0] == "warning" and v.panel_b.get_path() == b
+    v._run_refresh()
+    _settle(v)
+    assert _cells(v) == before
+
+
+def test_three_way_missing_file_opens_a_box(opened, boxes, tmp_path):
+    paths = [_book(tmp_path / f"{i}.xlsx", c) for i, c in enumerate(("Köln", "Bonn"))]
+    v = opened(Diff3View)
+    v.load3(paths[0], str(tmp_path / "gone.xlsx"), paths[1])
+    _settle(v)
+    assert boxes[-1][2].startswith(f"가운데 파일을 불러오지 못했습니다.\n{tmp_path / 'gone.xlsx'}\n\n파일을 찾을 수 없습니다.")
+    assert _items(v)[0] == "가운데 파일을 불러오지 못했습니다: gone.xlsx"
+
+
 # ── 4) 폴더 ──────────────────────────────────────────────────────────────────
 
 @pytest.fixture
@@ -577,11 +654,13 @@ def test_unread_files_and_subfolders_are_reported(opened, folders, deny):
     finally:
         release()
     assert _items(v)[1:] == ["⚠ 읽지 못한 파일 1개(변경으로 표시): same.xlsx",
-                             "⚠ 열지 못한 폴더 1개(파일 목록에서 제외): Filiale"]
+                             "⚠ 열지 못한 폴더 1개(파일 목록에서 제외): Filiale(B)"]
     entry = next(e for e in v._entries if e.name == "same.xlsx")
-    assert entry.status == "modified" and entry.error == "다른 프로그램에서 사용 중인 파일입니다."
+    assert entry.status == "modified" and entry.error == (
+        "B 파일을 읽지 못해 변경으로 표시합니다. 다른 프로그램에서 사용 중인 파일입니다.")
+    assert list(_states(v)) == ["same.xlsx"], "열지 못한 폴더 안의 파일은 반대쪽에서도 뺀다"
     tips = [t.toolTip(0) for t, _b in v._pairs]
-    assert any(t.endswith("읽지 못해 변경으로 표시합니다. " + entry.error) for t in tips)
+    assert any(t.endswith("\n" + entry.error) for t in tips)
     v._on_refresh()                            # 잠금이 풀렸다
     _settle(v)
     assert _states(v)["same.xlsx"] == "same" and "읽지 못한 파일" not in v.status.currentMessage()
@@ -627,6 +706,16 @@ def test_folder_merge_lists_reasons_in_words(tmp_path):
     finally:
         os.chmod(dst, stat.S_IWRITE)
     assert done == 0 and fails == ["d.xlsx: 읽기 전용 파일입니다.", "new.xlsx: 파일을 찾을 수 없습니다."]
+
+
+def test_folder_merge_names_what_is_in_the_way(tmp_path):
+    src = _book(tmp_path / "s.xlsx", "Köln")
+    (tmp_path / "d.xlsx").mkdir()
+    _write(tmp_path / "sub", b"x")
+    done, fails, _merged = workers.copy_pairs([(src, str(tmp_path / "d.xlsx"), "d.xlsx"),
+                                              (src, str(tmp_path / "sub" / "e.xlsx"), "sub/e.xlsx")])
+    assert done == 0 and fails == ["d.xlsx: 같은 이름의 폴더가 있습니다.",
+                                   "sub/e.xlsx: 폴더를 만들 자리에 같은 이름의 파일이 있습니다."]
 
 
 # ── 5) 명령줄 ────────────────────────────────────────────────────────────────

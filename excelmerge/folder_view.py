@@ -183,6 +183,7 @@ class FolderCompareView(QWidget):
         self._root_b = ""
         self._entries: list = []          # list[FolderEntry]
         self._pairs: list = []            # list[(item_a, item_b)]
+        self._row_of: dict = {}           # self._entries 인덱스 → (item_a, item_b)
         # 병합 준비 {_entry_key: Staged}. 목록 순번으로 기억하면 다시 스캔한 사이 순번이 밀려 다른 파일을
         # 덮어쓴다 — 스캔을 건너 살아야 하는 것은 모두 경로로 기억한다.
         self._staged_files: dict = {}
@@ -198,6 +199,7 @@ class FolderCompareView(QWidget):
         self._merge_worker = None         # 백그라운드 폴더 병합(복사) 워커
         self._scan_token = 0              # 낡은 스캔 결과 방어 토큰
         self._listed_token = 0            # 지금 목록을 만든 스캔
+        self._note_msg = ""               # 값 외 차이를 확인하는 동안 쓴 문구 — 그대로일 때만 다음 문구로 바꾼다
         self._build_ui()
         self.setStyleSheet(APP_QSS)
         find_sc = QShortcut(QKeySequence("Ctrl+F"), self)
@@ -221,7 +223,7 @@ class FolderCompareView(QWidget):
         self.diff_only_btn.setFixedHeight(36)
         self.diff_only_btn.setFont(ui_font(10))
         self.diff_only_btn.setEnabled(False)   # A/B 폴더 모두 등록되면 활성화
-        self.diff_only_btn.setToolTip("변경되었거나 한쪽에만 있는 파일만 표시합니다")
+        self.diff_only_btn.setToolTip("동일한 파일을 숨기고 변경 · 값 외 차이 · 한쪽에만 있는 파일만 표시합니다")
         self.diff_only_btn.toggled.connect(self._on_diff_only_toggled)
         toolbar.addWidget(self.diff_only_btn)
 
@@ -463,16 +465,27 @@ class FolderCompareView(QWidget):
         self._progress(0, 0)
         # 뷰의 자식으로 둔다 — 스캔이 겹치면 _scan_worker 가 새 워커로 바뀌는데, 앞 워커의 참조가 그것뿐이면
         # 스레드가 끝나기 전에 파괴돼 앱이 죽었다. 자식은 finished 의 deleteLater 까지 살아 있다.
+        self._stop_scans()
         w = FolderScanWorker(self._root_a, self._root_b)
         w.setParent(self)
+
+        def current(slot, t=token):
+            return lambda *args: slot(*args) if t == self._scan_token else None
         w.done.connect(lambda es, t=token, cb=after, rt=roots: self._on_scan_done(es, t, cb, rt))
         w.refined.connect(lambda ix, t=token: self._on_scan_refined(ix, t))
-        w.progress.connect(self._on_scan_progress)
-        w.refine_progress.connect(self._on_refine_progress)
+        w.noted.connect(current(self._on_scan_noted))
+        w.progress.connect(current(self._on_scan_progress))
+        w.refine_progress.connect(current(self._on_refine_progress))
+        w.note_progress.connect(current(self._on_note_progress))
         w.error.connect(lambda m, t=token: self._on_scan_error(m, t))
         w.finished.connect(w.deleteLater)
         self._scan_worker = w
         w.start()
+
+    def _stop_scans(self):
+        """도는 스캔을 그만두게 한다 — 두면 버릴 결과를 계속 계산하고, 닫을 때는 끝까지 기다린다."""
+        for w in self.findChildren(FolderScanWorker):
+            w.requestInterruption()
 
     # ── 상태바 ────────────────────────────────────────────────────────────────
 
@@ -493,6 +506,18 @@ class FolderCompareView(QWidget):
         """2단계(내용 비교) 진행 — 목록은 이미 보이므로 상태바만 갱신한다."""
         self._say(f"변경 내용을 확인하는 중... {done:,}/{total:,}")
         self._progress(done, total)
+
+    def _on_note_progress(self, done: int, total: int):
+        """3단계(값 외 차이) 진행 — 값의 판정은 이미 끝나 목록을 쓸 수 있다. 그동안 다른 안내가 떴으면 덮지 않는다."""
+        if done < total:
+            msg = f"값 외 차이를 확인하는 중... {done:,}/{total:,}"
+            self._progress(done, total)
+        else:
+            msg = self._scan_summary_message()
+            self._end_progress()
+        if self.status.currentMessage() == self._note_msg:
+            self._say(msg)
+            self._note_msg = msg
 
     def _on_scan_error(self, msg, token):
         if token != self._scan_token:
@@ -537,8 +562,7 @@ class FolderCompareView(QWidget):
         if files:
             out += f"  | ⚠ 읽지 못한 파일 {len(files)}개(변경으로 표시): {self._names(files)}"
         if folders:
-            names = [os.path.basename(e.filename) for e in folders]
-            out += f"  | ⚠ 열지 못한 폴더 {len(names)}개(파일 목록에서 제외): {self._names(names)}"
+            out += f"  | ⚠ 열지 못한 폴더 {len(folders)}개(파일 목록에서 제외): {self._names(folders)}"
         return out
 
     def _drop_changed_staged(self):
@@ -567,7 +591,7 @@ class FolderCompareView(QWidget):
         return ", ".join(rels[:limit]) + (" …" if len(rels) > limit else "")
 
     def _on_scan_refined(self, indices, token):
-        """2단계 결과 반영 — 바이트만 다르고 값은 같은 항목을 MODIFIED → SAME(값 외 차이가 있으면 VALUES_SAME) 으로 정정.
+        """2단계 결과 반영 — 바이트만 다르고 값은 같은 항목을 MODIFIED → SAME 으로 정정하고, 읽지 못한 파일을 알린다.
 
         정정 방향이 한쪽(좁히는 방향)뿐이라 1단계 목록으로 먼저 작업해도 안전하다.
         정정이 없으면 트리를 다시 만들지 않는다(대형 폴더에서 헛일 방지)."""
@@ -577,17 +601,30 @@ class FolderCompareView(QWidget):
         fixed = 0
         for i in indices or ():
             if 0 <= i < len(self._entries) and self._entries[i].status == MODIFIED:
-                self._entries[i].status = VALUES_SAME if self._entries[i].notes else SAME
+                self._entries[i].status = SAME
                 fixed += 1
         if fixed:
             self._populate_trees()
             self.title_changed.emit()
-        self._say(self._scan_summary_message())
+        self._restyle_keys(_entry_key(e) for e in self._entries if e.error)
+        self._unread_note = self._note_unread(getattr(self._scan_worker, "unread", ()))
+        self._note_msg = self._scan_summary_message()
+        self._say(self._note_msg)
+
+    def _on_scan_noted(self, i: int, notes):
+        """3단계 결과 하나 — 값이 같은 파일에 값 외 차이가 있다. 트리를 다시 만들지 않아 선택과 스크롤이 남는다."""
+        entry = self._entries[i]
+        entry.status, entry.notes = VALUES_SAME, notes
+        self._restyle_entry(i)
+        for item in self._pair_for_entry(i):
+            while item is not None:                    # '변경점만 보기' 로 숨은 행과 그 폴더를 다시 보인다
+                item.setHidden(False)
+                item = item.parent()
 
     def _populate_trees(self):
         self.tree_a.clear()
         self.tree_b.clear()
-        self._pairs = []
+        self._pairs, self._row_of = [], {}
         node_root = _build_node_tree(self._entries)
         self._add_children(
             node_root,
@@ -628,6 +665,7 @@ class FolderCompareView(QWidget):
                 e = self._entries[child.entry_index]
                 ia.setData(0, _ROLE_ENTRY, child.entry_index)
                 ib.setData(0, _ROLE_ENTRY, child.entry_index)
+                self._row_of[child.entry_index] = (ia, ib)
                 self._decorate_file(ia, child.name, e, "a")
                 self._decorate_file(ib, child.name, e, "b")
             else:
@@ -645,7 +683,7 @@ class FolderCompareView(QWidget):
             item.setText(0, name)
             color = DIFF_COLORS["merged"] if merged else FOLDER_STATUS_COLORS[entry.status]
             item.setBackground(0, QBrush(color))
-            more = (f"\n읽지 못해 변경으로 표시합니다. {entry.error}" if entry.error
+            more = (f"\n{entry.error}" if entry.error
                     else f"\n값 외 차이: {' · '.join(entry.notes)}" if entry.notes else "")
             item.setToolTip(0, present + more)
         elif merged:
@@ -872,10 +910,7 @@ class FolderCompareView(QWidget):
     # ── 병합(파일 복사): 우클릭 준비 → '병합 실행' ──────────────────────────────
 
     def _pair_for_entry(self, eidx: int):
-        for ia, ib in self._pairs:
-            if ia.data(0, _ROLE_ENTRY) == eidx:
-                return ia, ib
-        return None
+        return self._row_of.get(eidx)
 
     def _selected_file_eidxs(self, tree) -> list:
         out = []
@@ -1124,8 +1159,9 @@ class FolderCompareView(QWidget):
 
     def shutdown(self):
         """탭/앱 종료 시 실행 중 워커를 안전하게 정리(QThread 파괴 크래시 방지).
-        취소 미지원 — 겹친 스캔까지 모든 스캔/병합이 끝날 때까지 대기한다. 특히 병합은 파일을 쓰는
-        중이므로 중단하지 않고 완주시킨다(저장 워커와 동일 원칙)."""
+        스캔은 겹친 것까지 그만두게 하고 기다린다. 병합은 파일을 쓰는 중이므로 중단하지 않고 완주시킨다
+        (저장 워커와 동일 원칙)."""
+        self._stop_scans()
         for w in self.findChildren(QThread):
             w.blockSignals(True)
             w.wait()

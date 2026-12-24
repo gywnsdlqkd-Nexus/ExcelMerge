@@ -143,6 +143,13 @@ RULES = [   # 이름, A, B, A 자리, B 자리, 행 짝, 열 짝, 같은가
     ("함수 이름의 숫자", "LOG10(B5)", "LOG10(B6)", (4, 2), (5, 2), None, None, True),
     ("표 참조", "SUM(T1[Q5])", "SUM(T1[Q6])", (4, 2), (5, 2), None, None, False),
     ("표 참조의 특수 글자", "SUM(T1[a'[b])+B5", "SUM(T1[a'[b])+B6", (4, 2), (5, 2), None, None, True),
+    ("그대로인 시트를 한 행 아래로", "Fixed!B7*2", "Fixed!B8*2", (6, 2), (7, 2), ROW_ADDED, None, False),
+    ("그대로인 시트의 같은 자리", "Fixed!B7*2", "Fixed!B7*2", (6, 2), (7, 2), ROW_ADDED, None, True),
+    ("바뀐 시트를 한 행 아래로", "Rates!B7*2", "Rates!B8*2", (6, 2), (7, 2), ROW_ADDED, None, True),
+    ("상대 행 전체", "COUNTA(7:7)", "COUNTA(8:8)", (6, 2), (7, 2), ROW_ADDED, None, True),
+    ("상대 행 전체가 다른 행으로", "COUNTA(7:7)", "COUNTA(2:2)", (6, 2), (6, 2), None, None, False),
+    ("좌표를 닮은 시트 이름", "Q1!$B$3*2", "Q2!$B$3*2", (3, 2), (4, 2), ROW_ADDED, None, False),
+    ("배열 수식과 보통 수식", cell_scan.ARRAY + "SUM(A1:A2*2)", "SUM(A1:A2*2)", (3, 2), (3, 2), None, None, False),
     ("외부 통합문서의 번호", "[1]Rates!B5", "[2]Rates!B5", (4, 2), (4, 2), None, None, True),
     ("외부 통합문서의 행", "[1]Fixed!$B$5", "[1]Fixed!$B$9", (4, 2), (4, 2), None, None, True),
     ("행 번호와 같은 상수", "B5*5", "B6*6", (4, 2), (5, 2), None, None, False),
@@ -200,6 +207,27 @@ def test_remembered_answers_do_not_change_results():
                 fa, fb = (rnd.choice(bodies).format(r=n + 1, s=rnd.randrange(1, 14)) for n in (i, j))
                 args = (fa, 0, 0), (fb, 0, 0), (i, 3), (j, 3)
                 assert kept(*args) == _same(rows)(*args), (fa, fb, i, j)
+
+
+def test_filled_down_and_written_out_get_the_same_answer():
+    """공유 수식은 첫 셀의 본문만 있다 — 지름길과 기억한 답이 셀마다 풀어 쓴 식을 하나씩 판정한 것과 같아야 한다."""
+    rnd = random.Random(2401)
+
+    def ref(r):
+        s, lock, n = rnd.choice(["", "", "Fixed!", "Q1!"]), lambda: rnd.choice(["", "", "$"]), max(1, r + rnd.randint(-3, 1))
+        return s + rnd.choice([f"{lock()}B{lock()}{n}", f"C{lock()}2:C{lock()}{n}", f"{lock()}{n}:{lock()}{n + 1}"])
+    for _ in range(40):
+        same, checked = _same(ROW_ADDED), 0
+        pool = [(f"SUM({ref(r + 1)})*{ref(r + 1)}", r) for r in (rnd.randrange(2, 8) for _i in range(5))]
+        for _i in range(40):
+            ra, rb = rnd.choice([p for p in ROW_ADDED if p[0] is not None and p[0] > 1])
+            sides = [(body, at - home, 0) for at, (body, home) in ((ra, rnd.choice(pool)), (rb, rnd.choice(pool)))]
+            plain = [(cell_scan.formula_text((at, 4), f), 0, 0) for at, f in zip((ra, rb), sides)]
+            if not any("#REF" in p[0] or "@" in p[0] for p in plain):
+                checked += 1
+                want = _same(ROW_ADDED)._judge(*plain, (ra, 4), (rb, 4))[0]
+                assert same(*sides, (ra, 4), (rb, 4)) == same(*plain, (ra, 4), (rb, 4)) == want, plain
+        assert checked
 
 
 # ── 셀 찾기 ──────────────────────────────────────────────────────────────────
@@ -264,6 +292,74 @@ def test_reference_into_another_sheet(tmp_path):
     assert set(_pair(tmp_path, {"Main": main_a, "Rates": rates}, {"Main": main_b, "Rates": typed}, "Main")) == {(1, 1)}
     # 한쪽에 없는 시트 — 이름이 다르면 식이 다른 것이고, 양쪽에 없으면 번호만으로는 알 수 없다
     assert _pair(tmp_path, {"Main": main_a}, {"Main": main_b}, "Main") == {}
+
+
+def test_filled_row_references_after_a_row_was_added(tmp_path):
+    """행을 추가하면서 아래로 다시 채워 환율 시트의 자리가 한 행씩 어긋난 표."""
+    rates = [["cur", "rate"]] + [["C%d" % i, 1] for i in range(1, 9)]
+    def book(ids, name):
+        rows = [["id", "net"]] + [[k, F("Rates!B%d" % i, 1)] for i, k in enumerate(ids, 2)]
+        return _book(tmp_path / name, {"Main": rows, "Rates": rates})
+    notes = _compare([book(["p", "q", "s", "t"], "a.xlsx"), book(["p", "q", "r", "s", "t"], "b.xlsx")], "Main")[0]
+    assert [vn.stop_text(notes[p], 1, 1).split("  | ")[1:] for p in sorted(notes)] == [
+        ["A: =Rates!B4", "B: =Rates!B5"], ["A: =Rates!B5", "B: =Rates!B6"]]
+
+
+def test_array_formulas_and_data_tables(tmp_path):
+    def rows(f):
+        return [["id", "v"], [1, f], [2, 3]]
+    plain, array = F("SUM(A2:A3*2)", 6), F("SUM(A2:A3*2)", 6, ' t="array" ref="B2"')
+    notes = _pair(tmp_path, rows(array), rows(plain))
+    assert vn.stop_text(notes[1, 1], 1, 1).endswith("  | A: {=SUM(A2:A3*2)}  | B: =SUM(A2:A3*2)")
+    assert _pair(tmp_path, rows(array), rows(F("SUM(A2:A3*2)", 6, ' ref="B2" t="array"'))) == {}
+    table = lambda at: F("", 6, ' t="dataTable" ref="B2:B3" %s' % at)  # noqa: E731
+    notes = _pair(tmp_path, rows(table('dt2D="1" dtr="1" r1="D1" r2="D2"')), rows(table('r1="D1"')))
+    assert vn.stop_text(notes[1, 1], 1, 1).endswith("  | A: {=TABLE($D$1,$D$2)}  | B: {=TABLE(,$D$1)}")
+    assert _pair(tmp_path, rows(table('dtr="0" r1="D1"')), rows(table('r1="D1"'))) == {}
+
+
+def _linked(path, books, body, value=5):
+    """외부 통합 문서를 참조하는 파일 — books = [1], [2] … 의 대상."""
+    with zipfile.ZipFile(_book(str(path) + ".tmp", {"S": [["id", "v"], [1, F(body, value)]]})) as z:
+        parts = {n: z.read(n).decode() for n in z.namelist()}
+    n = range(1, len(books) + 1)
+    parts["xl/workbook.xml"] = parts["xl/workbook.xml"].replace("</workbook>", "<externalReferences>%s</externalReferences></workbook>"
+                                                                % "".join('<externalReference r:id="x%d"/>' % i for i in n))
+    rel = '<Relationship Id="%s" Type="' + REL + '/%s" Target="%s"%s/>'
+    parts["xl/_rels/workbook.xml.rels"] = parts["xl/_rels/workbook.xml.rels"].replace("</Relationships>", "".join(
+        rel % ("x%d" % i, "externalLink", "externalLinks/externalLink%d.xml" % i, "") for i in n) + "</Relationships>")
+    for i, book in zip(n, books):
+        parts["xl/externalLinks/externalLink%d.xml" % i] = "<externalLink/>"
+        parts["xl/externalLinks/_rels/externalLink%d.xml.rels" % i] = (
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">%s</Relationships>'
+            % (rel % ("rId1", "externalLinkPath", _esc(book), ' TargetMode="External"')))
+    with zipfile.ZipFile(path, "w") as z:
+        for name, data in parts.items():
+            z.writestr(name, data)
+    return str(path)
+
+
+def test_linked_workbooks_are_compared_by_name(tmp_path):
+    """[1] 은 파일마다 다른 문서일 수 있다. 폴더만 다른 것은 같은 문서로 본다."""
+    a = _linked(tmp_path / "a.xlsx", ["Kurse%202025.xlsx", "Tax.xlsx"], "[1]Rates!$B$2*2")
+    def notes(name, books, body):
+        b = _linked(tmp_path / name, books, body)
+        found = _compare([a, b])[0]
+        assert vn.file_differences(a, b) == ((vn.FORMULA,) if found else ())
+        return found
+    assert notes("b.xlsx", ["Tax.xlsx", "file:///D:\\Data\\Kurse 2025.xlsx"], "[2]Rates!$B$2*2") == {}
+    got = notes("c.xlsx", ["Kurse%202026.xlsx", "Tax.xlsx"], "[1]Rates!$B$2*2")
+    assert vn.stop_text(got[1, 1], 1, 1).endswith("  | A: =[Kurse 2025.xlsx]Rates!$B$2*2  | B: =[Kurse 2026.xlsx]Rates!$B$2*2")
+    assert len(notes("d.xlsx", ["Kurse%202025.xlsx", "Tax.xlsx"], "[2]Rates!$B$2*2")) == 1
+    # 연결 정보를 읽을 수 없으면 번호로는 알 수 없다
+    assert _pair(tmp_path, [["id"], [F("[1]Rates!B2", 5)]], [["id"], [F("[2]Rates!B2", 5)]], key_col=-1) == {}
+
+
+def test_result_kind_of_the_same_formula_is_not_reported(tmp_path):
+    """다시 계산하기 전까지 결과의 종류가 다르게 저장되어 있을 뿐이다."""
+    a, b = [["id", "v"], [1, F("A2", 1)]], [["id", "v"], [1, F("A2", "1")]]
+    assert _pair(tmp_path, a, b) == {}
+    assert vn.file_differences(str(tmp_path / "a.xlsx"), str(tmp_path / "b.xlsx")) == ()
 
 
 def test_value_kinds(tmp_path):

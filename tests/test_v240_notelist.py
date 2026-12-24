@@ -2,9 +2,11 @@
 """v240 — 목록에 보이는 값 외 차이: 시트 탭의 색 · 툴팁과 폴더 비교의 '값 외 차이' 상태. 합성 데이터만 쓴다."""
 import os
 import threading
+import time
 import zipfile
 
 import pytest
+from PyQt5.QtCore import QThread
 from PyQt5.QtWidgets import QApplication
 
 from excelmerge import folder_compare as fc
@@ -148,10 +150,11 @@ def test_both_scan_routes_agree(tmp_path, monkeypatch):
     entries = fc.compare_folders(a, b, deep=False)
     assert all(not e.notes for e in entries)
     fixed = fc.refine_modified(entries)
-    got = {e.rel_path: e for e in entries}
     assert sorted(entries[i].rel_path for i in fixed) == ["a_same.xlsx", "b_formula.xlsx", "e.json"]
-    assert got["b_formula.xlsx"].notes == (vn.FORMULA,) and got["e.json"].notes == (vn.KIND,)
-    assert got["a_same.xlsx"].notes == got["c_changed.xlsx"].notes == ()
+    assert all(not e.notes for e in entries) and not fc._pair_notes_cache, "값의 판정이 먼저 끝난다"
+    seen = []
+    got = {entries[i].rel_path: notes for i, notes in fc.pair_differences(entries, fixed, lambda *p: seen.append(p))}
+    assert got == {"b_formula.xlsx": (vn.FORMULA,), "e.json": (vn.KIND,)} and seen == [(0, 3), (1, 3), (2, 3), (3, 3)]
     monkeypatch.setattr(vn, "file_differences", lambda *_a: pytest.fail("이미 확인한 쌍을 다시 읽었다"))
     deep = fc.compare_folders(a, b)
     assert {e.rel_path: e.status for e in deep} == WANT
@@ -161,17 +164,17 @@ def test_both_scan_routes_agree(tmp_path, monkeypatch):
 def test_a_failed_or_stopped_check_is_not_a_difference_and_is_not_remembered(tmp_path, monkeypatch):
     a, b = _folders(tmp_path)
     entries = fc.compare_folders(a, b, deep=False)
-    fc.refine_modified(entries, stop=lambda: True)
-    assert not any(e.notes for e in entries) and not fc._pair_notes_cache
+    assert fc.refine_modified(entries, stop=lambda: True) == [] and not fc._pair_equal_cache
+    fixed = fc.refine_modified(entries)
+    found = lambda **k: [entries[i].rel_path for i, _n in fc.pair_differences(entries, fixed, **k)]  # noqa: E731
+    assert found(stop=lambda: True) == [] and not fc._pair_notes_cache
 
     def broken(*_a):
         raise OSError("disk")
     with monkeypatch.context() as m:
         m.setattr(vn, "file_differences", broken)
-        fc.refine_modified(entries)
-        assert not any(e.notes for e in entries) and not fc._pair_notes_cache
-    fc.refine_modified(entries)
-    assert [e.rel_path for e in entries if e.notes] == ["b_formula.xlsx", "e.json"]
+        assert found() == [] and not fc._pair_notes_cache
+    assert found() == ["b_formula.xlsx", "e.json"]
 
 
 def test_unreadable_pairs_are_not_checked(tmp_path, monkeypatch):
@@ -196,8 +199,7 @@ def _visible(v):
 
 
 def _scanned(v):
-    return lambda: v.status.currentMessage().startswith("폴더 비교 완료") and not any(
-        e.status == fc.MODIFIED and e.rel_path != "c_changed.xlsx" for e in v._entries) and v._entries
+    return lambda: v.status.currentMessage().startswith("폴더 비교 완료") and v._entries and not v.findChildren(QThread)
 
 
 def _open_folders(win, a, b):  # noqa: F811
@@ -259,3 +261,92 @@ def test_folder_merge_makes_the_pair_the_same(win, tmp_path):  # noqa: F811
     item = _row(v, "b_formula.xlsx")[1]
     assert item.background(0).color() == DIFF_COLORS["merged"] and "\n" not in item.toolTip(0)
     assert "값 외 차이 1 · " in v.status.currentMessage()
+
+
+def _slow(monkeypatch, held=lambda _name: True):
+    """값 외 차이의 확인을 붙잡아 둔다 → (풀어 주는 Event, 확인한 파일 이름들, 그만둔 파일 이름들)."""
+    go, real, begun, stopped = threading.Event(), vn.file_differences, [], []
+
+    def check(a, b, stop):
+        name = os.path.basename(a)
+        begun.append(name)
+        while held(name) and not go.wait(0.005):
+            if stop():
+                stopped.append(name)
+                raise vn.Stopped
+        return real(a, b, stop)
+    monkeypatch.setattr(vn, "file_differences", check)
+    return go, begun, stopped
+
+
+def test_equal_values_are_shown_before_the_differences_are_checked(win, tmp_path, monkeypatch):  # noqa: F811
+    go, _begun, _stopped = _slow(monkeypatch, lambda name: name == "e.json")
+    win.open_folder_compare(*_folders(tmp_path))
+    v = win.tabs.currentWidget()
+    states = lambda: {e.rel_path: e.status for e in v._entries}  # noqa: E731
+    assert _wait(lambda: states().get("b_formula.xlsx") == fc.VALUES_SAME)
+    assert states() == dict(WANT, **{"e.json": fc.SAME}), "확인이 남은 파일도 변경으로 보이지 않는다"
+    assert v.status.currentMessage().startswith("값 외 차이를 확인하는 중... ")
+    v.diff_only_btn.setChecked(True)
+    v.tree_a.setCurrentItem(_row(v, "c_changed.xlsx")[0])
+    item = v.tree_a.currentItem()
+    assert _visible(v) == ["b_formula.xlsx", "c_changed.xlsx", "d_new.xlsx"]
+    go.set()
+    assert _wait(_scanned(v)) and states() == WANT
+    assert v.tree_a.currentItem() is item, "목록을 다시 만들지 않는다"
+    assert _visible(v) == ["b_formula.xlsx", "c_changed.xlsx", "d_new.xlsx", "e.json"]
+
+
+def test_messages_shown_meanwhile_stay(win, tmp_path, monkeypatch):  # noqa: F811
+    go, _begun, _stopped = _slow(monkeypatch, lambda name: name == "e.json")
+    win.open_folder_compare(*_folders(tmp_path))
+    v = win.tabs.currentWidget()
+    assert _wait(lambda: v.status.currentMessage().startswith("값 외 차이를 확인하는 중... "))
+    v._say("병합 준비 1개")
+    go.set()
+    assert _wait(lambda: not v.findChildren(QThread)) and v.status.currentMessage() == "병합 준비 1개"
+
+
+def test_closing_and_refreshing_do_not_wait_for_the_check(win, tmp_path, monkeypatch):  # noqa: F811
+    go, begun, stopped = _slow(monkeypatch)
+    win.open_folder_compare(*_folders(tmp_path))
+    v = win.tabs.currentWidget()
+    assert _wait(lambda: begun)
+    v._on_refresh()
+    assert _wait(lambda: stopped and len(begun) == 2), "앞 스캔은 그만두고 새 스캔이 이어받는다"
+    assert begun == stopped * 2
+    t = time.monotonic()
+    win._close_tab(win.tabs.indexOf(v))
+    assert time.monotonic() - t < 2 and len(stopped) == 2 and not go.is_set()
+
+
+def test_progress_of_an_old_scan_is_dropped(win, tmp_path, monkeypatch):  # noqa: F811
+    v = _open_folders(win, *_folders(tmp_path))
+    before = v.status.currentMessage()
+    v._rescan()
+    old = v._scan_worker
+    v._rescan()
+    for signal in (old.progress, old.refine_progress, old.note_progress):
+        signal.emit(1, 98765)
+    old.noted.emit(0, (vn.FORMULA,))
+    assert "98,765" not in v.status.currentMessage() and not v._entries[0].notes
+    assert _wait(_scanned(v)) and v.status.currentMessage() == before
+
+
+def test_unreadable_files_of_another_size_are_reported_and_not_remembered(tmp_path):
+    a, b = _folders(tmp_path)
+    whole = open(os.path.join(b, "b_formula.xlsx"), "rb").read()
+    with open(os.path.join(b, "b_formula.xlsx"), "wb") as f:
+        f.write(whole[:len(whole) // 2])
+    deep, quick = fc.compare_folders(a, b), fc.compare_folders(a, b, deep=False)
+    fc.refine_modified(quick)
+    for entries in (deep, quick):
+        entry = next(e for e in entries if e.rel_path == "b_formula.xlsx")
+        assert entry.status == fc.MODIFIED and entry.error.startswith("B 파일을 읽지 못해 변경으로 표시합니다. ")
+        assert not any(e.error for e in entries if e is not entry)
+    assert len(fc._pair_equal_cache) == 3, "읽지 못한 답은 기억하지 않는다"
+
+
+def test_filter_tooltip_names_what_it_shows(win, tmp_path):  # noqa: F811
+    v = _open_folders(win, *_folders(tmp_path))
+    assert v.diff_only_btn.toolTip() == "동일한 파일을 숨기고 변경 · 값 외 차이 · 한쪽에만 있는 파일만 표시합니다"

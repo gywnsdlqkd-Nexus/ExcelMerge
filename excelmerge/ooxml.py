@@ -11,7 +11,9 @@
 이 차이는 버그가 아니라 설계이므로 통합하지 않는다. 이 모듈은 '찾기'만 하고 폴백/예외는
 호출부가 결정한다.
 """
+import re
 import xml.etree.ElementTree as ET
+from urllib.parse import unquote
 
 MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
@@ -121,6 +123,25 @@ def readable_sheets(z) -> list:
     members.update((n, n) for n in z.namelist())
     paths = [(name, parts.get(rid)) for name, rid in entries]
     return [(name, p and (members.get(p) or members.get(p.lower()))) for name, p in paths]
+
+
+def linked_books(z) -> tuple:
+    """수식의 [1] · [2] 가 가리키는 외부 통합 문서의 파일 이름들 — 번호 순서. 이름을 모르는 연결(DDE 등)은 "" 다."""
+    rids = [next((v for k, v in el.attrib.items() if k.endswith("}id")), None)
+            for el in ET.fromstring(z.read(WORKBOOK_XML)).iter() if el.tag.rpartition("}")[2] == "externalReference"]
+    if not rids:
+        return ()
+    parts = {rel.get("Id"): rel_target_to_path(rel.get("Target", "")) for rel in ET.fromstring(z.read(WORKBOOK_RELS))}
+    out = []
+    for rid in rids:
+        folder, _, name = (parts.get(rid) or "").rpartition("/")
+        try:
+            rels = list(ET.fromstring(z.read(f"{folder}/_rels/{name}.rels")))
+        except KeyError:
+            rels = []
+        rels.sort(key=lambda rel: not rel.get("Type", "").endswith("/externalLinkPath"))     # 다른 위치도 함께 적힐 수 있다
+        out.append(unquote(re.split(r"[/\\]", rels[0].get("Target", ""))[-1]) if rels else "")
+    return tuple(out)
 
 
 def active_sheet_path(z, require_worksheet_type: bool = True) -> str:

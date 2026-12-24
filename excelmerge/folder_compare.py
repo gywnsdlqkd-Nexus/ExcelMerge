@@ -58,7 +58,7 @@ class FolderEntry:
         self.path_a = path_a
         self.path_b = path_b
         self.status = status
-        self.error = ""          # 읽지 못해 비교하지 못한 이유(있으면 status 는 MODIFIED)
+        self.error = ""          # 읽지 못한 파일과 이유(있으면 status 는 MODIFIED)
         self.notes = ()          # 값은 같은데 다른 점의 이름들(value_notes.file_differences)
 
     @property
@@ -98,7 +98,8 @@ def scan_folder(root: str, unread: list = None) -> dict:
 def files_equal(path_a: str, path_b: str, failed: list = None) -> bool:
     """두 파일이 바이트 단위로 동일한지. 크기가 다르면 즉시 False.
     청크 단위 스트리밍 비교로 **첫 불일치에서 즉시 중단**한다(구현: 해시 대신 직접 비교 —
-    다른 파일을 끝까지 읽지 않아 빠름). 오류(권한/삭제 등)는 보수적으로 False(=변경 취급)."""
+    다른 파일을 끝까지 읽지 않아 빠름). 오류(권한/삭제 등)는 보수적으로 False(=변경 취급)이고 failed 에
+    (경로, 예외)로 남긴다."""
     try:
         if os.path.getsize(path_a) != os.path.getsize(path_b):
             return False
@@ -112,19 +113,30 @@ def files_equal(path_a: str, path_b: str, failed: list = None) -> bool:
                     return True
     except OSError as e:
         if failed is not None:
-            failed.append(e)
+            failed.append((path_b if e.filename == path_b else path_a, e))
         return False
 
 
-def content_equal(path_a: str, path_b: str, *, native_scope=None) -> bool:
+def content_equal(path_a: str, path_b: str, *, native_scope=None, failed: list = None) -> bool:
     """지원 형식(xlsx/json/uasset)의 '논리적 내용'이 같은지 — _content_equal_py 와 같은 답.
 
     xlsx/xlsm 쌍은 네이티브 판정(읽기 설계 v2 6장)을 먼저 해 보고, 거절되면 원래 함수
-    (_content_equal_py)가 파이썬 전용 읽기 문맥에서 처음부터 다시 판정한다."""
-    return native_read.content_equal(path_a, path_b, _content_equal_py, native_scope)
+    (_content_equal_py)가 파이썬 전용 읽기 문맥에서 처음부터 다시 판정한다.
+    읽지 못해 거짓이면 failed 에 (경로, 예외)를 남긴다."""
+    failed = [] if failed is None else failed
+    same = native_read.content_equal(path_a, path_b, lambda a, b: _content_equal_py(a, b, failed), native_scope)
+    if not same and not failed:
+        for path in (path_a, path_b):
+            # 열지 못한 통합 문서는 시트 이름 목록이 비어 '시트가 다름' 으로 끝난다
+            if os.path.splitext(path)[1].lower() in EXCEL_EXTS and not list_sheet_names(path):
+                try:
+                    load_values_any(path)
+                except Exception as e:
+                    failed.append((path, e))
+    return same
 
 
-def _content_equal_py(path_a: str, path_b: str) -> bool:
+def _content_equal_py(path_a: str, path_b: str, failed: list = None) -> bool:
     """지원 형식(xlsx/json/uasset)의 '논리적 내용'이 같은지 — 바이트가 다를 때만 쓰는 보정.
     - xlsx 계열: 시트 이름 목록이 같고, 각 시트의 계산값 매트릭스가 모두 같으면 True.
       계산 결과가 저장되지 않은 수식은 값으로 비교할 수 없어 수식 본문까지 같아야 한다.
@@ -133,6 +145,12 @@ def _content_equal_py(path_a: str, path_b: str) -> bool:
     - 글자 파일에 손상된 바이트가 있으면 그 값까지 같아야 True.
     로드 실패/미지원 확장자는 False(=바이트 판정 유지 → modified)."""
     ext = os.path.splitext(path_a)[1].lower()
+    reading = path_a
+
+    def load(path, *args):
+        nonlocal reading
+        reading = path
+        return load_values_any(path, *args)
     try:
         if ext in EXCEL_EXTS:
             sheets_a = list_sheet_names(path_a)
@@ -140,17 +158,19 @@ def _content_equal_py(path_a: str, path_b: str) -> bool:
             if sheets_a != sheets_b:
                 return False
             for sh in (sheets_a or [None]):   # 시트명 취득 실패 시 첫 시트만
-                if (load_values_any(path_a, None, sh) != load_values_any(path_b, None, sh)
+                if (load(path_a, None, sh) != load(path_b, None, sh)
                         or not same_uncached_formulas(path_a, path_b, sh)):
                     return False
             return True
         if ext in (".json", ".uasset", ".csv", ".tsv"):
-            a, b = load_values_any(path_a), load_values_any(path_b)
+            a, b = load(path_a), load(path_b)
             a, b = align_tables((path_a, path_b), (a, b))
             if any(getattr(a, k, None) != getattr(b, k, None) for k in ("section", "delim")):
                 return False                 # 표 항목이나 구분자가 다르면 셀이 같아도 다른 파일이다
             return a == b and text_damage(path_a) == text_damage(path_b)
-    except Exception:
+    except Exception as e:
+        if failed is not None:
+            failed.append((reading, e))
         return False
     return False
 
@@ -177,29 +197,62 @@ def _pair_notes(path_a: str, path_b: str, stop=lambda: False) -> tuple:
     key = _cache_key(path_a, path_b)
     if key in _pair_notes_cache:
         return _pair_notes_cache[key]
+    while not _one_pair.acquire(timeout=0.1):
+        if stop():
+            return ()
     try:
-        with _one_pair:
-            notes = value_notes.file_differences(path_a, path_b, value_notes.taking_turns(stop))
+        if key in _pair_notes_cache:                 # 기다리는 동안 다른 스캔이 같은 쌍을 확인했다
+            return _pair_notes_cache[key]
+        notes = value_notes.file_differences(path_a, path_b, value_notes.taking_turns(stop))
         return _cache_put(key, notes, _pair_notes_cache)
     except value_notes.Stopped:
         return ()
     except Exception:
         log.warning("값 외 차이를 확인하지 못했습니다: %s", path_a, exc_info=True)
         return ()
+    finally:
+        _one_pair.release()
 
 
-def _pair_same(path_a: str, path_b: str, *, native_scope=None) -> bool:
-    """파일쌍이 (논리적으로) 동일한지 — (경로,mtime,size) 캐시 경유.
+def _pair_same(path_a: str, path_b: str, *, native_scope=None) -> tuple:
+    """(파일쌍이 논리적으로 동일한가, 읽지 못한 이유) — (경로,mtime,size) 캐시 경유.
     바이트가 같으면 SAME, 다르면 내용 비교로 재확인(재저장 오탐 보정). stat 실패 시 캐시 우회."""
     key = _cache_key(path_a, path_b)
-    if key is not None:
-        cached = _pair_equal_cache.get(key)
-        if cached is not None:
-            return cached
-    if files_equal(path_a, path_b):
+    if key is not None and _pair_equal_cache.get(key) is not None:
+        return _pair_equal_cache[key], ""
+    failed: list = []
+    if files_equal(path_a, path_b, failed):
         _cache_put(key, (), _pair_notes_cache)       # 바이트까지 같으면 값 외 차이도 없다
-        return _cache_put(key, True)
-    return _cache_put(key, content_equal(path_a, path_b, native_scope=native_scope))
+        return _cache_put(key, True), ""
+    if failed:
+        return False, _unread(path_a, *failed[0])
+    return _same_content(path_a, path_b, native_scope)
+
+
+def _same_content(path_a: str, path_b: str, native_scope) -> tuple:
+    """바이트가 다른 쌍의 (값이 같은가, 읽지 못한 이유) — _pair_same 과 같은 캐시. 읽지 못한 답은 기억하지 않는다."""
+    key = _cache_key(path_a, path_b)
+    if key is not None and _pair_equal_cache.get(key) is not None:
+        return _pair_equal_cache[key], ""
+    failed: list = []
+    try:
+        same = content_equal(path_a, path_b, native_scope=native_scope, failed=failed)
+    except native.NativeRequiredError:
+        raise                          # 모드 1 · strict 의 실패는 False 로 바꾸지 않는다
+    except Exception as e:
+        log.warning("내용을 비교하지 못했습니다: %s", path_a, exc_info=True)
+        same, failed = False, [("", e)]
+    error = _unread(path_a, *failed[0]) if failed and not same else ""
+    return (False, error) if error else (_cache_put(key, same), "")
+
+
+def _unread(path_a: str, path: str, exc) -> str:
+    """읽지 못한 파일과 이유를 담은 문장. 이유를 모르면 "" — 표가 아닌 uasset 처럼 값으로 비교할 수 없는 파일도 있다."""
+    cause, todo = file_errors.read_reason(exc, path)
+    if not cause and not todo and isinstance(exc, OSError):
+        cause = str(exc)
+    side = "A" if path == path_a else "B"
+    return f"{side} 파일을 읽지 못해 변경으로 표시합니다. {cause or todo}" if cause or todo else ""
 
 
 def compare_folders(root_a: str, root_b: str, progress=None, deep: bool = True, *,
@@ -228,8 +281,16 @@ def compare_folders(root_a: str, root_b: str, progress=None, deep: bool = True, 
 
 
 def _compare_folders(root_a, root_b, progress, deep, native_scope, unread=None):
-    a_map = scan_folder(root_a, unread)
-    b_map = scan_folder(root_b, unread)
+    a_map, b_map = scan_folder(root_a, denied_a := []), scan_folder(root_b, denied_b := [])
+    # 한쪽에서 열지 못한 폴더 아래는 양쪽에서 모두 뺀다 — 두면 반대쪽 파일이 '한쪽에만 있음' 이 된다
+    for side, root, denied in (("A", root_a, denied_a), ("B", root_b, denied_b)):
+        for exc in denied:
+            rel = os.path.relpath(exc.filename, os.path.abspath(root)).replace(os.sep, "/")
+            if unread is not None:
+                unread.append(f"{rel}({side})")
+            for files in (a_map, b_map):
+                for key in [k for k in files if rel == "." or k.startswith(rel.lower() + "/")]:
+                    del files[key]
 
     keys = sorted(set(a_map) | set(b_map))
     matched = [k for k in keys if k in a_map and k in b_map]
@@ -237,11 +298,12 @@ def _compare_folders(root_a, root_b, progress, deep, native_scope, unread=None):
     def _classify(key):
         pa, pb = a_map[key][1], b_map[key][1]
         # deep=False: 바이트 비교까지만(빠름). 재저장 오탐 보정은 refine_modified 가 뒤에서 한다.
-        failed: list = []
-        same = _pair_same(pa, pb, native_scope=native_scope) if deep else files_equal(pa, pb, failed)
-        if failed:
-            bad = next((p for p in (pa, pb) if p == failed[0].filename), "")
-            errors[key] = file_errors.read_reason(failed[0], bad)[0] or str(failed[0])
+        if deep:
+            same, errors[key] = _pair_same(pa, pb, native_scope=native_scope)
+        else:
+            failed: list = []
+            same = files_equal(pa, pb, failed)
+            errors[key] = _unread(pa, *failed[0]) if failed else ""
         if same and deep:
             notes[key] = _pair_notes(pa, pb)
         return key, MODIFIED if not same else VALUES_SAME if notes.get(key) else SAME
@@ -277,8 +339,8 @@ def _compare_folders(root_a, root_b, progress, deep, native_scope, unread=None):
 def refine_modified(entries: list, progress=None, *, native_scope=None, stop=lambda: False) -> list:
     """1차(바이트) 판정에서 MODIFIED 로 남은 쌍을 내용 비교로 재확인한다.
 
-    반환: **실제로는 값이 같아 SAME 이나 VALUES_SAME 으로 정정해야 할** entries 인덱스 리스트. 값 외 차이가 있으면
-    그 entry.notes 를 채워 둔다(그것이 VALUES_SAME 이다). stop() 이 참이면 값 외 차이는 더 확인하지 않는다.
+    반환: **실제로는 값이 같아 SAME 으로 정정해야 할** entries 인덱스 리스트. 그 쌍들의 값 외 차이는 오래 걸려
+    pair_differences 가 이어서 확인한다. 읽지 못한 쌍은 entry.error 에 이유를 남긴다. stop() 이 참이면 남은 쌍은 보지 않는다.
     정정 방향이 MODIFIED→SAME 뿐이라(넓게 잡은 것을 좁히는 방향) 정정 전 목록으로
     작업해도 위험하지 않다 — 같은 파일을 병합해도 내용이 같아 무해하다.
 
@@ -290,36 +352,34 @@ def refine_modified(entries: list, progress=None, *, native_scope=None, stop=lam
 
     def _check(item):
         i, pa, pb = item
-        same = _same(pa, pb)
-        return i, same, _pair_notes(pa, pb, stop) if same else ()
-
-    def _same(pa, pb):
-        key = _cache_key(pa, pb)
-        if key is not None:
-            cached = _pair_equal_cache.get(key)
-            if cached is not None:
-                return cached
-        try:
-            # 바이트는 이미 다름이 확정 → 내용만 보면 된다
-            same = content_equal(pa, pb, native_scope=native_scope)
-        except native.NativeRequiredError:
-            raise                          # 모드 1 · strict 의 실패는 False 로 바꾸지 않는다
-        except Exception:
-            same = False
-        return _cache_put(key, same)
+        # 바이트는 이미 다름이 확정 → 내용만 보면 된다
+        return i, *((False, "") if stop() else _same_content(pa, pb, native_scope))
 
     fixed = []
     total = len(targets)
     done = 0
     with ThreadPoolExecutor(max_workers=_CMP_WORKERS) as ex:
-        for i, same, notes in ex.map(_check, targets):
+        for i, same, error in ex.map(_check, targets):
             if same:
-                entries[i].notes = notes
                 fixed.append(i)
+            elif error:
+                entries[i].error = error
             done += 1
             if progress is not None:
                 progress(done, total)
     return fixed
+
+
+def pair_differences(entries: list, indices: list, progress=lambda _done, _total: None, stop=lambda: False):
+    """값이 같은 쌍들(refine_modified 의 반환)의 값 외 차이를 (인덱스, 이름들)로 하나씩 낸다. 다른 점이 없으면 내지 않는다."""
+    for n, i in enumerate(indices):
+        if stop():
+            return
+        progress(n, len(indices))
+        notes = _pair_notes(entries[i].path_a, entries[i].path_b, stop)
+        if notes:
+            yield i, notes
+    progress(len(indices), len(indices))
 
 
 def summarize(entries: list) -> dict:

@@ -6,7 +6,8 @@ import time
 
 import pytest
 from PyQt5.QtCore import Qt
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtGui import QFontDatabase
+from PyQt5.QtWidgets import QApplication, QLabel
 
 from excelmerge import value_notes as vn
 from excelmerge.constants import DIR_A2B
@@ -333,3 +334,27 @@ def test_macros_saved_again_are_the_same(win, tmp_path):  # noqa: F811
 def test_macros_in_three_files(win, tmp_path):  # noqa: F811
     v = win.open_merge3(*_macro_books(tmp_path, CODE.replace("Fertig", "Bereit"), CODE, CODE))
     assert _wait(_ready(v)) and "값 외 차이: 매크로(왼쪽)" in _parts(v)
+
+
+@pytest.fixture
+def screen_fonts():
+    """화면 없이 도는 Qt 에는 글꼴이 없어 글자 폭이 실제와 다르다."""
+    ids = [QFontDatabase.addApplicationFont("C:/Windows/Fonts/" + n) for n in ("malgun.ttf", "malgunbd.ttf", "seguiemj.ttf")]
+    if -1 in ids:
+        pytest.skip("맑은 고딕이 없다")
+    yield
+    for i in ids:
+        QFontDatabase.removeApplicationFont(i)
+
+
+def test_windows_fit_a_1280_wide_screen(screen_fonts, win, tmp_path):  # noqa: F811
+    """범례가 늘어도 논리 폭 1280 화면에 창이 들어간다."""
+    _open2(win, tmp_path, _rooms(), _mixed((3,)))
+    assert win.minimumSizeHint().width() <= 1280
+    v = _open3(win, tmp_path, _rooms(), _rooms(), _mixed((3,)))
+    assert win.minimumSizeHint().width() <= 1280
+    win.resize(1280, 700)
+    QApplication.processEvents()
+    bar = [w for w in v.findChildren(QLabel) if w.text() in ("값 외 차이", "충돌") and w.isVisible()]
+    assert win.width() == 1280 and bar
+    assert all(w.width() >= w.sizeHint().width() for w in bar), "범례의 글자가 잘리지 않는다"

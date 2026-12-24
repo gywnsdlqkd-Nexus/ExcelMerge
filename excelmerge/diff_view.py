@@ -43,7 +43,7 @@ from . import merge_notes
 from .constants import STATUS_SAME, DIR_A2B, DIR_B2A, ErrorText
 from .change_nav import ChangeNav
 from .file_replace import file_stat as _file_stat
-from .compare_toolbar import build_find_box, add_legend, make_find_matcher
+from .compare_toolbar import DIFF_ONLY_TIP, build_find_box, add_legend, make_find_matcher
 from .widgets import (
     ExcelTableView, MinimapScrollBar, SheetTabBar, FreezeController,
 )
@@ -340,7 +340,7 @@ class DiffView(QWidget, ChangeNav):
         self.diff_only_btn.setCheckable(True)
         self.diff_only_btn.setObjectName("toggle_btn")
         self.diff_only_btn.setEnabled(False)
-        self.diff_only_btn.setToolTip("변경된 행만 표시 / 전체 표시 전환 (Ctrl+D)")
+        self.diff_only_btn.setToolTip(DIFF_ONLY_TIP)
         # 툴바 버튼은 키보드 포커스를 가져가지 않는다 — 한 번 누르면 포커스가 버튼에
         # 눌러앉아 PageUp/PageDown·방향키가 표에 닿지 않는다(보고된 버그). 같은 동작이
         # 단축키(Ctrl+D·F5·Alt+↑↓)로도 있으므로 Tab 도달성을 잃어도 손해가 없다.
@@ -1025,6 +1025,7 @@ class DiffView(QWidget, ChangeNav):
         self._staged.clear()         # 〃
         self._undo_stack.clear()     # 새 비교 — 옛 좌표 항목은 무효
         self._diff_matrix = []
+        self._raw_data = {"a": [], "b": []}      # 읽는 동안 키를 바꿔도 앞 시트의 원본으로 비교하지 않게
         self._row_masks = []
         self._diff_row_meta = []   # 미리보기 잠금 해제
         self._diff_col_meta = None
@@ -2703,7 +2704,10 @@ class DiffView(QWidget, ChangeNav):
             self._set_sheet_check("failed")      # 첫 비교가 끝나야 시작하는 판정 — 아직 돌지 않았다
         self.status.end_progress(owner=self._save_owner if saving else self._read_owner)
         if not self._diff_matrix and not saving:
+            compared = self._compared_paths, self._compared_stats
             self._reset_compare_state()
+            # 다른 시트에 둔 병합 준비를 저장할 때 경로를 대조하고, 저장한 뒤 다시 비교하는 데 쓴다
+            self._compared_paths, self._compared_stats = compared
         self._set_buttons_enabled(True)
         line = getattr(msg, "line", "")
         self.status.showMessage(line or f"오류: {msg}")

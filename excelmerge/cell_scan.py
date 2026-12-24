@@ -22,10 +22,14 @@ _IS_STR = re.compile(rb"""\st\s*=\s*["']str["']""")
 _SHARED = re.compile(rb"""\st\s*=\s*["']shared["']""")
 _SI = re.compile(rb"""\ssi\s*=\s*["'](\d+)["']""")
 _ARRAY = re.compile(rb"""\st\s*=\s*["'](?:array|dataTable)["']""")
+_INPUT = re.compile(rb"""\s(r1|r2|dt2D|dtr)\s*=\s*["'](\w+)["']""")
 _SPAN = re.compile(rb"""\sref\s*=\s*["']([A-Za-z]{1,3})(\d+):([A-Za-z]{1,3})(\d+)["']""")
 _V = re.compile(rb"<(?:[A-Za-z_][\w.-]*:)?v(?:\s[^<>]*)?>([^<]*)<")
 _ESCAPED = re.compile(r"_x00([0-9A-Fa-f]{2})_")
 _SHEET_DATA = re.compile(rb"<((?:[A-Za-z_][\w.-]*:)?)sheetData[\s>/]")
+
+
+ARRAY = "\x02"                    # formulas_and_texts 의 본문 앞에 붙는 표지 — 여러 값을 함께 계산하는 배열 수식 · 데이터 표
 
 
 class _Irregular(Exception):
@@ -225,7 +229,7 @@ def _cell_res(p: bytes) -> tuple:
 def formulas_and_texts(data: bytes, step=lambda _n: None) -> tuple:
     """시트의 모든 수식과 글자 칸 → ({(행, 열): (본문, 행 차이, 열 차이)}, {행: 글자 칸이 있는 열들의 비트}).
 
-    수식의 모양은 uncached_formulas 와 같다. 512KB 마다 step(지금까지 찾은 수식 수)를 부른다 — 예외를 던지면 거기서
+    수식의 모양은 uncached_formulas 와 같고, 배열 수식과 데이터 표의 본문은 ARRAY 로 시작한다. 512KB 마다 step(지금까지 찾은 수식 수)를 부른다 — 예외를 던지면 거기서
     멈춘다."""
     head = _SHEET_DATA.search(data)
     end = data.rfind(b"</" + head.group(1) + b"sheetData") if head is not None else -1
@@ -239,7 +243,19 @@ def formulas_and_texts(data: bytes, step=lambda _n: None) -> tuple:
         for r, c, el in _cells(data):
             if el.get("t") in ("s", "str", "inlineStr"):
                 texts[r] = texts.get(r, 0) | 1 << c
-        return _formulas(data, lambda _el: True), texts
+        return _formulas(data, lambda _el: True, arrays=True), texts
+
+
+def _array_body(attrs: bytes, body: bytes) -> str:
+    """배열 수식의 본문. 데이터 표는 본문이 없어 Excel 이 보여 주는 TABLE(행 입력 셀, 열 입력 셀) 로 적는다."""
+    if b"dataTable" not in attrs:
+        return ARRAY + _text(body or b"")
+    at = dict(_INPUT.findall(attrs))
+    r1, r2 = (re.sub(r"([A-Za-z]+)(\d+)", r"$\1$\2", at.get(k, b"").decode()) for k in (b"r1", b"r2"))
+    on = (b"1", b"true")
+    if at.get(b"dt2D") not in on:
+        r1, r2 = (r1, "") if at.get(b"dtr") in on else ("", r1)
+    return f"{ARRAY}TABLE({r1},{r2})"
 
 
 def _scan_cells(data, p, pos, end, step) -> tuple:
@@ -257,6 +273,9 @@ def _scan_cells(data, p, pos, end, step) -> tuple:
         if data.find(f_tag, pos, stop) >= 0:
             for letters, r, attrs, body in f_cell.findall(data, pos, stop):
                 at = (int(r) - 1, _col(letters))
+                if attrs and _ARRAY.search(attrs):
+                    formulas[at] = (_array_body(attrs, body), 0, 0)
+                    continue
                 if _SHARED.search(attrs):
                     si = _SI.search(attrs)
                     if si is None:
@@ -334,13 +353,16 @@ def _cells(data):
             del row.getparent()[0]
 
 
-def _formulas(data, keep, wanted=None) -> dict:
+def _formulas(data, keep, wanted=None, arrays=False) -> dict:
     out, masters, followers = {}, {}, {}
     for r, c, el in _cells(data):
         f = next((ch for ch in el if _local(ch) == "f"), None)
         if f is None:
             continue
         body, si = f.text or "", f.get("si") if f.get("t") == "shared" else None
+        if arrays and f.get("t") in ("array", "dataTable"):
+            attrs = "".join(f' {k}="{v}"' for k, v in f.attrib.items()).encode()
+            body = _array_body(attrs, html.escape(body).encode())
         if body and si is not None:
             masters[si] = (body, r, c)
         if (wanted is not None and (r, c) not in wanted) or not keep(el):
