@@ -300,7 +300,7 @@ def _waiting(win, tmp_path):
                         _book(tmp_path / "r.xlsx", right, f), res)
     assert _wait(lambda: v._staged)
     v._save()
-    assert v._save_waiting is not None and v.status._bar.isVisible()
+    assert v._save_waiting is not None and win.status._bar.isVisible()
     return v, res
 
 
@@ -390,7 +390,7 @@ def test_the_notes_of_a_three_file_sheet_come_back_with_it(win, tmp_path):
     base = _book(tmp_path / "m.xlsx", {"Orders": titled, "Twice": twice})
     v = win.open_merge3(_book(tmp_path / "l.xlsx", {"Orders": lt, "Twice": lw}), base, base, "")
     assert _wait(lambda: "머리글: 4행(자동)" in _msg(v) and v._sheet_check != "busy")
-    notes = lambda: _msg(v).split("  | ")[1:]
+    notes = lambda: _msg(v).split("  | ")[2:]        # 요약 · 충돌 뒤의 안내
 
     def stage():                                             # 준비가 있는 시트는 비교를 다시 하지 않고 되돌린다
         _key(v, "Alt+Down")

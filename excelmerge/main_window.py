@@ -3,7 +3,7 @@
 여러 개의 "파일 비교"(DiffView)와 "폴더 비교"(FolderCompareView) 탭을 담는다.
 실제 비교/병합 UI·로직은 각 탭 위젯에 있고, MainWindow는 다음만 담당한다:
  - 상단 탭 스트립(QTabWidget, 닫기 버튼) + 우상단 "＋파일 / ＋폴더" 코너 버튼
- - 모든 탭이 공유하는 하단 상태바(활성 탭이 갱신)
+ - 하단 상태바 — 탭마다 자기 문구와 진행률(TabStatus)을 두고 앞에 있는 탭의 것을 그린다
  - 탭 열기(중복 방지)/닫기, 창 제목 갱신
  - 커맨드라인(-s/-d) 진입 — 파일이면 파일 비교 탭, 폴더면 폴더 비교 탭
  - 3파일 비교(Diff3View) 탭 — '＋ 3파일 비교' 버튼, 커맨드라인 -b(기준)·-r(결과)
@@ -29,7 +29,7 @@ from . import __version__
 from . import confirm
 from .diff_view import DiffView
 from .logutil import log
-from .statusbar import StatusBar
+from .statusbar import StatusBar, TabStatus
 from .theme import APP_QSS, load_app_icon, ui_font
 
 
@@ -43,7 +43,7 @@ class MainWindow(QMainWindow):
         self.resize(1400, 800)
         self.setStyleSheet(APP_QSS)
 
-        # ── 공유 상태바 — 모든 탭이 이 인스턴스에 메시지를 쓴다(우측 진행률 바 내장) ──
+        # ── 상태바 — 앞에 있는 탭의 문구와 막대를 그린다(우측 진행률 바 내장) ──
         self.status = StatusBar()
         self.setStatusBar(self.status)
 
@@ -55,7 +55,7 @@ class MainWindow(QMainWindow):
         self.tabs.setMovable(True)
         self.tabs.setDocumentMode(True)
         self.setCentralWidget(self.tabs)
-        # 탭을 앞에 놓을 때 — 그 탭이 미뤄 둔 다시 비교·안내를 한다(보이지 않는 탭이 공유 상태바를 덮지 않게)
+        # 탭을 앞에 놓을 때 — 상태바를 그 탭의 것으로 바꾸고, 그 탭이 미뤄 둔 다시 비교·안내를 한다
         self.tabs.currentChanged.connect(self._on_tab_changed)
         # 다른 프로그램(P4V)에서 체크아웃하고 돌아오면 '읽기 전용' 표시를 맞춘다
         QApplication.instance().applicationStateChanged.connect(self._on_app_state)
@@ -291,7 +291,7 @@ class MainWindow(QMainWindow):
                 self._update_tab_title(cur)
                 return cur
 
-        view = DiffView(self.status)
+        view = DiffView(TabStatus(self.status))
         self._wire_diff_view(view)
         self._add_tab(view, view.tab_title())
         if path_a or path_b:
@@ -309,7 +309,7 @@ class MainWindow(QMainWindow):
         if existing is not None:
             self.tabs.setCurrentWidget(existing)
             return existing
-        view = Diff3View(self.status)
+        view = Diff3View(TabStatus(self.status))
         for p in view.panels.values():
             p.file_loaded.connect(lambda _p, v=view: self._update_tab_title(v))
         cur = self.tabs.currentWidget()
@@ -349,7 +349,7 @@ class MainWindow(QMainWindow):
         idx = self.tabs.indexOf(view)
         if idx < 0:
             return
-        fv = FolderCompareView(self.status)
+        fv = FolderCompareView(TabStatus(self.status))
         fv.open_file_pair.connect(lambda a, b, _t: self.open_file_compare(a, b, record=False))
         fv.title_changed.connect(lambda v=fv: self._update_tab_title(v))
         fv.files_written.connect(self._on_files_written)
@@ -373,7 +373,7 @@ class MainWindow(QMainWindow):
             self.tabs.setCurrentWidget(existing)
             return existing
 
-        view = FolderCompareView(self.status)
+        view = FolderCompareView(TabStatus(self.status))
         # 폴더 뷰에서 파일 더블클릭 → 파일 비교 탭 열기(중복 시 재사용).
         view.open_file_pair.connect(
             lambda a, b, _title: self.open_file_compare(a, b, record=False))
@@ -389,6 +389,7 @@ class MainWindow(QMainWindow):
 
     def _on_tab_changed(self, _index: int):
         w = self.tabs.currentWidget()
+        self.status.show_tab(getattr(w, "status", None))
         if w is not None and hasattr(w, "on_tab_shown"):
             w.on_tab_shown()
         self._refresh_read_only()
@@ -550,10 +551,13 @@ class MainWindow(QMainWindow):
                                    title="업데이트 설치" if update else "창 닫기" if window else "탭 닫기")
 
     def _update_tab_title(self, view: QWidget):
-        # 탭 스트립의 라벨만 갱신 (타이틀바는 'ExcelMerge v<버전>'으로 고정).
+        # 탭 스트립의 라벨과 툴팁만 갱신 (타이틀바는 'ExcelMerge v<버전>'으로 고정).
         idx = self.tabs.indexOf(view)
         if idx < 0:
             return
         title = view.tab_title() if hasattr(view, "tab_title") else "탭"
-        self.tabs.setTabText(idx, title)
+        self.tabs.setTabText(idx, title.replace("&", "&&"))      # 하나면 단축키 표시로 읽혀 사라진다
+        # 이름이 같은 파일을 비교한 탭은 전체 경로로 구분한다
+        paths = view.tab_paths() if hasattr(view, "tab_paths") else ()
+        self.tabs.setTabToolTip(idx, "\n".join(f"{name}: {os.path.abspath(p)}" for name, p in paths if p))
         self._apply_tab_icon(view)

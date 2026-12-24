@@ -408,7 +408,7 @@ def test_a_repeated_key_row_is_merged_into_its_own_row(win, tmp_path):
     a, b = _xlsx(tmp_path / "a.xlsx", SALES), _xlsx(tmp_path / "b.xlsx", _edit(SALES, c2_3="200", c5_3="208"))
     view = _open(win, a, b)
     msg = view.status.currentMessage()
-    assert "변경된 셀: 2개" in msg and "6개는 내용 기준으로 비교함" in msg, msg
+    assert "수정된 셀 2개" in msg and "6개는 내용 기준으로 비교함" in msg, msg
     _stage(view, {(2, 3)}, DIR_A2B)
     _stage(view, {(5, 3)}, DIR_B2A)
     _save(view, "b")
@@ -451,7 +451,7 @@ def test_a_copied_blank_key_row_is_the_same_row_afterwards(win, tmp_path):
     _stage(view, {(_at(view, a_row=2), 1)}, DIR_A2B)
     _save(view, "b")
     assert _rows(b) == [["ID", "Note"], ["1", "a"], ["2", "b"], ["3", "c"], ["", "memo x"]]
-    assert "변경된 셀: 0개" in view.status.currentMessage(), view.status.currentMessage()
+    assert "변경된 셀 없음" in view.status.currentMessage(), view.status.currentMessage()
 
 
 def test_decisions_on_another_sheet_come_back_to_the_same_rows(win, tmp_path):
@@ -485,7 +485,7 @@ def test_undo_and_the_changes_only_filter_see_repeated_key_rows(win, tmp_path):
 def test_case_variant_records_are_found_again_after_a_save(win, tmp_path):
     a, b = _xlsx(tmp_path / "a.xlsx", CRM), _xlsx(tmp_path / "b.xlsx", _edit(CRM, c1_2="111", c2_2="999", c3_0="item.foo"))
     view = _open(win, a, b)
-    assert "변경된 셀: 3개" in view.status.currentMessage() and "⚠" not in view.status.currentMessage()
+    assert "수정된 셀 3개" in view.status.currentMessage() and "⚠" not in view.status.currentMessage()
     _stage(view, {(1, 2)}, DIR_A2B)
     _stage(view, {(2, 2), (3, 0)}, DIR_B2A)
     _save(view, "b")

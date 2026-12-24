@@ -1,9 +1,11 @@
-"""공유 상태바 — 텍스트 메시지 + 우측 진행률 바.
+"""상태바 — 텍스트 메시지 + 우측 진행률 바.
 
-기존에는 긴 작업(로딩·비교·저장·폴더 스캔/병합)이 `showMessage` 텍스트로만 표시됐다.
-`QStatusBar` 를 이 클래스로 교체하면 탭들은 기존 `self.status.showMessage(...)` 를 그대로
-쓰면서, 추가로 다음 API 로 진행률 바를 제어할 수 있다:
+창의 상태바(StatusBar)는 하나고, 탭은 저마다 TabStatus 를 받아 쓴다. TabStatus 는 그 탭의 문구와
+막대를 기억하다가 앞에 있을 때만 창의 상태바에 그린다 — 뒤 탭의 읽기 · 비교 · 저장이 앞 탭의 문구를
+덮지 않고, 탭을 바꾸면 그 탭의 마지막 문구가 나온다. 창 전체의 안내(업데이트)는 StatusBar 에 바로 쓴다.
+둘 다 같은 API 를 쓴다:
 
+    status.showMessage(message)
     status.set_progress(done, total)   # total>0 확정, total<=0 바쁨(불확정)
     status.begin_busy()                # 불확정 진행 시작
     status.end_progress()              # 바 숨김
@@ -15,7 +17,57 @@
 """
 import html
 
+from PyQt5.QtCore import QObject, pyqtSignal
 from PyQt5.QtWidgets import QStatusBar, QProgressBar
+
+
+class TabStatus(QObject):
+    """탭 하나의 상태바. 작업 소유자(owner) 규칙은 StatusBar 와 같다."""
+    messageChanged = pyqtSignal(str)
+
+    def __init__(self, bar):
+        super().__init__()
+        self._window_bar = bar
+        self._text = ""
+        self.progress = None             # (done, total). 막대가 없으면 None
+        self._message_owner = self._bar_owner = None
+
+    def _front(self) -> bool:
+        return self._window_bar.front is self
+
+    def currentMessage(self) -> str:
+        return self._text
+
+    def showMessage(self, message, *, owner=None):
+        self._message_owner = owner
+        changed, self._text = message != self._text, message
+        if self._front():
+            self._window_bar.showMessage(message)
+        if changed:
+            self.messageChanged.emit(message)
+
+    def clearMessage(self):
+        self.showMessage("")
+
+    def discard_progress(self, owner):
+        self.end_progress(owner=owner)
+        if self._message_owner is owner:
+            self.clearMessage()
+
+    def set_progress(self, done, total, *, owner=None):
+        self._bar_owner, self.progress = owner, (done, total)
+        if self._front():
+            self._window_bar.set_progress(done, total)
+
+    def begin_busy(self, *, owner=None):
+        self.set_progress(0, 0, owner=owner)
+
+    def end_progress(self, *, owner=None):
+        if self._bar_owner is not owner:
+            return
+        self._bar_owner = self.progress = None
+        if self._front():
+            self._window_bar.end_progress()
 
 
 class StatusBar(QStatusBar):
@@ -28,9 +80,24 @@ class StatusBar(QStatusBar):
         self._bar.hide()
         self.addPermanentWidget(self._bar)
         self._message_owner = self._bar_owner = None
-        self.messageChanged.connect(self._sync_tooltip)
+        self.front = None                # 앞에 있는 탭의 TabStatus
+        self.messageChanged.connect(self._on_message_changed)
 
-    def _sync_tooltip(self, message: str):
+    def show_tab(self, tab):
+        """앞 탭이 바뀌었다 — 그 탭의 문구와 막대로 바꾼다."""
+        if tab is self.front:
+            return
+        self.front = tab
+        self.showMessage(tab.currentMessage() if tab else "")
+        if tab and tab.progress:
+            self.set_progress(*tab.progress)
+        else:
+            self.end_progress()
+
+    def _on_message_changed(self, message: str):
+        if not message and self.front and self.front.currentMessage():
+            self.showMessage(self.front.currentMessage())     # 창 전체의 안내가 지워졌다 — 탭의 문구를 되살린다
+            return
         lines = [html.escape(p.strip()) for p in message.split("  | ") if p.strip()]
         self.setToolTip(f"<qt>{'<br>'.join(lines)}</qt>" if lines else "")
 

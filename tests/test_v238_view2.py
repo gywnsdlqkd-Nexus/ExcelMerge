@@ -154,9 +154,9 @@ def test_decisions_are_refused_while_saving(win, dialogs, tmp_path):
         act()
         assert v._staged == before and len(v._undo_stack) == undo
         assert v.status.currentMessage() == "저장 중입니다. 완료된 후 다시 시도하세요."
-        assert not v.status._bar.isHidden(), "안내가 저장 진행 막대를 껐다"
+        assert not win.status._bar.isHidden(), "안내가 저장 진행 막대를 껐다"
     _idle(v)
-    assert v.status._bar.isHidden()
+    assert win.status._bar.isHidden()
     assert [r[1] for r in _rows(b)[1:]] == ["a"] * (n - 1) + ["b"]
 
 

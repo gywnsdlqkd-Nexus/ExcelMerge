@@ -1,8 +1,10 @@
-"""변경 이동 — 2파일 · 3파일 화면이 함께 쓴다(다음/이전 변경 · 미해결 충돌 · 변경된 시트).
+"""변경 이동과 비교 결과 요약 — 2파일 · 3파일 화면이 함께 쓴다(다음/이전 변경 · 미해결 충돌 · 변경된 시트).
 
 정차할 곳(stops)의 목록 하나로 이동과 '변경 3/18' 표시를 함께 만든다 — 따로 세면 번호가 실제 정차와 어긋난다.
+요약(ChangeCounts)도 같은 단위로 센다: 한쪽에만 있는 행 · 열은 하나, 나머지는 셀마다.
 """
 import bisect
+from typing import NamedTuple
 
 from PyQt5.QtWidgets import QAbstractItemView
 
@@ -12,14 +14,53 @@ _SHEET_KEYS_TIP = (f"다음 변경 시트로 이동 ({NEXT_SHEET_KEY})\n"
 _CHECKING = "다른 시트의 변경 여부를 확인하는 중입니다."
 
 
-def one_sided_cols(col_meta, raws, n_cols: int) -> int:
-    """어느 파일에는 없는 열의 마스크. 위치로 맞춘 비교(col_meta 없음)는 가장 좁은 파일의 폭 밖이 그 열이다."""
+def one_sided_cols(col_meta, raws, n_cols: int) -> dict:
+    """어느 파일에는 없는 열 {열: 파일별 열 번호(없으면 None)}. 위치로 맞춘 비교(col_meta 없음)는 가장 좁은 파일의
+    폭 밖이 그 열이다."""
     if col_meta:
-        return sum(1 << c for c, t in enumerate(col_meta[:n_cols]) if None in t)
+        return {c: t for c, t in enumerate(col_meta[:n_cols]) if None in t}
     widths = [max(map(len, d), default=0) for d in raws]
     if not widths or not all(widths):
-        return 0                     # 빈 파일(시트) — 한쪽 행으로만 나온다
-    return sum(1 << c for c in range(min(widths), n_cols))
+        return {}                    # 빈 파일(시트) — 한쪽 행으로만 나온다
+    return {c: tuple(c if c < w else None for w in widths) for c in range(min(widths), n_cols)}
+
+
+def _col_mask(cols) -> int:
+    return sum(1 << c for c in cols)
+
+
+class ChangeCounts(NamedTuple):
+    """시트 하나의 변경 — 한쪽에만 있는 행 · 열은 하나로 센다(변경 이동이 멈추는 단위와 같다)."""
+    cells: int = 0
+    new_rows: int = 0
+    del_rows: int = 0
+    new_cols: int = 0
+    del_cols: int = 0
+
+    def text(self) -> str:
+        return " · ".join(f"{label} {n:,}개" for label, n in zip(
+            ("수정된 셀", "새 행", "삭제된 행", "새 열", "삭제된 열"), self) if n) or "변경된 셀 없음"
+
+
+def change_counts(masks, keep: int, row_meta, one_cols: dict, base: int) -> ChangeCounts:
+    """base: 기준 파일의 자리(2파일 A = 0, 3파일 가운데 = 1) — 기준에 없으면 새 행 · 열, 다른 파일에 없으면 삭제."""
+    one = _col_mask(one_cols)
+    cells = new = gone = seen = 0
+    for r, m in enumerate(masks):
+        m &= keep
+        if not m:
+            continue
+        meta = row_meta[r] if r < len(row_meta) else ()
+        if None in meta:
+            if meta[base] is None:
+                new += 1
+            else:
+                gone += 1
+        else:
+            cells += (m & ~one).bit_count()
+            seen |= m & one
+    cols = [t[base] is None for c, t in one_cols.items() if seen >> c & 1]
+    return ChangeCounts(cells, new, gone, sum(cols), len(cols) - sum(cols))
 
 
 def change_stops(masks, keep: int, row_meta, one_cols: int, table, conf_masks=None) -> list:
@@ -70,7 +111,9 @@ class ChangeNav:
         self._stops = None               # 정차 목록 캐시 (열쇠, 마스크 ref, 목록) — _change_stops
         self._conf_cells = None          # 충돌 칸 캐시(〃) — _open_conflicts
         self._sheet_check = ""           # 시트 변경 판정: "" 하지 않음 · "busy" · "done" · "failed"
-        self._sheet_counts: dict = {}    # 이번에 비교해 본 시트 → 변경된 셀 수(상태바와 같은 값)
+        self._sheet_counts: dict = {}    # 이번에 비교해 본 시트 → ChangeCounts(상태바와 같은 값)
+        self._value_note = ""            # 값 외 차이 안내('  | …') — 비교가 끝난 뒤 뒤에서 확인한다
+        self._composed = None            # 다시 만들 수 있는 문구 (만드는 함수, 띄운 글자) — _redraw_status
 
     # ── 정차 목록 ─────────────────────────────────────────────────────────────
 
@@ -84,10 +127,18 @@ class ChangeNav:
         key, hit = self._nav_key(), self._stops
         if hit is None or hit[0] != key or hit[1] is not masks:
             stops = change_stops(masks, self._keep_mask(), row_meta,
-                                 one_sided_cols(col_meta, raws, len(matrix[0])),
+                                 _col_mask(one_sided_cols(col_meta, raws, len(matrix[0]))),
                                  self._nav_tables()[0], conf)
             hit = self._stops = (key, masks, stops)
         return hit[2]
+
+    def _change_counts(self) -> ChangeCounts:
+        """지금 시트의 변경 요약 — 상태바와 시트 탭 툴팁이 쓴다."""
+        matrix, masks, _conf, row_meta, col_meta, raws = self._nav_data()
+        if not matrix:
+            return ChangeCounts()
+        return change_counts(masks, self._keep_mask(), row_meta,
+                             one_sided_cols(col_meta, raws, len(matrix[0])), self._BASE_FILE)
 
     def _open_conflicts(self) -> list:
         """아직 고르지 않은 충돌 칸(3파일). 칸 목록은 한 번 만들고 결정은 물을 때마다 뺀다 — 결정은 여러 곳에서
@@ -156,14 +207,31 @@ class ChangeNav:
         last = tail if i == len(stops) - 1 else ""
         self.status.showMessage(f"{label} {i + 1}/{len(stops)}{last}")
 
+    # ── 상태바 ────────────────────────────────────────────────────────────────
+
+    def _size_note(self) -> str:
+        matrix = self._nav_data()[0]
+        return f"  | {len(matrix):,}행 × {len(matrix[0]) if matrix else 0:,}열"
+
+    def _show_composed(self, compose):
+        """뒤에서 확인하는 내용(수식 위치 · 값 외 차이)이 늦게 오면 고쳐 쓸 문구를 띄운다."""
+        text = compose()
+        self._composed = (compose, text)
+        self.status.showMessage(text)
+
+    def _redraw_status(self):
+        """늦게 온 내용을 떠 있는 문구에 넣는다. 그 사이 다른 안내가 떴으면 덮지 않는다."""
+        if self._composed and self.status.currentMessage() == self._composed[1]:
+            self._show_composed(self._composed[0])
+
     # ── 시트 ──────────────────────────────────────────────────────────────────
 
     def _next_changed_sheet(self, direction: int):
         """지금 시트 다음(+1) · 이전(-1)의 변경된 시트 번호. 없으면 None.
-        비교해 보니 변경된 셀이 남지 않은 시트(병합했거나 그 열을 제외함)는 건너뛴다."""
+        비교해 보니 변경이 남지 않은 시트(병합했거나 그 열을 제외함)는 건너뛴다. 열어 보지 않은 시트는 들른다."""
         here = self._sheet_names.index(self._current_sheet) if self._current_sheet in self._sheet_names else -1
         found = [i for i in self.sheet_tabs.changed_indices()
-                 if self._sheet_counts.get(self._sheet_names[i]) != 0
+                 if any(self._sheet_counts.get(self._sheet_names[i], (1,)))
                  and (i > here if direction > 0 else i < here)]
         if not found:
             return None
@@ -193,10 +261,10 @@ class ChangeNav:
         self._sync_sheet_tips()
 
     def _note_sheet_count(self):
-        """지금 시트의 변경된 셀 수를 탭 툴팁에 — 상태바와 같은 함수로 센다."""
+        """지금 시트의 변경 요약을 탭 툴팁에 — 상태바와 같은 함수로 센다."""
         name = self._current_sheet
         if name in self._sheet_names:
-            self._sheet_counts[name] = self._count_changed()
+            self._sheet_counts[name] = self._change_counts()
             self._sync_sheet_tips([self._sheet_names.index(name)])
 
     def _drop_sheet_count(self, name):
@@ -205,7 +273,7 @@ class ChangeNav:
             self._sync_sheet_tips([self._sheet_names.index(name)])
 
     def _sync_sheet_tips(self, indices=None):
-        """탭 툴팁 — 변경된 셀 수와 시트 이동 단축키.
+        """탭 툴팁 — 변경 요약과 시트 이동 단축키.
 
         시트 판정은 '다른가' 만 안다. 정확한 수는 그 시트의 키 · 열 맞춤 · 제외 열로 비교해야 나오므로(시트마다
         다시 읽고 비교 — 시트 30개에서 판정의 두 배 가까이 걸린다) 열어 본 시트만 적는다. 탭 글자에는 붙이지
@@ -214,9 +282,9 @@ class ChangeNav:
         for i in range(self.sheet_tabs.count()) if indices is None else indices:
             n = self._sheet_counts.get(self._sheet_names[i])
             if n is not None:
-                head = f"변경된 셀: {n}개\n"
+                head = n.text() + "\n"
             elif i in changed:
-                head = "변경된 시트입니다. 시트를 열면 변경된 셀 수를 표시합니다.\n"
+                head = "변경된 시트입니다. 시트를 열면 변경 개수를 표시합니다.\n"
             else:
                 head = ""
             self.sheet_tabs.setTabToolTip(i, head + _SHEET_KEYS_TIP)

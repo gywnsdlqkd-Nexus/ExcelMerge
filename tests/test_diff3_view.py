@@ -108,7 +108,7 @@ def test_opens_replacing_the_empty_start_tab_and_counts(win, tmp_path):
     view, *_ = _open(win, tmp_path)
     assert win.tabs.count() == 1 and isinstance(win.tabs.widget(0), Diff3View)
     msg = view.status.currentMessage()
-    assert "변경 3" in msg and "충돌 1(미해결 1)" in msg, msg
+    assert "수정된 셀 3개" in msg and "충돌 1(미해결 1)" in msg, msg
     assert win.tabs.tabText(0) == "base.xlsx · 3파일"
 
 

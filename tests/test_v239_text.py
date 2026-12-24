@@ -290,7 +290,7 @@ def test_metadata_is_compared_whatever_the_key_column_is(qapp, tmp_path):
     win.close()
     win, v = _open(_json(tmp_path / "c.json", {"v": 1, "rows": [{"id": 1, "name": "x"}]}),
                    _json(tmp_path / "d.json", {"v": 2, "rows": [{"name": "x", "id": 1}]}))
-    assert _seen(v) == {("$.v|", "1", "2")} and "변경된 셀: 1개" in win.status.currentMessage()
+    assert _seen(v) == {("$.v|", "1", "2")} and "수정된 셀 1개" in win.status.currentMessage()
     win.close()
 
 
@@ -301,7 +301,7 @@ def test_a_remembered_key_beyond_the_records_falls_back_to_the_first_column(qapp
     b = _json(tmp_path / "b.json", {"v": 1, "rows": [{"id": 1, "n": 2}, {"id": 2, "n": 9}]})
     prefs.save_sheet_key2(a, None, 0, 2, "gone")
     win, v = _open(a, b)
-    assert v._key_col == 0 and "변경된 셀: 1개" in win.status.currentMessage()
+    assert v._key_col == 0 and "수정된 셀 1개" in win.status.currentMessage()
     win.close()
 
 

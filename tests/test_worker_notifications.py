@@ -78,7 +78,7 @@ def test_load_notifications(qapp, inputs, monkeypatch, kind, action):
 
 
 @pytest.mark.parametrize("kind", ["preview", "pair"])
-@pytest.mark.parametrize("newer", ["none", "message", "same-text", "other-tab"])
+@pytest.mark.parametrize("newer", ["none", "message", "other-tab"])
 def test_close_visible_read_progress(qapp, inputs, monkeypatch, kind, newer):
     win = MainWindow()
     remaining = win.tabs.currentWidget()
@@ -100,17 +100,17 @@ def test_close_visible_read_progress(qapp, inputs, monkeypatch, kind, newer):
         assert entered.wait(5)
         qapp.processEvents()
         assert "불러오는 중" in status.currentMessage() and not status._bar.isHidden()
-        expected = ""
-        if newer == "other-tab":
+        if newer == "other-tab":             # 뒤 탭의 읽기 — 닫기 전까지는 앞 탭의 문구가 그대로다
+            shown = status.currentMessage()
             entered.clear()
             start_load(remaining, "preview", inputs)
             assert entered.wait(5)
             qapp.processEvents()
-            expected = status.currentMessage()
-            assert "불러오는 중" in expected and status._bar.value() == 3
-        elif newer != "none":
-            expected = status.currentMessage() if newer == "same-text" else "새 안내"
-            status.showMessage(expected)
+            assert "불러오는 중" in remaining.status.currentMessage()
+            assert status.currentMessage() == shown
+        elif newer == "message":
+            remaining.status.showMessage("새 안내")
+        expected = remaining.status.currentMessage()
 
         # 종료 절차에서 대기할 때만 읽기를 풀어 기존 표시와 뒤늦은 알림을 함께 검사한다.
         wait = worker.wait
@@ -139,7 +139,7 @@ def test_close_visible_read_progress(qapp, inputs, monkeypatch, kind, newer):
 def test_preview_result_keeps_other_tabs_progress(qapp, inputs, monkeypatch, failure):
     win = MainWindow()
     first = win.tabs.currentWidget()
-    other = win._new_tab()
+    other = win._new_tab()                   # 앞에 놓인다 — first 는 뒤에서 읽는다
     entered = [threading.Event(), threading.Event()]
     resume = [threading.Event(), threading.Event()]
 
@@ -157,7 +157,7 @@ def test_preview_result_keeps_other_tabs_progress(qapp, inputs, monkeypatch, fai
         a = start_load(first, "preview", inputs)
         assert entered[0].wait(5)
         qapp.processEvents()
-        assert win.status._bar.value() == 11
+        assert first.status.progress == (11, 100) and win.status._bar.isHidden()
         b = start_load(other, "preview", [inputs[1], inputs[0], inputs[2]])
         assert entered[1].wait(5)
         qapp.processEvents()
@@ -168,7 +168,8 @@ def test_preview_result_keeps_other_tabs_progress(qapp, inputs, monkeypatch, fai
         assert b.isRunning()
         assert not win.status._bar.isHidden() and win.status._bar.value() == 33
         if failure:
-            assert "preview sentinel" in win.status.currentMessage()
+            assert "preview sentinel" in first.status.currentMessage()
+            assert "preview sentinel" not in win.status.currentMessage()
         else:
             assert first._preview_data["a"]
         resume[1].set()
@@ -272,7 +273,7 @@ def test_shutdown_delivers_running_save(qapp, tmp_path, monkeypatch, kind, failu
     win = MainWindow()
     other = win.tabs.currentWidget()
     if action != "window":
-        win._new_tab()  # 먼저 빈 탭을 남겨 둔다. 저장 중 탭을 추가하면 문구가 바뀐다.
+        win._new_tab()  # 먼저 빈 탭을 남겨 둔다.
     entered, resume = threading.Event(), threading.Event()
     messages = []
     monkeypatch.setattr(QMessageBox, "information", lambda _, title, msg: messages.append(title))
@@ -307,8 +308,9 @@ def test_shutdown_delivers_running_save(qapp, tmp_path, monkeypatch, kind, failu
         if action == "other":
             other._read_message("다른 탭 로딩 중")
             other._read_progress(61, 100)
+            assert win.status.currentMessage() == "저장 중..."
         elif action == "message":
-            win.status.showMessage("새 안내")
+            view.status.showMessage("새 안내")
         wait = worker.wait
 
         def finish():
@@ -325,11 +327,13 @@ def test_shutdown_delivers_running_save(qapp, tmp_path, monkeypatch, kind, failu
         assert len(messages) == 1
         if failure:
             assert "save sentinel" in messages[0]
-            assert "save sentinel" in win.status.currentMessage()
+            assert "save sentinel" in view.status.currentMessage()
         else:
             assert messages == ["저장 완료"]
-            expected = {"other": "다른 탭 로딩 중", "message": "새 안내"}.get(action, "")
-            assert win.status.currentMessage() == expected
+            assert view.status.currentMessage() == ("새 안내" if action == "message" else "")
+        if action != "window":               # 닫은 뒤에는 다음 탭의 문구가 나온다
+            assert win.tabs.currentWidget() is other
+            assert win.status.currentMessage() == other.status.currentMessage() != ""
         if action == "other":
             assert not win.status._bar.isHidden() and win.status._bar.value() == 61
         else:

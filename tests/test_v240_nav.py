@@ -363,7 +363,7 @@ def test_only_the_header_changed_with_the_filter_on(win, tmp_path):
     """바뀐 행만 보면 본체가 비어도 머리글의 변경으로 간다."""
     a = _lager(5)
     v = _open(win, tmp_path, a, _with_edits(a, [(0, 1)]))
-    assert "변경된 셀: 1개" in v.status.currentMessage()
+    assert "수정된 셀 1개" in v.status.currentMessage()
     assert _key(v, "Alt+Down").startswith("변경 1/1")
 
 
@@ -613,14 +613,14 @@ def test_tab_tooltips_count_only_what_was_compared(win, tmp_path, three):
     v = _open3(win, tmp_path, b, a, a) if three else _open(win, tmp_path, a, b)
     assert _wait(lambda: v._sheet_check == "done")
     tip = v.sheet_tabs.tabToolTip
-    assert tip(0).startswith("변경된 셀: 2개\n") and "Alt+PgDn" in tip(0)
+    assert tip(0).startswith("수정된 셀 2개\n") and "Alt+PgDn" in tip(0)
     assert tip(2).startswith("변경된 시트입니다.") and "2개" not in tip(2)
     assert not tip(1).startswith("변경된")
     assert [v.sheet_tabs.tabText(i) for i in range(4)] == MONTHS
     v.panels["l" if three else "a"].table.columns_exclude_set.emit([2], True)
-    assert tip(0).startswith("변경된 셀: 1개\n") and v._count_changed() == 1
+    assert tip(0).startswith("수정된 셀 1개\n") and v._count_changed() == 1
     v.panels["l" if three else "a"].table.columns_exclude_set.emit([1], True)
-    assert tip(0).startswith("변경된 셀: 0개\n")
+    assert tip(0).startswith("변경된 셀 없음\n")
     v.status.clearMessage()
     v.sheet_tabs.setCurrentIndex(2)
     assert _wait(_done(v))
@@ -653,7 +653,7 @@ def test_the_count_of_a_left_sheet_is_what_reopening_shows(win, tmp_path):
     v = _open(win, tmp_path, a, b)
     assert _wait(lambda: v._sheet_check == "done")
     v.panel_a.table.columns_exclude_set.emit([1], True)
-    assert _leave_and_return(v) == ("변경된 셀: 1개", 1), "기억한 제외 열로 다시 여는 수는 그대로 둔다"
+    assert _leave_and_return(v) == ("수정된 셀 1개", 1), "기억한 제외 열로 다시 여는 수는 그대로 둔다"
     v.status.clearMessage()
     v._on_key_col_changed(-1)
     assert _wait(lambda: v.status.currentMessage().startswith("키: ")) and v._count_changed() == 2
@@ -684,7 +684,7 @@ def test_a_key_missing_in_the_middle_file_leaves_no_count(win, tmp_path):
     v._on_key_col_changed(next(c for c, t in enumerate(v._col_meta3) if t[1] is None))
     assert _wait(_done(v))
     tip, n = _leave_and_return(v)
-    assert tip.startswith("변경된 시트입니다.") or tip == f"변경된 셀: {n}개", (tip, n)
+    assert tip.startswith("변경된 시트입니다.") or tip == v._change_counts().text(), (tip, n)
 
 
 def test_a_late_sheet_check_of_the_old_workbook_is_ignored(win, tmp_path, monkeypatch):
@@ -723,9 +723,9 @@ def test_the_tooltip_follows_a_save(win, tmp_path):
     v._save_staged("b")                                  # 두 시트를 함께 쓴다
     assert _wait(_done(v))
     tip = v.sheet_tabs.tabToolTip
-    assert tip(2).startswith("변경된 셀: 0개\n")
+    assert tip(2).startswith("변경된 셀 없음\n")
     assert tip(0).startswith("변경된 시트입니다."), "저장으로 바뀐 시트의 옛 수가 남았다"
     v.status.clearMessage()
     _key(v, "Alt+PgUp")
-    assert _wait(_done(v)) and tip(0).startswith("변경된 셀: 1개\n")
+    assert _wait(_done(v)) and tip(0).startswith("수정된 셀 1개\n")
     assert _key(v, "Alt+Down").startswith("변경 1/1")

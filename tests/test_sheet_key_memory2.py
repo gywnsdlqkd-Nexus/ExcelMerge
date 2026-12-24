@@ -152,7 +152,7 @@ def test_view_shows_the_tail_columns(win, tmp_path):
     view = _open(win, a, b)
     assert len(view._diff_matrix[0]) == 4
     assert view._count_changed() == 2, view.status.currentMessage()
-    assert "변경된 셀: 2개" in view.status.currentMessage()
+    assert "수정된 셀 2개" in view.status.currentMessage()
 
 
 # ── 03 · 12: 시트별 기억 ─────────────────────────────────────────────────────

@@ -202,7 +202,7 @@ class DiffView(QWidget, ChangeNav):
 
     def __init__(self, status_bar, parent=None):
         super().__init__(parent)
-        # MainWindow가 소유한 공유 상태바. _build_ui 이전에 세팅해야
+        # MainWindow가 준 이 탭의 상태바(TabStatus). _build_ui 이전에 세팅해야
         # 빌드 중 showMessage 호출이 안전하다.
         self.status = status_bar
         self._read_owner = object()
@@ -221,7 +221,6 @@ class DiffView(QWidget, ChangeNav):
         self._formula_flags_requested: bool = False   # 이번 비교/미리보기에서 로드 시작 여부
         # 수식 셀 좌표 {(row0,col0)}. None = 아직 안 읽음 — '수식 없음'(빈 집합)과 구분한다.
         self._formula_flags: dict = {"a": None, "b": None}
-        self._staged_msg = None    # 마지막 준비 안내 (앞, 뒤, 띄운 문구) — 수식 플래그가 늦게 오면 고쳐 쓴다
         self._saving_notes: str = ""   # 이번 저장이 덮는 수식·빈칸·끝에 붙는 새 행(저장 완료 창)
         self._read_only: dict = {"a": False, "b": False}   # 마지막으로 본 쓰기 속성
         self._saving_side: str = "a"
@@ -387,7 +386,7 @@ class DiffView(QWidget, ChangeNav):
 
         # 범례 (공용)
         add_legend(toolbar, [(lbl, DIFF_COLORS[key]) for lbl, key in (
-            ("신규", "added"), ("변경", "modified"),
+            ("신규/삭제", "added"), ("변경", "modified"),
             ("준비", "staged"), ("병합", "merged"))])
 
         root.addLayout(toolbar)
@@ -427,7 +426,7 @@ class DiffView(QWidget, ChangeNav):
             "b": FreezeController(self.panel_b.table),
         }
 
-        # ── 상태바 — MainWindow 소유의 공유 상태바에 초기 안내를 표시 ──
+        # ── 상태바 — 초기 안내 ──
         self.status.showMessage(
             "파일을 선택하면 자동으로 비교합니다.  "
             "| 셀 선택 후 우클릭 → 병합 준비 → 저장"
@@ -521,6 +520,10 @@ class DiffView(QWidget, ChangeNav):
             if p:
                 return os.path.basename(p)
         return "새 비교"
+
+    def tab_paths(self) -> list:
+        """탭 툴팁에 적을 [(이름, 경로)]."""
+        return [("A", self.panel_a.get_path()), ("B", self.panel_b.get_path())]
 
     def tab_icon(self):
         """탭 라벨용 파일 형식 PNG 아이콘. 로드된 파일이 없으면 null QIcon."""
@@ -807,11 +810,7 @@ class DiffView(QWidget, ChangeNav):
             self._apply_diff_filter()
         else:
             self.diff_only_btn.setChecked(snap["diff_only"])
-        rows = len(self._diff_matrix)
-        cols = len(self._diff_matrix[0]) if self._diff_matrix else 0
-        self.status.showMessage(
-            f"비교 완료: {rows}행 × {cols}열 | 변경된 셀: {self._count_changed()}개"
-            f"  | 병합 준비 셀 {len(self._staged)}개 유지됨{self._compare_notes()}")
+        self._show_compared("비교 완료: ", f"  | 병합 준비 셀 {len(self._staged)}개 유지됨")
         self._flush_sheet_diff()
         self._focus_grid()
 
@@ -942,11 +941,7 @@ class DiffView(QWidget, ChangeNav):
         self._formula_flags["a"] = a_flags or set()
         self._formula_flags["b"] = b_flags or set()
         self._apply_formula_flags()
-        # 준비 안내가 아직 떠 있으면 수식 수를 넣어 고쳐 쓴다. 그 사이 다른 안내가 떴으면 덮지 않는다.
-        msg = self._staged_msg
-        if (msg and self._staged and self.isVisible()
-                and self.status.currentMessage() == msg[2]):
-            self._show_staged(msg[0], msg[1])
+        self._redraw_status()     # 준비 안내가 아직 떠 있으면 수식 수를 넣어 고쳐 쓴다
 
     def _apply_formula_flags(self):
         """보관 중인 수식 플래그를 양쪽 모델에 반영(그리드 파랑 폰트 갱신)."""
@@ -1121,7 +1116,7 @@ class DiffView(QWidget, ChangeNav):
         w.start()
 
     def _on_diff_ready(self, token, matrix, row_meta, col_meta, row_masks,
-                       changed, dropped, mode, by_content=None):
+                       _changed, dropped, mode, by_content=None):
         # 낡은 결과(빠른 연속 키 변경/새 비교로 토큰이 밀림) 폐기.
         if token != self._diff_token:
             return
@@ -1145,12 +1140,8 @@ class DiffView(QWidget, ChangeNav):
             self._post_save_carry = carry = None
         else:
             carry_note = self._apply_post_save_carry() if carry is not None else ""
-        if carry is not None:
-            changed = self._count_changed()   # 제외 열을 되살렸으니 다시 센다
         self._refresh_tables()   # populate + 수식플래그 + _apply_diff_filter
         self._set_buttons_enabled(True)
-        rows = len(matrix)
-        cols = len(matrix[0]) if matrix else 0
         if mode == "load":
             # 비교 완료 시 디폴트로 "변경 행만 보기" ON.
             # 이미 ON이면 toggled가 안 나오므로 _apply_diff_filter를 직접 호출.
@@ -1160,19 +1151,10 @@ class DiffView(QWidget, ChangeNav):
                 self._apply_diff_filter()
             else:
                 self.diff_only_btn.setChecked(want)
-            self.status.showMessage(
-                f"비교 완료: {rows}행 × {cols}열 | 변경된 셀: {changed}개"
-                f"{self._compare_notes(carry_note)}  "
-                "| 셀 선택 후 우클릭 → 병합 준비 → 저장"
-            )
+            self._show_compared("비교 완료: ", carry_note)
             self._focus_grid()
         else:
-            anchor = self._key_anchor_label()
-            self.status.showMessage(
-                f"키: {anchor}  |  {rows}행 × {cols}열  |  변경된 셀: {changed}개"
-                f"{self._compare_notes(carry_note)}  "
-                "| 셀 선택 후 우클릭 → 병합 준비 → 저장"
-            )
+            self._show_compared(f"키: {self._key_anchor_label()}  | ", carry_note)
         # 첫 결과가 화면에 떴으니 미뤄둔 시트 탭 색칠을 이제 시작(임계 경로 밖).
         self._flush_sheet_diff()
 
@@ -1319,15 +1301,21 @@ class DiffView(QWidget, ChangeNav):
                 return f"{row} {get_column_letter(a_col + 1)}열"
         return f"{row} {get_column_letter(self._key_col + 1)}열"
 
-    def _compare_notes(self, extra: str = "") -> str:
-        """비교 상태바에 붙일 안내 전부(extra 는 저장 뒤 다시 비교한 안내) — 처음 비교 · 키 변경 · 시트 복귀가
-        같이 쓴다. 내용으로 맞춘 짝은 틀릴 수 있고, 기억해 둔 제외 열이 되살아나면 변경 셀 수가 줄어 보인다."""
+    def _show_compared(self, head: str, extra: str = ""):
+        """비교 결과 문구 — 처음 비교 · 키 변경 · 시트 복귀가 같이 쓴다. extra 는 방금 한 일(저장 뒤 다시 비교 등)."""
+        counts = self._change_counts()
+        usage = "  | 셀 선택 후 우클릭 → 병합 준비 → 저장" if any(counts) else ""
+        self._show_composed(lambda: head + counts.text() + self._compare_notes(extra) + usage)
+
+    def _compare_notes(self, extra: str) -> str:
+        """비교 상태바에서 요약 뒤에 붙일 안내 전부. 창이 좁으면 뒤쪽이 잘리므로 덜 급한 것을 뒤에 둔다.
+        내용으로 맞춘 짝은 틀릴 수 있고, 기억해 둔 제외 열이 되살아나면 변경이 줄어 보인다."""
         by_content = (f"  | ⚠ 키가 중복되거나 비어 있는 행 {self._dropped}개는 내용 기준으로 비교함(확인 필요)"
                       if self._dropped else "")
         header = merge_notes.auto_header_note(self._key_row) if self._key_auto and self._key_row else ""
-        return merge_notes.order_notes(extra, by_content, header, self._matched_cols_label(),
-                                       self._excluded_cols_label(), self._decode_notes_label(),
-                                       self._uncached_label())
+        return merge_notes.order_notes(by_content, self._uncached_label(), extra, self._value_note, header,
+                                       self._matched_cols_label(), self._excluded_cols_label(),
+                                       self._decode_notes_label(), self._size_note())
 
     def _matched_cols_label(self) -> str:
         """열을 이름으로 맞췄을 때만 붙는 안내 — 화면 열 번호가 파일과 다르다는 뜻이다.
@@ -1744,6 +1732,8 @@ class DiffView(QWidget, ChangeNav):
         if self.next_diff_btn.isEnabled():
             self._goto_changed(+1)
 
+    _BASE_FILE = 0      # A(원본)에 없으면 새 행 · 열, B 에 없으면 삭제
+
     def _nav_tables(self) -> tuple:
         return (self.panel_a.table, self.panel_b.table)
 
@@ -2031,11 +2021,11 @@ class DiffView(QWidget, ChangeNav):
 
     def _show_staged(self, head: str, tail: str = ""):
         """준비 칸 수를 말하는 상태바 문구 — 지금 준비 전체가 덮는 것을 함께 적는다."""
-        notes = self._notes_of([(self._diff_matrix, self._diff_row_meta, self._diff_col_meta,
-                                 self._staged, self._formula_flags, self._current_sheet)])
-        text = head + (f"  | ⚠ {notes}" if notes else "") + tail
-        self._staged_msg = (head, tail, text)
-        self.status.showMessage(text)
+        def compose():
+            notes = self._notes_of([(self._diff_matrix, self._diff_row_meta, self._diff_col_meta,
+                                     self._staged, self._formula_flags, self._current_sheet)])
+            return head + (f"  | ⚠ {notes}" if notes else "") + tail
+        self._show_composed(compose)
 
     def _refuse_if_saving(self) -> bool:
         """저장이 도는 동안엔 준비를 바꾸지 않는다 — 저장은 시작할 때의 준비로 쓰는데, 그 사이 Ctrl+Z 가
@@ -2434,7 +2424,7 @@ class DiffView(QWidget, ChangeNav):
             self._external_note = ""
             self._run_refresh()
         else:
-            # 보이지 않는 탭 — 공유 상태바를 덮지 않게 탭을 다시 볼 때 다시 비교한다(on_tab_shown).
+            # 보이지 않는 탭은 다시 볼 때 비교한다(on_tab_shown).
             # 그 전에 저장하려 해도 위의 가드가 막는다.
             self._refresh_when_shown = True
         return True
@@ -2834,11 +2824,10 @@ class DiffView(QWidget, ChangeNav):
         # 제외/해제 시 스크롤을 좌상단으로 초기화(변경점 필터로 행 구성이 바뀌므로 위치 재설정).
         self._scroll_tables_top_left()
         self._set_save_btn_state()
-        changed = self._count_changed()
         excl_letters = ", ".join(get_column_letter(c + 1) for c in sorted(self._excluded_cols))
         excl_msg = excl_letters if excl_letters else "없음"
         self.status.showMessage(
-            f"비교 제외 열: {excl_msg}  |  변경된 셀: {changed}개"
+            f"비교 제외 열: {excl_msg}  | {self._change_counts().text()}"
         )
 
     def _sync_splitter(self, src, dst):

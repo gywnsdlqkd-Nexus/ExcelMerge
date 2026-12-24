@@ -255,9 +255,9 @@ class FolderCompareView(QWidget):
             with_word=False))
 
         toolbar.addStretch()
-        # 범례 (공용) — 신규(연두)/변경(노랑)/준비(주황)/병합(연파랑)
+        # 범례 (공용) — 신규/삭제(연두) · 변경(노랑) · 준비(주황) · 병합(연파랑)
         add_legend(toolbar, [
-            ("신규", FOLDER_STATUS_COLORS["only_a"]),
+            ("신규/삭제", FOLDER_STATUS_COLORS["only_a"]),
             ("변경", FOLDER_STATUS_COLORS["modified"]),
             ("준비", DIFF_COLORS["staged"]),
             ("병합", DIFF_COLORS["merged"]),
@@ -464,26 +464,13 @@ class FolderCompareView(QWidget):
         self._scan_worker = w
         w.start()
 
-    # ── 공유 상태바 — 숨은 탭은 덮지 않는다 ─────────────────────────────────────
-    # 폴더 병합 뒤 다시 스캔하는 2단계(정밀 확인)는 탭이 숨어 있어도 끝난다. 그 문구가 공유 상태바에
-    # 바로 쓰이면, 그사이 앞에 놓인 파일 탭의 '파일이 바뀌어 다시 비교가 필요합니다' 안내를 폴더 요약이
-    # 덮었다(검수 보완 3회차 F2). 숨어 있는 동안의 문구는 들고 있다가 이 탭을 다시 볼 때 띄운다.
-
-    def _shown(self) -> bool:
-        win = self.window()
-        return win is self or self.isVisibleTo(win)
+    # ── 상태바 ────────────────────────────────────────────────────────────────
 
     def _say(self, msg: str):
-        if self._shown():
-            self._held_msg = ""
-            self.status.showMessage(msg)
-        else:
-            self._held_msg = msg
+        self.status.showMessage(msg)
 
     def _progress(self, done: int, total: int):
-        # 막대는 이 탭 것으로 표시해 두어, 숨은 뒤 끝날 때 다른 탭이 켠 막대를 끄지 않는다
-        if self._shown():
-            self.status.set_progress(done, total, owner=self)
+        self.status.set_progress(done, total, owner=self)
 
     def _end_progress(self):
         self.status.end_progress(owner=self)
@@ -1069,7 +1056,7 @@ class FolderCompareView(QWidget):
 
         예전엔 아무 신호도 없어, 저장해서 두 파일이 같아져도 목록은 '변경'(노랑)으로 남았고 새로고침을
         눌러야 했다. 다시 판정은 스캔 캐시(경로·mtime·크기) 덕에 바뀐 파일만 다시 비교한다.
-        보이지 않는 탭이면 공유 상태바를 덮지 않게 탭을 다시 볼 때 한다(on_tab_shown)."""
+        보이지 않는 탭이면 다시 볼 때 한다(on_tab_shown)."""
         p = os.path.normcase(os.path.abspath(path))
         inside = False
         for root in (self._root_a, self._root_b):
@@ -1092,10 +1079,6 @@ class FolderCompareView(QWidget):
         if getattr(self, "_rescan_when_shown", False):
             self._rescan_when_shown = False
             self.rescan_keep_staged()
-            return
-        held = getattr(self, "_held_msg", "")
-        if held:
-            self._say(held)
 
     def rescan_keep_staged(self):
         """다시 스캔하되 파일 병합 준비(주황)와 병합 표시(연파랑)는 그대로 둔다. 겹쳐 불러도 준비는 그대로다.
@@ -1127,6 +1110,10 @@ class FolderCompareView(QWidget):
         if path_b:
             self._set_side("b", path_b)
         self._rescan()
+
+    def tab_paths(self) -> list:
+        """탭 툴팁에 적을 [(이름, 경로)]."""
+        return [("A", self._root_a), ("B", self._root_b)]
 
     def tab_title(self) -> str:
         a = os.path.basename(self._root_a.rstrip("/\\")) if self._root_a else ""
