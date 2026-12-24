@@ -36,7 +36,7 @@ from PyQt5.QtWidgets import (
 
 from .change_nav import ChangeNav
 from .colref import get_column_letter
-from . import confirm
+from . import confirm, file_errors
 from .compare_toolbar import add_legend, build_find_box, make_find_matcher
 from .diff3_engine import (S3_BOTH, S3_CONFLICT, S3_LEFT, S3_RIGHT, S3_SAME, SRC_LEFT,
                            SRC_RIGHT, auto_merge_plan, columns_may_shift, match_columns3, perspective,
@@ -553,7 +553,7 @@ class Diff3View(QWidget, ChangeNav):
         for role, path in ((ROLE_LEFT, left), (ROLE_BASE, base), (ROLE_RIGHT, right)):
             if path:
                 self.panels[role].set_path(path)
-                if record:
+                if record and os.path.isfile(path):
                     add_path_history(_HISTORY_SIDE[role], path)
         self._result_path = result or ""
         self._result_saved = False
@@ -764,7 +764,6 @@ class Diff3View(QWidget, ChangeNav):
         self._forget_inflight()          # 날아오는 옛 결과는 버린다
         self._session += 1
         self._sheet_token += 1
-        self._raw = ([], [], [])
         self._col_match = None
         self._col_meta3 = None
         self._matrix = []
@@ -809,10 +808,16 @@ class Diff3View(QWidget, ChangeNav):
         self._clear_freeze()
         for p in self.panels.values():
             p.table.set_excluded_cols(self._excluded_cols)
-            p.table._safe_clear()
         self.sheet_tabs.clear_changed()
-        self._update_minimap()
+        self._reset_compare_state()
         self._set_buttons_enabled(False)
+
+    def _reset_compare_state(self):
+        """표와 원본을 비운다 — 남기면 새 파일(시트) 아래에 앞 표가 보인다."""
+        self._raw = ([], [], [])
+        for p in self.panels.values():
+            p.preview([])
+        self._update_minimap()
 
     def _start_session(self):
         if self._save_in_flight:
@@ -843,7 +848,7 @@ class Diff3View(QWidget, ChangeNav):
             os.chmod(self._template, stat.S_IWRITE | stat.S_IREAD)
         except OSError as e:
             self._drop_template()
-            self._on_error(f"가운데 파일을 불러오지 못했습니다: {e}")
+            self._on_error(file_errors.read_failure(e, b, "가운데 파일을"))
             return
         # 양옆도 저장 대상이 될 수 있으면(보통의 3파일 비교 + 쓸 수 있는 형식) 가운데처럼 사본을 떠서
         # 그 사본과 비교하고 그 사본에서 결과를 만든다. 왼쪽에 저장한 뒤에도 비교 기준과 결정 좌표가
@@ -860,7 +865,7 @@ class Diff3View(QWidget, ChangeNav):
                     os.chmod(copy, stat.S_IWRITE | stat.S_IREAD)
                 except OSError as e:
                     self._drop_template()
-                    self._on_error(f"{_ROLE_NAME[role]} 파일을 불러오지 못했습니다: {e}")
+                    self._on_error(file_errors.read_failure(e, path, f"{_ROLE_NAME[role]} 파일을"))
                     return
                 self._snap[role] = copy
         self._session_paths = (l, b, r)
@@ -1102,7 +1107,7 @@ class Diff3View(QWidget, ChangeNav):
         ctx = (paths, self._current_sheet)
         self._load_ctx = ctx
         self._diff_token += 1
-        w = Load3Worker(paths, self._current_sheet)
+        w = Load3Worker(paths, self._current_sheet, shown=self._session_paths)
         connect_read(self, w, lambda: self._load_worker is w and self._load_ctx == ctx,
                      lambda a, b, c: self._on_loaded(a, b, c, ctx),
                      error=self._on_error, progress=self._read_message)
@@ -2393,7 +2398,7 @@ class Diff3View(QWidget, ChangeNav):
     def _on_ref_breaks(self, breaks):
         save_guard.on_three_way_ref_breaks(self, self._saving_role, self._merge_worker, breaks)
 
-    @pyqtSlot(str)
+    @pyqtSlot(object)
     def _on_save_error(self, msg: str):
         self._save_in_flight = False
         changed = getattr(self._merge_worker, "changed_path", None)
@@ -2458,9 +2463,12 @@ class Diff3View(QWidget, ChangeNav):
         if self._pending_sheet_diff and self._sheet_check == "busy":
             self._set_sheet_check("failed")      # 첫 비교가 끝나야 시작하는 판정 — 아직 돌지 않았다
         self.status.end_progress(owner=self._save_owner if saving else self._read_owner)
+        if not self._matrix and not saving:
+            self._reset_compare_state()
         self._set_buttons_enabled(True)
-        self.status.showMessage(f"오류: {msg}")
-        QMessageBox.critical(self, "오류", f"작업을 완료하지 못했습니다.\n\n{msg}")
+        line = getattr(msg, "line", "")
+        self.status.showMessage(line or f"오류: {msg}")
+        QMessageBox.critical(self, "오류", msg if line else f"작업을 완료하지 못했습니다.\n\n{msg}")
 
     def _set_buttons_enabled(self, enabled: bool):
         has = enabled and bool(self._matrix)

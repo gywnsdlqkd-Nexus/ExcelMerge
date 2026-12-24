@@ -58,7 +58,7 @@ def paths(tmp_path):
     return p
 
 
-# (인자, 기대 호출) — 예전 main() 의 분기와 같은 결과여야 한다.
+# (인자, 기대 호출) — 없는 경로도 넘겨, 무엇을 열지 못했는지 화면이 알리게 한다.
 CASES = [
     ("no args", [], []),
     ("p4v diff", ["-s", "a.xlsx", "-d", "b.xlsx"], [("file", "a.xlsx", "b.xlsx")]),
@@ -66,15 +66,21 @@ CASES = [
     ("one file", ["a.xlsx"], [("file", "a.xlsx", "")]),
     ("only -d file", ["-d", "b.xlsx"], [("file", "", "b.xlsx")]),
     ("two folders", ["dirA", "dirB"], [("folder", "dirA", "dirB")]),
-    ("folder and file", ["dirA", "b.xlsx"], [("folder", "dirA", "")]),
-    ("file and folder", ["a.xlsx", "dirB"], [("folder", "", "dirB")]),
+    ("folder and file", ["dirA", "b.xlsx"], [("folder", "dirA", "b.xlsx")]),
+    ("file and folder", ["a.xlsx", "dirB"], [("folder", "a.xlsx", "dirB")]),
     ("p4v merge", ["-b", "base.xlsx", "-s", "a.xlsx", "-d", "b.xlsx", "-r", "result"],
      [("merge3", "a.xlsx", "base.xlsx", "b.xlsx", "result")]),
     ("three positional (WinMerge order)", ["a.xlsx", "base.xlsx", "b.xlsx"],
      [("merge3", "a.xlsx", "base.xlsx", "b.xlsx", "")]),
     ("merge with missing files still opens merge3", ["-b", "missing1", "-s", "a.xlsx", "-d", "missing2"],
      [("merge3", "a.xlsx", "missing1", "missing2", "")]),
-    ("missing files open nothing", ["missing1", "missing2"], []),
+    ("missing files", ["missing1", "missing2"], [("file", "missing1", "missing2")]),
+    ("one missing file", ["a.xlsx", "missing2"], [("file", "a.xlsx", "missing2")]),
+    ("missing folder", ["dirA", "missing2"], [("folder", "dirA", "missing2")]),
+    ("no file on one side", ["-s", "nul", "-d", "b.xlsx"], [("file", "", "b.xlsx")]),
+    ("no file on one side (device path)", ["a.xlsx", r"\\.\NUL"], [("file", "a.xlsx", "")]),
+    ("no file on one side (posix)", ["/dev/null", "b.xlsx"], [("file", "", "b.xlsx")]),
+    ("no file on both sides", ["nul", "NUL"], []),
     ("unknown flags are ignored", ["--foo", "a.xlsx", "b.xlsx"], [("file", "a.xlsx", "b.xlsx")]),
 ]
 

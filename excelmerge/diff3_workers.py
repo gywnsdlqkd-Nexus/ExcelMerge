@@ -20,7 +20,7 @@ from .file_replace import changed_by, replace_file
 from .merge_notes import array_effects, cell_name, layout3, merge_effects, misplaced_new_rows
 from .xlsx_writer import (RefBreaksError, SaveRisks, _is_file_locked, _promote_empty_cols_to_delete,
                           _write_patches_to_file)
-from . import native, native_read
+from . import file_errors, native, native_read
 from .logutil import log
 
 _PROGRESS_INTERVAL = 0.1
@@ -30,12 +30,13 @@ _LABELS = ("왼쪽", "가운데", "오른쪽")
 class Load3Worker(QThread):
     """세 파일의 값을 병렬로 읽는다(calamine 은 GIL 을 풀어 실제로 병렬)."""
     done = pyqtSignal(object, object, object)   # 세 행렬은 읽기 전용 값 캐시 참조
-    error = pyqtSignal(str)
+    error = pyqtSignal(object)
     progress = pyqtSignal(str)
 
-    def __init__(self, paths, sheet_name=None):
+    def __init__(self, paths, sheet_name=None, shown=None):
         super().__init__()
         self.paths = tuple(paths)          # (왼쪽, 가운데 원본 사본, 오른쪽)
+        self.shown = tuple(shown or paths)   # 사본을 읽을 때 사용자가 아는 경로
         self.sheet_name = sheet_name
 
     def run(self):
@@ -60,7 +61,11 @@ class Load3Worker(QThread):
                     p = self.paths[i]
                     if not p:
                         return []
-                    data = load_values_any(p, on_progress, self.sheet_name, native_scope=scope)
+                    try:
+                        data = load_values_any(p, on_progress, self.sheet_name, native_scope=scope)
+                    except Exception as e:
+                        e.read_from = p, f"{_LABELS[i]} 파일을", self.shown[i]
+                        raise
                     uncached_formulas(p, self.sheet_name)     # 비교 완료 안내 · 저장 확인이 쓴다
                     return data
                 return run_one
@@ -76,7 +81,9 @@ class Load3Worker(QThread):
                 log.info(scope.finish())
             self.done.emit(*data)
         except Exception as e:
-            self.error.emit(str(e))
+            path, who, shown = getattr(e, "read_from", ("", "", ""))
+            log.warning("파일을 읽지 못했습니다: %s", shown, exc_info=True)
+            self.error.emit(file_errors.read_failure(e, path, who, shown))
 
 
 class Diff3Worker(QThread):
@@ -274,7 +281,7 @@ class Merge3Worker(QThread):
     (StagedMergeWorker 와 같다). 결과 파일이 외부에서 바뀌었으면(expect) 쓰지 않고 changed_path 를 두고
     error 를 낸다. recalc = 결과 통합문서에 수식이 있어 열 때 다시 계산한다."""
     done = pyqtSignal(int)
-    error = pyqtSignal(str)
+    error = pyqtSignal(object)
     ref_breaks = pyqtSignal(object)
 
     def __init__(self, template, out_path, sheets, sources, *, allow_ref_breaks=False, expect=None):
@@ -304,4 +311,7 @@ class Merge3Worker(QThread):
             self.ref_breaks.emit(e.breaks)
         except Exception as e:
             self.changed_path = changed_by(e, self.expect)
-            self.error.emit(str(e))
+            template, out, _sheets, sources = self.args
+            if not self.changed_path:
+                log.warning("저장하지 못했습니다: %s", out, exc_info=True)
+            self.error.emit(file_errors.save_failure(e, out, (template, *sources.values())))

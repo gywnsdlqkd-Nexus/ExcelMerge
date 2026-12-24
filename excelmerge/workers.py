@@ -18,7 +18,7 @@ from . import merge_notes, native_read
 from .file_replace import changed_by, copy_over, replace_file
 from .xlsx_writer import (RefBreaksError, SaveRisks, _is_file_locked, _promote_empty_cols_to_delete,
                           _write_patches_to_file)
-from . import native
+from . import file_errors, native
 from .logutil import log
 from .merge_build import build_side_patches, deleted_rows, expand_whole_rows, new_row_blanks
 from .constants import DIR_A2B, DIR_B2A
@@ -35,7 +35,7 @@ def _fmt_progress(done: int, total) -> str:
 class PreviewWorker(QThread):
     """단일 파일의 '값'만 로드해 미리보기 데이터를 돌려준다(빠른 경로)."""
     done = pyqtSignal(str, object)   # side('a'|'b'), 읽기 전용 값 캐시 참조
-    error = pyqtSignal(str)
+    error = pyqtSignal(object)
     progress = pyqtSignal(str)         # 로딩 진행률 상태바 메시지
     progress_n = pyqtSignal(int, int)  # (done_rows, total_rows) — 진행률 바용(total<=0이면 불확정)
 
@@ -67,13 +67,14 @@ class PreviewWorker(QThread):
                 log.info(scope.finish())
             self.done.emit(self.side, data)
         except Exception as e:
-            self.error.emit(str(e))
+            log.warning("파일을 읽지 못했습니다: %s", self.path, exc_info=True)
+            self.error.emit(file_errors.read_failure(e, self.path, f"{self.side.upper()} 파일을"))
 
 
 class LoadWorker(QThread):
     """A/B 두 파일의 '값'만 병렬 로드(calamine는 GIL을 풀어 실제 병렬)."""
     done = pyqtSignal(object, object)   # a_data, b_data — 읽기 전용 값 캐시 참조
-    error = pyqtSignal(str)
+    error = pyqtSignal(object)
     progress = pyqtSignal(str)
     progress_n = pyqtSignal(int, int)  # A/B 합산 (done, total) — 진행률 바용
 
@@ -117,8 +118,12 @@ class LoadWorker(QThread):
             def _load(path, side):
                 if not path:
                     return []
-                data = load_values_any(path, _make_progress(side), self.sheet_name,
-                                       native_scope=scope)
+                try:
+                    data = load_values_any(path, _make_progress(side), self.sheet_name,
+                                           native_scope=scope)
+                except Exception as e:
+                    e.read_from = path, f"{side.upper()} 파일을"
+                    raise
                 uncached_formulas(path, self.sheet_name)      # 비교 완료 안내 · 저장 확인이 쓴다
                 return data
 
@@ -136,7 +141,9 @@ class LoadWorker(QThread):
             self.progress.emit("비교하는 중...")
             self.done.emit(a, b)
         except Exception as e:
-            self.error.emit(str(e))
+            path, who = getattr(e, "read_from", ("", ""))
+            log.warning("파일을 읽지 못했습니다: %s", path, exc_info=True)
+            self.error.emit(file_errors.read_failure(e, path, who))
 
 
 class DiffWorker(QThread):
@@ -258,12 +265,13 @@ class FolderScanWorker(QThread):
     refined = pyqtSignal(object)     # list[int] — SAME 으로 정정할 entries 인덱스
     progress = pyqtSignal(int, int)  # (done, total) — 1단계
     refine_progress = pyqtSignal(int, int)   # (done, total) — 2단계
-    error = pyqtSignal(str)
+    error = pyqtSignal(object)
 
     def __init__(self, root_a, root_b):
         super().__init__()
         self.root_a = root_a
         self.root_b = root_b
+        self.unread: list = []           # 열지 못한 하위 폴더(OSError)
 
     def run(self):
         try:
@@ -276,8 +284,13 @@ class FolderScanWorker(QThread):
                     last[0] = now
                     self.progress.emit(done, total)
 
+            for root in (self.root_a, self.root_b):
+                failure = root and file_errors.folder_failure(root)
+                if failure:              # 빈 폴더로 보면 반대쪽이 모두 '한쪽에만 있음' 이 된다
+                    self.error.emit(failure)
+                    return
             entries = compare_folders(self.root_a, self.root_b,
-                                      progress=_cb, deep=False)
+                                      progress=_cb, deep=False, unread=self.unread)
             self.done.emit(entries)
 
             # 2단계 — 재저장 오탐(바이트는 다른데 값은 같음) 정정. 목록은 이미 떠 있다.
@@ -297,7 +310,8 @@ class FolderScanWorker(QThread):
                 log.info(scope.finish())
             self.refined.emit(fixed)
         except Exception as e:
-            self.error.emit(str(e))
+            log.warning("폴더를 비교하지 못했습니다", exc_info=True)
+            self.error.emit(file_errors.read_failure(e, "", "폴더를"))
 
 
 def copy_pairs(pairs, progress=None):
@@ -331,7 +345,7 @@ def copy_pairs(pairs, progress=None):
             done += 1
             merged_rels.append(rel)
         except OSError as ex:
-            fails.append(f"{rel}: {ex}")
+            fails.append(f"{rel}: {file_errors.copy_line(ex, src, dst)}")
         if progress is not None:
             progress(i + 1, total)
     return done, fails, merged_rels
@@ -380,7 +394,7 @@ class StagedMergeWorker(QThread):
     그 경로를 두고 error 를 낸다. saved_stats 는 이 저장이 바꾼 직후의 상태다(앱이 쓴 것을 외부 변경으로 보지 않게).
     """
     done = pyqtSignal(int)
-    error = pyqtSignal(str)
+    error = pyqtSignal(object)
     ref_breaks = pyqtSignal(object)
 
     def __init__(self, path_a, path_b, diff_matrix, row_meta, staged: dict,
@@ -443,7 +457,9 @@ class StagedMergeWorker(QThread):
         except Exception as e:
             # 저장하는 동안 바뀐 파일을 읽다 난 오류도 원인은 외부 변경이다
             self.changed_path = changed_by(e, self.expect)
-            self.error.emit(str(e))
+            if not self.changed_path:
+                log.warning("저장하지 못했습니다: %s", self.path_a or self.path_b, exc_info=True)
+            self.error.emit(file_errors.save_failure(e, self.path_a or self.path_b, (self.src_path,)))
 
     def _plan_sheet(self, diff_matrix, row_meta, staged, sheet_name, col_meta) -> list:
         """한 시트의 쓸 것 → [(path, sheet, patches, insert_rows, delete_rows, del_cols,

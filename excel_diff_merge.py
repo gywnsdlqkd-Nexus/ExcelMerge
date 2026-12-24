@@ -64,6 +64,10 @@ def _set_windows_app_user_model_id():
         pass
 
 
+# 외부 도구가 '이 쪽에는 파일이 없음' 을 나타내는 이름
+_NO_FILE = ("nul", "\\\\.\\nul", "/dev/null")
+
+
 def _apply_command_line(win, argv=None):
     """P4V 등 외부 도구가 커맨드라인으로 넘긴 경로를 맞는 탭으로 연다.
 
@@ -71,19 +75,16 @@ def _apply_command_line(win, argv=None):
     기준(-b 또는 위치 인자 3개)이 있으면 3파일 비교 탭으로 연다.
     """
     path_a, path_b, base, result = _parse_args(argv)
-    a_is_dir = bool(path_a) and os.path.isdir(path_a)
-    b_is_dir = bool(path_b) and os.path.isdir(path_b)
-    a_is_file = bool(path_a) and os.path.isfile(path_a)
-    b_is_file = bool(path_b) and os.path.isfile(path_b)
     if base:
         # 3파일 비교 — 경로가 틀려도 화면이 무엇이 없는지 알려 준다(조용히 2파일로 바꾸지 않는다).
         win.open_merge3(path_a, base, path_b, result)
-    elif a_is_dir or b_is_dir:
-        win.open_folder_compare(path_a if a_is_dir else "",
-                                path_b if b_is_dir else "")
-    elif a_is_file or b_is_file:
-        win.open_file_compare(path_a if a_is_file else "",
-                              path_b if b_is_file else "")
+        return
+    # 없는 경로도 넘긴다 — 입력란에 그 경로가 보이고, 읽기 오류로 무엇이 없는지 알린다
+    path_a, path_b = ("" if p.lower() in _NO_FILE else p for p in (path_a, path_b))
+    if os.path.isdir(path_a) or os.path.isdir(path_b):
+        win.open_folder_compare(path_a, path_b)
+    elif path_a or path_b:
+        win.open_file_compare(path_a, path_b)
 
 
 # 본 창 클래스는 시작 화면을 띄운 **뒤에** 불러온다. 불러오기만 약 0.25초라 시작 화면이

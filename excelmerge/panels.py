@@ -3,11 +3,12 @@ import os
 
 from PyQt5.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel,
-    QFileDialog, QShortcut, QSizePolicy, QStyle, QSplitter,
+    QFileDialog, QMessageBox, QShortcut, QSizePolicy, QStyle, QSplitter,
 )
 from PyQt5.QtCore import Qt, pyqtSignal, QSize
 from PyQt5.QtGui import QKeySequence
 
+from . import file_errors
 from .merge_notes import READ_ONLY_HINT, is_read_only
 from .theme import CELL_DIFF_HL, DROP_HIGHLIGHT_QSS, ui_font
 from .widgets import (
@@ -314,6 +315,8 @@ class FilePanel(QWidget):
             self._emit_folder(p)
         elif os.path.isfile(p):
             self._on_file_dropped(p)
+        else:
+            QMessageBox.warning(self, "알림", file_errors.path_failure(p))
 
     def _browse(self):
         """찾아보기 — 네이티브 윈도우 파일 대화상자.

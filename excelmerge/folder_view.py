@@ -22,6 +22,7 @@ from PyQt5.QtGui import QBrush, QKeySequence
 from .folder_compare import (
     summarize, SAME, MODIFIED, ONLY_A, ONLY_B,
 )
+from . import file_errors
 from .workers import FolderScanWorker, FolderMergeWorker
 from .constants import DIR_A2B, DIR_B2A
 from .theme import (
@@ -187,6 +188,7 @@ class FolderCompareView(QWidget):
         self._staged_files: dict = {}
         self._listed_roots = None         # 지금 목록을 만든 (A, B) 폴더. 폴더를 바꿔 스캔 중이면 다르다
         self._scan_note = ""              # 이번 스캔에서 준비를 푼 파일 안내(요약 문구에 덧붙인다)
+        self._unread_note = ""            # 이번 스캔에서 읽지 못한 파일 · 폴더 안내(〃)
         self._merging = False             # 병합 실행(복사)이 도는 중
         self._merged_files: set = set()   # 병합 완료된 rel_path (연파랑 표시 + 필터 유지)
         self._diff_only = True            # 폴더 비교 기본: 변경점만 보기 ON
@@ -195,6 +197,7 @@ class FolderCompareView(QWidget):
         self._scan_worker = None          # 백그라운드 폴더 스캔 워커
         self._merge_worker = None         # 백그라운드 폴더 병합(복사) 워커
         self._scan_token = 0              # 낡은 스캔 결과 방어 토큰
+        self._listed_token = 0            # 지금 목록을 만든 스캔
         self._build_ui()
         self.setStyleSheet(APP_QSS)
         find_sc = QShortcut(QKeySequence("Ctrl+F"), self)
@@ -405,9 +408,14 @@ class FolderCompareView(QWidget):
         self._on_path_entered(side, edit)
 
     def _on_path_entered(self, side: str, edit):
-        """경로칸에 직접 입력한 폴더 경로 로드 (Enter). 폴더가 아니면 무시."""
+        """경로칸에 직접 입력한 폴더 경로 로드 (Enter). 열 수 없으면 이유를 알리고 그대로 둔다."""
         p = edit.text().strip().strip('"')
-        if p and os.path.isdir(p):
+        if not p:
+            return
+        failure = file_errors.folder_failure(p)
+        if failure:
+            QMessageBox.warning(self, "알림", failure)
+        else:
             self._on_folder_chosen(side, p)
 
     def _on_refresh(self):
@@ -419,7 +427,8 @@ class FolderCompareView(QWidget):
 
     def _set_side(self, side: str, path: str):
         path = os.path.abspath(path)
-        add_path_history(side, path)
+        if os.path.isdir(path):
+            add_path_history(side, path)
         # 폴더가 바뀌면 이전 병합 완료 표시는 의미가 없으므로 초기화.
         self._merged_files = set()
         if side == "a":
@@ -459,7 +468,7 @@ class FolderCompareView(QWidget):
         w.refined.connect(lambda ix, t=token: self._on_scan_refined(ix, t))
         w.progress.connect(self._on_scan_progress)
         w.refine_progress.connect(self._on_refine_progress)
-        w.error.connect(self._on_scan_error)
+        w.error.connect(lambda m, t=token: self._on_scan_error(m, t))
         w.finished.connect(w.deleteLater)
         self._scan_worker = w
         w.start()
@@ -484,9 +493,17 @@ class FolderCompareView(QWidget):
         self._say(f"변경 내용을 확인하는 중... {done:,}/{total:,}")
         self._progress(done, total)
 
-    def _on_scan_error(self, msg: str):
+    def _on_scan_error(self, msg, token):
+        if token != self._scan_token:
+            return
         self._end_progress()
-        self._say(f"폴더를 비교하지 못했습니다: {msg}")
+        if self._listed_token != token:      # 2단계(내용 비교)의 오류면 이번 목록은 그대로 쓴다
+            self._entries = []               # 옛 목록을 두면 없어진 폴더로 병합을 준비할 수 있다
+            self._listed_roots = (self._root_a, self._root_b)
+            self._drop_changed_staged()
+            self._set_nav_enabled(False)
+            self._populate_trees()
+        self._say(msg.line + self._scan_note)
 
     def _on_scan_done(self, entries, token, after=None, roots=None):
         # 더 새 스캔이 시작됐으면(낡은 결과) 무시 — 낡은 after 콜백도 폐기.
@@ -495,6 +512,8 @@ class FolderCompareView(QWidget):
         self._end_progress()
         self._entries = entries
         self._listed_roots = roots or (self._root_a, self._root_b)
+        self._listed_token = token
+        self._unread_note = self._note_unread(getattr(self._scan_worker, "unread", ()))
         self._drop_changed_staged()
         self._set_nav_enabled(bool(self._entries))
         self._populate_trees()
@@ -507,7 +526,17 @@ class FolderCompareView(QWidget):
         c = summarize(self._entries)
         return (f"폴더 비교 완료: 동일 {c[SAME]} · 변경 {c[MODIFIED]} · "
                 f"A에만 있음 {c[ONLY_A]} · B에만 있음 {c[ONLY_B]}  (전체 파일 {len(self._entries)}개)"
-                + self._scan_note)
+                + self._unread_note + self._scan_note)
+
+    def _note_unread(self, folders) -> str:
+        files = [e.rel_path for e in self._entries if e.error]
+        out = ""
+        if files:
+            out += f"  | ⚠ 읽지 못한 파일 {len(files)}개(변경으로 표시): {self._names(files)}"
+        if folders:
+            names = [os.path.basename(e.filename) for e in folders]
+            out += f"  | ⚠ 열지 못한 폴더 {len(names)}개(파일 목록에서 제외): {self._names(names)}"
+        return out
 
     def _drop_changed_staged(self):
         """새 목록에 준비 당시의 파일 쌍이 그대로 없는 준비를 푼다. 스캔 중에 건 준비도 여기서 거른다.
@@ -613,7 +642,7 @@ class FolderCompareView(QWidget):
             item.setText(0, name)
             color = DIFF_COLORS["merged"] if merged else FOLDER_STATUS_COLORS[entry.status]
             item.setBackground(0, QBrush(color))
-            item.setToolTip(0, present)
+            item.setToolTip(0, present + (f"\n읽지 못해 변경으로 표시합니다. {entry.error}" if entry.error else ""))
         elif merged:
             # 병합됨 표시(연파랑) — 반대쪽에 갓 복사돼 나타난 파일
             item.setText(0, name)

@@ -61,13 +61,12 @@ def test_load_notifications(qapp, inputs, monkeypatch, kind, action):
             win.close()
         qapp.processEvents()
         active = action == "active"
-        assert any("obsolete sentinel" in msg for msg in messages) == active
-        assert len(critical) == int(active and kind != "preview")
-        if critical:
-            assert critical == ["작업을 완료하지 못했습니다.\n\nobsolete sentinel"]
+        assert any("불러오지 못했습니다" in msg for msg in messages) == active
+        assert len(critical) == int(active)
         if active:
-            prefix = "파일을 불러오지 못했습니다" if kind == "preview" else "오류"
-            assert status.currentMessage() == f"{prefix}: obsolete sentinel"
+            head = ("왼쪽" if kind == "triple" else "A") + " 파일을 불러오지 못했습니다"
+            assert critical == [f"{head}.\n{inputs[0]}\n\n오류 정보: ValueError: obsolete sentinel"]
+            assert status.currentMessage() == f"{head}: 0.csv"
         if not active:
             assert all("7,654,321" not in msg for msg in messages)
             assert 7654321 not in numeric
@@ -140,6 +139,7 @@ def test_preview_result_keeps_other_tabs_progress(qapp, inputs, monkeypatch, fai
     win = MainWindow()
     first = win.tabs.currentWidget()
     other = win._new_tab()                   # 앞에 놓인다 — first 는 뒤에서 읽는다
+    monkeypatch.setattr(QMessageBox, "critical", lambda *args: None)
     entered = [threading.Event(), threading.Event()]
     resume = [threading.Event(), threading.Event()]
 
@@ -168,8 +168,8 @@ def test_preview_result_keeps_other_tabs_progress(qapp, inputs, monkeypatch, fai
         assert b.isRunning()
         assert not win.status._bar.isHidden() and win.status._bar.value() == 33
         if failure:
-            assert "preview sentinel" in first.status.currentMessage()
-            assert "preview sentinel" not in win.status.currentMessage()
+            assert "A 파일을 불러오지 못했습니다: 0.csv" in first.status.currentMessage()
+            assert "불러오지 못했습니다" not in win.status.currentMessage()
         else:
             assert first._preview_data["a"]
         resume[1].set()
@@ -327,7 +327,7 @@ def test_shutdown_delivers_running_save(qapp, tmp_path, monkeypatch, kind, failu
         assert len(messages) == 1
         if failure:
             assert "save sentinel" in messages[0]
-            assert "save sentinel" in view.status.currentMessage()
+            assert "파일을 저장하지 못했습니다" in view.status.currentMessage()
         else:
             assert messages == ["저장 완료"]
             assert view.status.currentMessage() == ("새 안내" if action == "message" else "")

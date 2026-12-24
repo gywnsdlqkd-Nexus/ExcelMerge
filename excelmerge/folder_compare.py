@@ -18,7 +18,7 @@ from .loaders import (
     SUPPORTED_EXTS, EXCEL_EXTS, align_tables, load_values_any, list_sheet_names,
     same_uncached_formulas, text_damage,
 )
-from . import native, native_read
+from . import file_errors, native, native_read
 
 # 상태 상수 — 뷰/테마가 색 매핑에 사용.
 SAME = "same"
@@ -45,13 +45,14 @@ class FolderEntry:
     path_b   : B 폴더 내 절대경로(없으면 "").
     status   : SAME | MODIFIED | ONLY_A | ONLY_B.
     """
-    __slots__ = ("rel_path", "path_a", "path_b", "status")
+    __slots__ = ("rel_path", "path_a", "path_b", "status", "error")
 
     def __init__(self, rel_path: str, path_a: str, path_b: str, status: str):
         self.rel_path = rel_path
         self.path_a = path_a
         self.path_b = path_b
         self.status = status
+        self.error = ""          # 읽지 못해 비교하지 못한 이유(있으면 status 는 MODIFIED)
 
     @property
     def name(self) -> str:
@@ -65,7 +66,7 @@ def _is_supported(name: str) -> bool:
     return os.path.splitext(name)[1].lower() in SUPPORTED_EXTS
 
 
-def scan_folder(root: str) -> dict:
+def scan_folder(root: str, unread: list = None) -> dict:
     """root 이하를 재귀 순회하며 지원 확장자 파일을 수집한다.
 
     반환: {rel_key: (rel_display, abs_path)}
@@ -76,7 +77,8 @@ def scan_folder(root: str) -> dict:
     if not root or not os.path.isdir(root):
         return result
     root = os.path.abspath(root)
-    for dirpath, _dirnames, filenames in os.walk(root):
+    onerror = None if unread is None else unread.append      # 열지 못한 하위 폴더(OSError)
+    for dirpath, _dirnames, filenames in os.walk(root, onerror=onerror):
         for fn in filenames:
             if not _is_supported(fn):
                 continue
@@ -86,7 +88,7 @@ def scan_folder(root: str) -> dict:
     return result
 
 
-def files_equal(path_a: str, path_b: str) -> bool:
+def files_equal(path_a: str, path_b: str, failed: list = None) -> bool:
     """두 파일이 바이트 단위로 동일한지. 크기가 다르면 즉시 False.
     청크 단위 스트리밍 비교로 **첫 불일치에서 즉시 중단**한다(구현: 해시 대신 직접 비교 —
     다른 파일을 끝까지 읽지 않아 빠름). 오류(권한/삭제 등)는 보수적으로 False(=변경 취급)."""
@@ -101,7 +103,9 @@ def files_equal(path_a: str, path_b: str) -> bool:
                     return False
                 if not ca:      # 둘 다 EOF (크기 동일 보장) → 완전 일치
                     return True
-    except OSError:
+    except OSError as e:
+        if failed is not None:
+            failed.append(e)
         return False
 
 
@@ -174,7 +178,7 @@ def _pair_same(path_a: str, path_b: str, *, native_scope=None) -> bool:
 
 
 def compare_folders(root_a: str, root_b: str, progress=None, deep: bool = True, *,
-                    native_scope=None) -> list:
+                    native_scope=None, unread: list = None) -> list:
     """A/B 폴더를 비교해 FolderEntry 리스트를 rel_path 정렬 순으로 반환한다.
 
     한쪽 root가 비어 있으면(폴더 미지정) 반대쪽 파일만 only_* 로 나열한다.
@@ -192,15 +196,15 @@ def compare_folders(root_a: str, root_b: str, progress=None, deep: bool = True, 
     if own_scope:
         native_scope = native.Scope("read:folder-deep")
     try:
-        return _compare_folders(root_a, root_b, progress, deep, native_scope)
+        return _compare_folders(root_a, root_b, progress, deep, native_scope, unread)
     finally:
         if own_scope:
             log.info(native_scope.finish())
 
 
-def _compare_folders(root_a, root_b, progress, deep, native_scope):
-    a_map = scan_folder(root_a)
-    b_map = scan_folder(root_b)
+def _compare_folders(root_a, root_b, progress, deep, native_scope, unread=None):
+    a_map = scan_folder(root_a, unread)
+    b_map = scan_folder(root_b, unread)
 
     keys = sorted(set(a_map) | set(b_map))
     matched = [k for k in keys if k in a_map and k in b_map]
@@ -208,10 +212,15 @@ def _compare_folders(root_a, root_b, progress, deep, native_scope):
     def _classify(key):
         pa, pb = a_map[key][1], b_map[key][1]
         # deep=False: 바이트 비교까지만(빠름). 재저장 오탐 보정은 refine_modified 가 뒤에서 한다.
-        same = _pair_same(pa, pb, native_scope=native_scope) if deep else files_equal(pa, pb)
+        failed: list = []
+        same = _pair_same(pa, pb, native_scope=native_scope) if deep else files_equal(pa, pb, failed)
+        if failed:
+            bad = next((p for p in (pa, pb) if p == failed[0].filename), "")
+            errors[key] = file_errors.read_reason(failed[0], bad)[0] or str(failed[0])
         return key, SAME if same else MODIFIED
 
     status_map: dict = {}
+    errors: dict = {}
     if matched:
         total = len(matched)
         done = 0
@@ -228,6 +237,7 @@ def _compare_folders(root_a, root_b, progress, deep, native_scope):
         b = b_map.get(key)
         if a and b:
             entries.append(FolderEntry(a[0], a[1], b[1], status_map[key]))
+            entries[-1].error = errors.get(key, "")
         elif a:
             entries.append(FolderEntry(a[0], a[1], "", ONLY_A))
         else:
@@ -244,7 +254,7 @@ def refine_modified(entries: list, progress=None, *, native_scope=None) -> list:
 
     깊은 판정 결과는 _pair_same 과 같은 캐시에 넣어, 다음 스캔(deep=True 포함)이 즉시 끝나게 한다."""
     targets = [(i, e.path_a, e.path_b) for i, e in enumerate(entries)
-               if e.status == MODIFIED and e.path_a and e.path_b]
+               if e.status == MODIFIED and e.path_a and e.path_b and not e.error]
     if not targets:
         return []
 

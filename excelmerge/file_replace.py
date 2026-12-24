@@ -31,6 +31,7 @@ _RETRIES = {_ACCESS_DENIED: 3, 1175: 10, 1176: 10, 1177: 10}
 
 class FileChangedError(Exception):
     """비교한 뒤 외부에서 바뀐 파일이라 쓰지 않았다. path = 바뀐 파일."""
+    explained = True                 # 문구를 그대로 보인다(file_errors.explained)
 
     def __init__(self, path: str):
         super().__init__(f"파일이 외부에서 변경되어 저장을 중단했습니다.\n{path}")
@@ -39,6 +40,7 @@ class FileChangedError(Exception):
 
 class OriginalMovedError(OSError):
     """원래 파일이 다른 이름으로 남아 있다 — 문구에 그 위치가 있으므로 화면에 그대로 보여야 한다."""
+    explained = True
 
 
 def file_stat(path: str):

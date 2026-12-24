@@ -12,6 +12,7 @@ from .colref import get_column_letter, column_index_from_string
 
 from . import native, ooxml, row_shift
 from .constants import ErrorText
+from .file_errors import explained
 from .file_replace import replace_file
 from .logutil import log
 
@@ -847,9 +848,9 @@ def _verify_saved(tmp_path: str, before, patches: dict, insert_rows=None,
             if any(not compare(*pair) for pair in load_pairs_same_way(base_path, tmp_path, sheet_name)):
                 bad = []
     if bad:
-        raise ValueError(
+        raise explained(ValueError(
             "저장 결과를 확인하는 중 오류가 발견되어 저장을 중단했습니다. 원본 파일은 변경되지 않았습니다." + \
-            chr(10) + chr(10).join(bad))
+            chr(10) + chr(10).join(bad)))
 
 
 def _before_values(path: str, sheet_name):
@@ -934,7 +935,7 @@ def _write_patches_to_file(
             sheet_path = _resolve_sheet_path(zin, sheet_name)
             # 시트를 해결하지 못하면 패치가 조용히 유실된다 — 데이터 손실 대신 오류로 노출.
             if sheet_path not in zin.namelist():
-                raise ValueError(f"워크시트를 찾을 수 없습니다: {sheet_path}")
+                raise explained(ValueError(f"워크시트를 찾을 수 없습니다: {sheet_path}"))
 
             # 시트 이름은 **루프 밖에서** 한 번만 읽는다. 아래 루프 안에서 읽으면
             # zipfile 이 'Bad magic number for file header' 로 깨진다(멤버를 훑는
@@ -1271,8 +1272,8 @@ def _resolve_sheet_path(zin: zipfile.ZipFile, sheet_name) -> str:
     if sheet_name:
         p = _find_sheet_path_by_name(zin, sheet_name)
         if p is None:
-            raise ValueError(f"파일에 '{sheet_name}' 시트가 없어 저장할 수 없습니다. "
-                             f"해당 시트의 병합 준비를 취소한 후 다시 저장하세요.")
+            raise explained(ValueError(f"파일에 '{sheet_name}' 시트가 없어 저장할 수 없습니다. "
+                                       f"해당 시트의 병합 준비를 취소한 후 다시 저장하세요."))
         return p
     return _find_active_sheet_path(zin)
 
@@ -2029,9 +2030,10 @@ def _check_text_lengths(patches, insert_rows) -> None:
     texts = [v for v in (patches or {}).values()] + [c[1] for cells in insert_rows or () for c in cells]
     for text in texts:
         if text and len(text) > _MAX_TEXT // 2 and len(text.encode("utf-16-le", "surrogatepass")) // 2 > _MAX_TEXT:
-            raise ValueError(f"셀 하나에 저장할 수 있는 최대 글자 수({_MAX_TEXT:,}자)를 초과하는 값이 있어 저장할 수 없습니다. "
-                             f"원본 파일은 변경되지 않았습니다.\n값: {text[:30]}…\n"
-                             "해당 셀을 병합 준비에서 제외한 후 다시 저장하세요.")
+            raise explained(ValueError(
+                f"셀 하나에 저장할 수 있는 최대 글자 수({_MAX_TEXT:,}자)를 초과하는 값이 있어 저장할 수 없습니다. "
+                f"원본 파일은 변경되지 않았습니다.\n값: {text[:30]}…\n"
+                "해당 셀을 병합 준비에서 제외한 후 다시 저장하세요."))
 
 
 def _set_cell_value(c_el, new_val: str, src=None):
@@ -2842,8 +2844,8 @@ def _append_rows(sheetdata, insert_rows, insert_kinds=None) -> list:
     added = []
     by_num, next_row = _append_slot(sheetdata, insert_rows)
     if next_row + len(insert_rows) - 1 > row_shift.MAX_ROW:
-        raise ValueError(f"시트의 최대 행 수({row_shift.MAX_ROW:,}행)를 초과하여 새 행을 추가할 수 없습니다. "
-                         "원본 파일은 변경되지 않았습니다.")
+        raise explained(ValueError(f"시트의 최대 행 수({row_shift.MAX_ROW:,}행)를 초과하여 새 행을 추가할 수 없습니다. "
+                                   "원본 파일은 변경되지 않았습니다."))
     for i, cells in enumerate(insert_rows):
         kinds = insert_kinds[i] if (insert_kinds and i < len(insert_kinds)) else {}
         row_el = by_num.get(next_row)

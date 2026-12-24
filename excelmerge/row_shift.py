@@ -950,6 +950,7 @@ def _vml_part(data: bytes, dele, heights, controls):
 
 class TableEditError(ValueError):
     """표를 Excel 이 열 수 없는 모양으로 바꾸려 했다 — 쓰지 않고 이유를 알린다."""
+    explained = True                 # 문구를 그대로 보인다(file_errors.explained)
 
 
 _KEEP_ONE = "표에서 삭제할 행 중 하나 이상을 병합 준비에서 제외한 후 다시 저장하세요."

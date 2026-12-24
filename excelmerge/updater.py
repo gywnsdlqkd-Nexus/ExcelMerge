@@ -26,7 +26,7 @@ from urllib.parse import urlparse, urlencode
 from PyQt5.QtCore import QThread, QTimer, pyqtSignal
 from PyQt5.QtWidgets import QApplication, QMessageBox, QProgressDialog
 
-from . import __version__
+from . import __version__, file_errors
 from .constants import appdata_path
 from .logutil import log
 
@@ -206,7 +206,7 @@ def _open(url: str, timeout: int, headers=None):
     if m:
         sep = "&" if "?" in url else "?"
         return opener.open(url + f"{sep}confirm={m.group(1).decode()}", timeout=timeout)
-    raise RuntimeError("업데이트 파일을 다운로드하지 못했습니다.")
+    raise file_errors.explained(RuntimeError("업데이트 파일을 다운로드하지 못했습니다."))
 
 
 # ── 워커 ─────────────────────────────────────────────────────────────────────
@@ -265,7 +265,7 @@ class UpdateDownloadWorker(QThread):
                         got += len(chunk)
                         self.progress.emit(got, total)
             if self.sha256 and _sha256(tmp) != self.sha256:
-                raise ValueError("다운로드한 파일이 손상되었습니다. 다시 시도하세요.")
+                raise file_errors.explained(ValueError("다운로드한 파일이 손상되었습니다. 다시 시도하세요."))
             self.done.emit(tmp)
         except Exception as e:
             try:
@@ -273,7 +273,8 @@ class UpdateDownloadWorker(QThread):
                     os.remove(tmp)
             except OSError:
                 pass
-            self.error.emit(str(e))
+            log.warning("업데이트를 다운로드하지 못했습니다", exc_info=True)
+            self.error.emit(file_errors.download_reason(e))
 
 
 # ── 적용 ─────────────────────────────────────────────────────────────────────
@@ -576,7 +577,7 @@ def _download_and_apply(win, manifest):
         try:
             digest = _sha256(path)
         except OSError as e:
-            return _err(str(e))
+            return _err(file_errors.download_reason(e))
         _close()
         _ready.clear()
         _ready.update(manifest=dict(manifest), path=path, sha256=digest)

@@ -85,6 +85,7 @@ excelmerge/
   loaders.py               값 로딩(calamine → openpyxl 폴백) · 시트명 · 수식 플래그
   xlsx_writer.py           sheet XML 직접 패치 저장(수식/서식 보존)
   file_replace.py          파일을 안전하게 바꾸기(저장 · 폴더 병합 공용, 외부 변경 확인)
+  file_errors.py           읽기 · 저장 · 복사 실패의 원인과 안내 문구
   value_types.py           .xls · .xlsb · CSV 등에서 가져온 값의 종류(날짜 · 참거짓 …) 결정
   folder_compare.py        폴더 비교 백엔드(바이트→내용 비교, 스레드풀)
   uasset_parser.py         UE5 DataTable .uasset 파서

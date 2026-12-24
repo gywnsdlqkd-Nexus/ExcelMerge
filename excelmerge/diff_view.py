@@ -495,11 +495,11 @@ class DiffView(QWidget, ChangeNav):
         self._drop_sheet_state()
         if path_a:
             self.panel_a.set_path(path_a)
-            if record:
+            if record and os.path.isfile(path_a):
                 add_path_history("a", path_a)
         if path_b:
             self.panel_b.set_path(path_b)
-            if record:
+            if record and os.path.isfile(path_b):
                 add_path_history("b", path_b)
         pa = self.panel_a.get_path()
         pb = self.panel_b.get_path()
@@ -536,7 +536,10 @@ class DiffView(QWidget, ChangeNav):
     # ── 파일 미리보기 (비교 전 단독 표시) ────────────────────────────────────────
 
     def _reset_compare_state(self):
-        """비교 결과를 초기화하고 버튼 상태를 되돌린다."""
+        """비교 결과를 초기화하고 버튼 상태를 되돌린다. 표와 원본도 비운다 — 남기면 새 경로 아래에 앞 파일이 보이고,
+        키를 바꾸면 그 원본으로 다시 비교했다."""
+        self._raw_data = {"a": [], "b": []}
+        self._compared_paths = self._compared_stats = None
         self._diff_matrix = []
         self._row_masks = []
         self._diff_row_meta = []
@@ -551,10 +554,10 @@ class DiffView(QWidget, ChangeNav):
         self._excluded_cols.clear()
         self.panel_a.table.set_excluded_cols(self._excluded_cols)
         self.panel_b.table.set_excluded_cols(self._excluded_cols)
-        self.panel_a._row_meta = []
-        self.panel_b._row_meta = []
-        self.panel_a._staged_display = {}
-        self.panel_b._staged_display = {}
+        for p in (self.panel_a, self.panel_b):
+            p._row_meta = []
+            p._staged_display = {}
+            p.preview([])
         self.diff_only_btn.setChecked(False)
         self.diff_only_btn.setEnabled(False)
         self.prev_diff_btn.setEnabled(False)
@@ -870,7 +873,7 @@ class DiffView(QWidget, ChangeNav):
         ctx = (path, self._current_sheet)
         connect_read(self, worker, lambda: self._preview_workers[side] is worker,
                      lambda s, data: self._on_preview_done(s, data, ctx),
-                     error=self._on_preview_error, progress=self._read_message,
+                     error=lambda msg: self._on_preview_error(msg, side), progress=self._read_message,
                      progress_n=self._read_progress)
         self._preview_workers[side] = worker
         worker.start()
@@ -882,9 +885,13 @@ class DiffView(QWidget, ChangeNav):
     def _read_progress(self, done, total):
         self.status.set_progress(done, total, owner=self._read_owner)
 
-    def _on_preview_error(self, msg: str):
+    def _on_preview_error(self, msg, side: str):
         self.status.end_progress(owner=self._read_owner)
-        self.status.showMessage(f"파일을 불러오지 못했습니다: {msg}")
+        self._preview_data[side] = []
+        self.panels[side].preview([])        # 앞 파일의 표를 새 경로 아래에 남기지 않는다
+        self._set_find_enabled(any(self._preview_data.values()))
+        self.status.showMessage(getattr(msg, "line", "") or f"오류: {msg}")
+        QMessageBox.critical(self, "오류", msg)
 
     def _on_preview_done(self, side: str, data: list[list], ctx=None):
         # 로딩 중 파일/시트가 바뀌었으면(낡은 워커) 무시 — 현재 화면 오염 방지.
@@ -2441,7 +2448,7 @@ class DiffView(QWidget, ChangeNav):
         if note:
             self.status.showMessage(note)
 
-    @pyqtSlot(str)
+    @pyqtSlot(object)
     def _on_save_error(self, msg: str):
         self._save_in_flight = False
         self._saving_jobs = []
@@ -2687,9 +2694,12 @@ class DiffView(QWidget, ChangeNav):
         if self._pending_sheet_diff and self._sheet_check == "busy":
             self._set_sheet_check("failed")      # 첫 비교가 끝나야 시작하는 판정 — 아직 돌지 않았다
         self.status.end_progress(owner=self._save_owner if saving else self._read_owner)
+        if not self._diff_matrix and not saving:
+            self._reset_compare_state()
         self._set_buttons_enabled(True)
-        self.status.showMessage(f"오류: {msg}")
-        QMessageBox.critical(self, "오류", f"작업을 완료하지 못했습니다.\n\n{msg}")
+        line = getattr(msg, "line", "")
+        self.status.showMessage(line or f"오류: {msg}")
+        QMessageBox.critical(self, "오류", msg if line else f"작업을 완료하지 못했습니다.\n\n{msg}")
 
     def _undo(self):
         """Ctrl+Z — 병합 준비/준비 취소를 한 단계씩 되돌린다.
