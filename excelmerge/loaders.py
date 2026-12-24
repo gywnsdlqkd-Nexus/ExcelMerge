@@ -19,7 +19,8 @@ from collections import OrderedDict
 from itertools import chain
 
 from . import cell_scan, ooxml
-from .constants import ErrorText, bool_to_str
+from .constants import (ErrorText, bool_to_str, KIND_ARRAY, KIND_BOOL, KIND_NULL, KIND_NUMBER, KIND_OBJECT,
+                        KIND_TEXT)
 from .file_errors import explained
 from .uasset_parser import load_uasset_as_matrix
 from .logutil import log
@@ -538,31 +539,41 @@ def _json_value_to_str(v) -> str:
     return json.dumps(v, ensure_ascii=False)
 
 
-def _flatten_json(node, prefix: str = "") -> list[tuple[str, str]]:
+_ABSENT = object()      # 레코드에 없는 항목 — 값으로는 빈 셀이지만 종류는 알 수 없다
+_JSON_KINDS = {str: KIND_TEXT, bool: KIND_BOOL, int: KIND_NUMBER, float: KIND_NUMBER, type(None): KIND_NULL,
+               dict: KIND_OBJECT, list: KIND_ARRAY}
+
+
+def _json_kind(v) -> str:
+    """_json_value_to_str 자리에 넣으면 같은 모양의 표에 값 대신 종류 이름이 담긴다(json_kinds)."""
+    return _JSON_KINDS.get(type(v), "")
+
+
+def _flatten_json(node, prefix: str = "", value=_json_value_to_str) -> list[tuple[str, str]]:
     """객체/배열을 점-경로 평탄화 — `[ (경로, 값문자열), ... ]`. 폴백 표기용."""
     rows: list[tuple[str, str]] = []
     if isinstance(node, dict):
         if not node:
-            rows.append((prefix or "(empty object)", "{}"))
+            rows.append((prefix or "(empty object)", value(node)))
             return rows
         for k, v in node.items():
             key = f"{prefix}.{k}" if prefix else str(k)
             if isinstance(v, (dict, list)):
-                rows.extend(_flatten_json(v, key))
+                rows.extend(_flatten_json(v, key, value))
             else:
-                rows.append((key, _json_value_to_str(v)))
+                rows.append((key, value(v)))
     elif isinstance(node, list):
         if not node:
-            rows.append((prefix or "(empty array)", "[]"))
+            rows.append((prefix or "(empty array)", value(node)))
             return rows
         for i, v in enumerate(node):
             key = f"{prefix}[{i}]" if prefix else f"[{i}]"
             if isinstance(v, (dict, list)):
-                rows.extend(_flatten_json(v, key))
+                rows.extend(_flatten_json(v, key, value))
             else:
-                rows.append((key, _json_value_to_str(v)))
+                rows.append((key, value(v)))
     else:
-        rows.append((prefix or "(value)", _json_value_to_str(node)))
+        rows.append((prefix or "(value)", value(node)))
     return rows
 
 
@@ -601,7 +612,7 @@ def _json_sections(node) -> dict:
     return {k: len(v) for k, v in node.items() if v == [] or _is_records(v)}
 
 
-def _json_extra_rows(node: dict, section: str) -> list[tuple[str, str]]:
+def _json_extra_rows(node: dict, section: str, value=_json_value_to_str) -> list[tuple[str, str]]:
     """표로 쓴 항목을 뺀 나머지 → [(경로, 값)]. 객체 모음은 객체 하나를 한 행(JSON 글자)으로 둔다 —
     필드까지 펼치면 큰 항목이 수십만 행이 된다."""
     rows: list[tuple[str, str]] = []
@@ -611,12 +622,12 @@ def _json_extra_rows(node: dict, section: str) -> list[tuple[str, str]]:
             items = ([(f"{path}.{k}", x) for k, x in v.items()] if isinstance(v, dict)
                      else [(f"{path}[{i}]", x) for i, x in enumerate(v)])
             if all(isinstance(x, dict) for _p, x in items):
-                rows.extend((p, _json_value_to_str(x)) for p, x in items)
+                rows.extend((p, value(x)) for p, x in items)
             else:
                 for p, x in items:
                     walk(x, p)
         else:
-            rows.append((path, _json_value_to_str(v)))
+            rows.append((path, value(v)))
 
     for k, v in node.items():
         if k != section:
@@ -894,7 +905,8 @@ def with_extra_keys(data, col):
 
 
 def load_json_as_matrix(path: str, progress=None, section: str | None = None,
-                        columns: list | None = None) -> list[list[str]]:
+                        columns: list | None = None, value=_json_value_to_str,
+                        absent="") -> list[list[str]]:
     """JSON 파일을 비교용 2D 매트릭스로 변환(JsonTable).
     - 객체 배열([ {...}, ... ]) 또는 그 배열을 감싼 객체({"K": [ {...}, ... ]}) 이면:
       첫 행=키 union(객체 등장 순서 보존), 이후 각 객체를 한 행으로 — 표 형태 행 단위 비교.
@@ -903,6 +915,7 @@ def load_json_as_matrix(path: str, progress=None, section: str | None = None,
     - 그 외(객체/스칼라/스칼라 배열 등)는 점-경로 평탄화로 [경로, 값] 2열 폴백.
     section 을 주면 그 항목을 표로 쓴다(align_json_tables 가 표를 맞출 때). 그 배열이
     비어 있으면 columns 를 머리글로 쓴다.
+    value 는 JSON 값 하나를 셀 글자로 바꾸는 함수, absent 는 레코드에 없는 항목 대신 넘기는 값이다(json_kinds).
     progress(done_rows, total_rows) 콜백을 주면 행 변환 중 주기적으로 호출한다(대형 파일 진행 표시).
     """
     node = _json_load(path)
@@ -927,14 +940,14 @@ def load_json_as_matrix(path: str, progress=None, section: str | None = None,
                     keys.append(k)
         if not records:
             keys = list(columns or [])
-        extra = _json_extra_rows(node, section) if isinstance(node, dict) else []
+        extra = _json_extra_rows(node, section, value) if isinstance(node, dict) else []
         pad = [""] if extra else []             # 표 밖의 값 열
         total = len(records)
         width = len(keys) or bool(extra)        # 열 없는 표에도 경로를 둘 첫 열은 있어야 한다
         head = keys or [""] * width
         matrix = JsonTable([head + [JSON_EXTRA_COL] if extra else list(keys)])
         for i, obj in enumerate(records):
-            row = [_json_value_to_str(obj.get(k, "")) for k in keys]
+            row = [value(obj.get(k, absent)) for k in keys]
             matrix.append(row + pad if pad else row)
             # 2048행마다 진행 보고(콜백 오버헤드 최소화, 실제 스로틀은 워커가 처리).
             if progress is not None and (i & 0x7FF) == 0:
@@ -949,10 +962,17 @@ def load_json_as_matrix(path: str, progress=None, section: str | None = None,
 
     # 폴백: 평탄화 2열
     matrix = JsonTable([["path", "value"]])
-    for path_str, val in _flatten_json(node):
+    for path_str, val in _flatten_json(node, value=value):
         matrix.append([path_str, val])
     matrix.sections = sections
     return matrix
+
+
+def json_kinds(path: str, table) -> list:
+    """table(화면에 쓴 JsonTable)과 같은 모양의 표 — 값 자리에 종류 이름(constants.KIND_*)이 있다. 레코드에 없는
+    항목은 종류를 알 수 없어 "" 이고, 열 이름과 경로는 그대로다."""
+    kinds = load_json_as_matrix(path, section=table.section, columns=table.columns, value=_json_kind, absent=_ABSENT)
+    return with_extra_keys(kinds, table.path_col)
 
 
 def align_json_tables(paths, tables) -> list:

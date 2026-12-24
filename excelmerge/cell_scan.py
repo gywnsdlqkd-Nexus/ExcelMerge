@@ -4,6 +4,7 @@
 · escaped_results   : 글자 결과(t="str") 가운데 _x000D_ 처럼 적힌 것의 실제 글자 — 두 도구 모두 적힌 그대로 준다.
 · uncached_formulas : 계산 결과가 저장되지 않은 수식(<f> 만 있고 <v> 가 비어 있음) — 보고서 생성 도구가 쓴 파일에
                       흔하다. 값 읽기로는 빈 셀과 구분되지 않는다. 결과가 빈 글자인 수식(t="str")은 넣지 않는다.
+· formulas_and_texts: 모든 수식과 글자 칸의 자리 — 값은 같은데 수식이나 종류가 다른 셀을 찾을 때 쓴다.
 · array_ranges      : 여러 칸을 채우는 배열 수식의 범위. 첫 칸에만 <f> 가 있어 나머지는 일반 값처럼 보인다.
 
 큰 시트에서도 싸야 한다(비교마다 돈다). 칸을 모두 풀지 않고 해당 칸의 자리만 찾아 앞뒤를 읽는다. 셀에 좌표(r)가
@@ -11,6 +12,7 @@
 """
 import functools
 import html
+import io
 import re
 
 _TAG_C = re.compile(rb"<(?:[A-Za-z_][\w.-]*:)?c((?:\s[^<>]*?)?)(/?)>")
@@ -208,6 +210,75 @@ def _shared_masters(data, begin, end) -> dict:
     return out
 
 
+_CHUNK = 1 << 19
+
+
+@functools.lru_cache(maxsize=8)
+def _cell_res(p: bytes) -> tuple:
+    """(수식이 있는 칸, 글자 칸) — 좌표가 첫 속성인 보통 모양만 찾는다. p = 이름공간 접두."""
+    p = re.escape(p)
+    head = rb"<" + p + rb'c r="([A-Za-z]{1,3})(\d{1,7})"'
+    return (re.compile(head + rb"[^>]*>\s*<" + p + rb"f([^>]*?)(?:/>|>([^<]*)</" + p + rb"f\s*>)"),
+            re.compile(head + rb'[^>]*?\st="(?:s|str|inlineStr)"'))
+
+
+def formulas_and_texts(data: bytes, step=lambda _n: None) -> tuple:
+    """시트의 모든 수식과 글자 칸 → ({(행, 열): (본문, 행 차이, 열 차이)}, {행: 글자 칸이 있는 열들의 비트}).
+
+    수식의 모양은 uncached_formulas 와 같다. 512KB 마다 step(지금까지 찾은 수식 수)를 부른다 — 예외를 던지면 거기서
+    멈춘다."""
+    head = _SHEET_DATA.search(data)
+    end = data.rfind(b"</" + head.group(1) + b"sheetData") if head is not None else -1
+    if end < 0:
+        return {}, {}
+    try:
+        return _scan_cells(data, head.group(1), head.end(), end, step)
+    except _Irregular:
+        step(0)
+        texts = {}
+        for r, c, el in _cells(data):
+            if el.get("t") in ("s", "str", "inlineStr"):
+                texts[r] = texts.get(r, 0) | 1 << c
+        return _formulas(data, lambda _el: True), texts
+
+
+def _scan_cells(data, p, pos, end, step) -> tuple:
+    formulas, masters, followers, texts, bits = {}, {}, {}, {}, {}
+    f_cell, t_cell = _cell_res(p)
+    cell, f_tag, row_end = b"<" + p + b"c", b"<" + p + b"f", b"</" + p + b"row>"
+    while pos < end:
+        step(len(formulas) + len(followers))
+        stop = data.find(row_end, min(pos + _CHUNK, end), end)
+        stop = end if stop < 0 else stop
+        if (data.count(cell + b' r="', pos, stop) != sum(data.count(cell + ch, pos, stop)
+                                                         for ch in (b" ", b">", b"/", b"\t", b"\n", b"\r"))
+                or data.find(b"<!", pos, stop) >= 0):
+            raise _Irregular
+        if data.find(f_tag, pos, stop) >= 0:
+            for letters, r, attrs, body in f_cell.findall(data, pos, stop):
+                at = (int(r) - 1, _col(letters))
+                if _SHARED.search(attrs):
+                    si = _SI.search(attrs)
+                    if si is None:
+                        raise _Irregular
+                    if not body:
+                        followers[at] = si.group(1)
+                        continue
+                    masters[si.group(1)] = (_text(body), *at)
+                formulas[at] = (_text(body), 0, 0)
+        for letters, r in t_cell.findall(data, pos, stop):
+            bit = bits.get(letters)
+            if bit is None:
+                bit = bits[letters] = 1 << _col(letters)
+            r = int(r) - 1
+            texts[r] = texts.get(r, 0) | bit
+        pos = stop + 1
+    for at, si in followers.items():
+        body, r, c = masters.get(si, ("", *at))
+        formulas[at] = (body, at[0] - r, at[1] - c)
+    return formulas, texts
+
+
 def formula_text(pos: tuple, formula: tuple) -> str:
     """uncached_formulas 의 값 하나 → 그 칸의 수식 글자('=' 없이)."""
     body, dr, dc = formula
@@ -244,10 +315,9 @@ def _child(el, name) -> str:
 def _cells(data):
     """시트의 모든 칸 (행, 열, <c>) — 좌표가 없는 행 · 칸은 calamine 처럼 앞에서부터 센다."""
     from lxml import etree
-    sd = next((el for el in etree.fromstring(data, etree.XMLParser(huge_tree=True)) if _local(el) == "sheetData"), ())
     r = 0
-    for row in sd:
-        if _local(row) != "row":
+    for _event, row in etree.iterparse(io.BytesIO(data), tag="{*}row", huge_tree=True):
+        if _local(row.getparent()) != "sheetData":
             continue
         r = int(row.get("r")) - 1 if (row.get("r") or "").isdigit() else r
         c = 0
@@ -259,6 +329,9 @@ def _cells(data):
             yield (*pos, el)
             c = pos[1] + 1
         r += 1
+        row.clear()                             # 다 본 행은 버린다 — 큰 시트를 통째로 들면 XML 의 수십 배를 쓴다
+        while row.getprevious() is not None:
+            del row.getparent()[0]
 
 
 def _formulas(data, keep, wanted=None) -> dict:

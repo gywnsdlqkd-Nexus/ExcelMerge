@@ -38,6 +38,10 @@ class ErrorText(str):
     __slots__ = ()
 
 
+# 값의 종류 이름 — 화면의 글자는 같고 종류만 다른 셀을 알릴 때 쓴다(value_notes). JSON 만 쓰는 이름은 아래 줄.
+KIND_TEXT, KIND_NUMBER, KIND_BOOL, KIND_DATE, KIND_ERROR = "텍스트", "숫자", "참/거짓", "날짜", "오류 값"
+KIND_NULL, KIND_OBJECT, KIND_ARRAY = "null", "객체", "배열"
+
 # diff 셀 상태 — compute_diff가 diff_matrix 각 셀 튜플의 첫 요소로 채운다.
 STATUS_SAME = "same"
 STATUS_ADDED = "added"
