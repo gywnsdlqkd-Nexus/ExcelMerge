@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """묶은 키를 되찾는 규칙(v241) — 기억은 그 파일 자신의 것이고, 고른 그 열임이 확실할 때만 쓴다. 합성 데이터만 쓴다."""
 import json
+import os
 import threading
 import time
 
@@ -556,6 +557,34 @@ def test_two_saves_of_one_file_never_share_a_temporary_file(tmp_path):
     from excelmerge.file_replace import temp_beside
     names = {temp_beside(str(tmp_path / "a.xlsx"), ext) for ext in (".tmp_merge", ".em_sheets") for _ in range(20)}
     assert len(names) == 40 and all(n.endswith((".tmp_merge", ".em_sheets")) for n in names)
+
+
+def test_only_one_of_two_saves_replaces_the_file(tmp_path, monkeypatch):
+    """둘 다 '바뀌지 않았다' 를 확인한 뒤 차례로 덮으면, 저장했다고 알린 앞 저장이 사라진다."""
+    from excelmerge import file_replace as fr
+    dst = tmp_path / "a.xlsx"
+    dst.write_text("old")
+    os.utime(dst, (1, 1))
+    expect, got, check = {str(dst): fr.file_stat(str(dst))}, {}, fr.changed_file
+
+    def slow(e):
+        out = check(e)
+        time.sleep(0.2)
+        return out
+    monkeypatch.setattr(fr, "changed_file", slow)
+
+    def save(name):
+        src = tmp_path / f"{name}.tmp"
+        src.write_text(name)
+        try:
+            fr.replace_file(str(src), str(dst), expect=expect)
+            got[name] = True
+        except fr.FileChangedError:
+            got[name] = False
+    ts = [threading.Thread(target=save, args=(n,)) for n in ("one", "two!")]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert sorted(got.values()) == [False, True] and got[dst.read_text()]
 
 
 # ── 두 파일에서 함께 고른 키 ─────────────────────────────────────────────────────

@@ -13,6 +13,7 @@ import stat
 import struct
 import sys
 import tempfile
+import threading
 import time
 import uuid
 
@@ -314,6 +315,9 @@ def _put_back(old: str, src: str, dst: str, timeout: float = 3.0) -> bool:
                                  + old) from e
 
 
+_REPLACING = threading.Lock()      # 한 파일을 두 탭이 함께 저장하면, 둘 다 '그대로다' 를 확인한 뒤 차례로 덮어 앞 저장이 사라진다
+
+
 def replace_file(src: str, dst: str, timeout: float = 3.0, *, expect=None):
     """다 쓴 임시 파일로 원본을 바꾼다 → 바꾼 뒤의 file_stat. Windows 는 누가 원본을 **읽는 중이면** 바꾸지 못한다 —
     시트 탭 색칠처럼 뒤에서 읽던 것이 끝나길 잠깐 기다린다. 계속 막혀 있으면 오류를 낸다.
@@ -323,29 +327,30 @@ def replace_file(src: str, dst: str, timeout: float = 3.0, *, expect=None):
     end = time.monotonic() + timeout
     tries = 0
     while True:
-        changed = changed_file(expect)
-        if changed is not None:
-            raise FileChangedError(changed)
-        late = time.monotonic() >= end
-        err = 0
-        if sys.platform == "win32" and os.path.isfile(dst) and not os.path.islink(dst):
-            err = _open_for_writing(dst) or _swap_linked(src, dst, expect, end)
-            if err is None:
-                err = _swap_keeping(src, dst, expect)
-            if not err:
-                return file_stat(dst)
-            tries += err not in _IN_USE
-            late = late or err == _ACCESS_DENIED and tries > 5   # 사용 중이 아니라 권한 문제다 — 기다려도 풀리지 않는다
-        # 막힌 것이 풀리길 기다린다. 그 밖(지원하지 않는 파일 시스템 등)은 바로, 끝내 안 되면 마지막에 os.replace 로.
-        if late or not (err in _IN_USE or tries < _RETRIES.get(err, 0)):
-            try:
-                os.replace(src, dst)
-                return file_stat(dst)
-            except PermissionError as e:
-                if late:
-                    if err in (32, 33):          # os.replace 는 '액세스 거부' 로만 알린다
-                        raise ctypes.WinError(err) from None
-                    raise e
+        with _REPLACING:
+            changed = changed_file(expect)
+            if changed is not None:
+                raise FileChangedError(changed)
+            late = time.monotonic() >= end
+            err = 0
+            if sys.platform == "win32" and os.path.isfile(dst) and not os.path.islink(dst):
+                err = _open_for_writing(dst) or _swap_linked(src, dst, expect, end)
+                if err is None:
+                    err = _swap_keeping(src, dst, expect)
+                if not err:
+                    return file_stat(dst)
+                tries += err not in _IN_USE
+                late = late or err == _ACCESS_DENIED and tries > 5   # 사용 중이 아니라 권한 문제다 — 기다려도 풀리지 않는다
+            # 막힌 것이 풀리길 기다린다. 그 밖(지원하지 않는 파일 시스템 등)은 바로, 끝내 안 되면 마지막에 os.replace 로.
+            if late or not (err in _IN_USE or tries < _RETRIES.get(err, 0)):
+                try:
+                    os.replace(src, dst)
+                    return file_stat(dst)
+                except PermissionError as e:
+                    if late:
+                        if err in (32, 33):          # os.replace 는 '액세스 거부' 로만 알린다
+                            raise ctypes.WinError(err) from None
+                        raise e
         time.sleep(0.05)
 
 
