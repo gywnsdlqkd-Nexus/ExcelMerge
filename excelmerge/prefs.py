@@ -444,6 +444,21 @@ def save_sheet_keys2(path: str, sheet, key_row: int, cols, names) -> None:
                                      _SHEET_MEMORY_MAX))
 
 
+def forget_sheet_key2(path: str, sheet) -> None:
+    """2파일 시트별 키 기억에서 그 파일의 그 시트를 뺀다."""
+    if not path:
+        return
+    key = _sheet_key_id(path, sheet)
+
+    def mutate(c):
+        m = c.get("last_sheet_keys")
+        if not (isinstance(m, dict) and key in m):
+            return False
+        del m[key]
+
+    _update_prefs(mutate)
+
+
 def load_sheet_excluded2(path: str, sheet):
     """2파일이 그 파일의 그 시트에서 지정한 검사 제외 열. 없으면 None(빈 목록 = 전부 해제한 선택).
     모양은 load_last_excluded 와 같다."""

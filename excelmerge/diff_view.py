@@ -32,7 +32,7 @@ from .panels import FilePanel
 from .prefs import (load_key_prefs, load_last_key, save_last_key, forget_last_key,
                     load_last_key_name, load_last_excluded, save_last_excluded,
                     forget_last_excluded,
-                    load_sheet_keys2, save_sheet_key2, save_sheet_keys2, load_sheet_excluded2,
+                    load_sheet_keys2, save_sheet_key2, save_sheet_keys2, forget_sheet_key2, load_sheet_excluded2,
                     save_sheet_excluded2, has_sheet_memory,
                     load_last_sheet, save_last_sheet, add_path_history)
 from .theme import APP_QSS, DIFF_COLORS, ui_font, ext_tab_icon
@@ -1122,7 +1122,7 @@ class DiffView(QWidget, ChangeNav):
         # 이 파일에 기억해 둔 키가 있으면 먼저 적용한다 — 전역 키 하나로 모든 파일을 비교하면
         # 그 열이 키가 아닌 파일에서 대부분의 행이 키로 맞춰지지 않는다. 저장한 뒤라면 보던 키를 잇는다.
         carry, moved = self._carry_here(), False
-        if carry is not None and _changed_since(carry["stats"], stats):
+        if carry is not None and (carry["files"] is None or _changed_since(carry["stats"], stats)):
             # 저장한 뒤 외부에서 바뀐 파일이다 — 열 번호로 이으면 끼거나 빠진 열만큼 밀린 열이 키가 되고 준비도 옆 열에
             # 걸린다. 키는 기억한 이름으로 찾고, 남아 있던 준비는 풀고 알린다(_on_diff_ready)
             self._post_save_carry, carry = {**carry, "files": None}, None
@@ -1298,7 +1298,7 @@ class DiffView(QWidget, ChangeNav):
                 return True
         return False
 
-    def _remember_key(self, sides=(0, 1)):
+    def _remember_key(self, sides=None):
         """지금 키 위치를 **파일+시트별로** 기억한다(A/B 각각).
 
         키는 오래도록 전역 하나였다 — 한 파일에서 B열을 키로 잡으면 그 뒤 모든 파일이
@@ -1319,14 +1319,19 @@ class DiffView(QWidget, ChangeNav):
         self._key_auto = False
         self._key_chosen = (*self._memory_paths(), self._current_sheet)
         for side, path in enumerate((self.panel_a.get_path(), self.panel_b.get_path())):
-            if not path or side not in sides:
+            if not path or sides is not None and side not in sides:
                 continue
             cols, names = self._key_cols, (name,)
             if self._key_pos:
                 names = None
             elif len(cols) > 1:
                 if not self._has_row(side, self._key_row):
-                    continue                 # 빈 시트에는 열 이름이 없다 — 빈 이름으로 적으면 다른 파일과 열 때 아무 열이나 맞는다
+                    # 빈 시트에는 열 이름이 없다 — 빈 이름으로 적으면 다른 파일과 열 때 아무 열이나 맞는다. 새로 고른 키라면
+                    # 앞서 고른 키도 지운다(두면 다시 열 때 그 키로 돌아간다)
+                    if sides is None:
+                        forget_sheet_key2(path, self._current_sheet)
+                        forget_last_key(path)
+                    continue
                 cols, ids = files[side], self._file_ids(side)
                 names = tuple(ids[c] for c in cols)
             save_sheet_keys2(path, self._current_sheet, self._key_row, cols, names)
@@ -1446,14 +1451,17 @@ class DiffView(QWidget, ChangeNav):
                  for side, m in enumerate(mems)]
         hit = self._find_key_cols(row, [None if None in f else f for f in found], own)
         mate = mems[1 - own]
-        if hit and mate and mate[0] == row and mate[2] and len(mate[1]) > 1:
+        if hit and mate and mate[0] == row and mate[2] and len(mate[1]) > 1 and self._has_row(1 - own, row):
             # 기억한 이름이 같으면 함께 고른 키다 — 그 파일의 기억이 다른 열을 가리키면 짝이 된 열은 고른 열이 아니다. 머리글이
-            # 서로 다른 짝(Store / Shop)은 자리로만 이어진 것이라, 키 열의 자리가 고를 때와 달라졌으면 그 기억과도 맞아야 한다
+            # 서로 다른 짝(Store / Shop)은 자리로만 이어진 것이라, 그 파일의 기억이 찾아지면 그것과도 맞아야 한다
             real, ids = self._both_sided(self._key_pairs), [self._file_ids(side, row) for side in (0, 1)]
             by_place = any(_plain(ids[0][real[c][0]]) != _plain(ids[1][real[c][1]]) for c in hit)
-            moved = None not in found[1 - own] and any(f != tuple(m[1]) for f, m in zip(found, mems))
-            if (sorted(map(_plain, mate[2])) == sorted(map(_plain, names)) or by_place and moved) and (
-                    {real[c][1 - own] for c in hit} != set(found[1 - own])):
+            # 짝은 고른 순서로 견준다. 다른 비교에서 온 기억은 순서가 다를 수 있어, 이름이 같으면 이름으로도 맞춰 본다
+            order = [sorted(range(len(n)), key=lambda i, n=n: _plain(n[i])) for n in (names, mate[2])]
+            same = [_plain(names[i]) for i in order[0]] == [_plain(mate[2][i]) for i in order[1]]
+            mine, theirs = found[own], found[1 - own]
+            chosen = [set(zip(mine, theirs)), *([{(mine[i], theirs[k]) for i, k in zip(*order)}] if same else [])]
+            if (same or by_place and None not in theirs) and {(real[c][own], real[c][1 - own]) for c in hit} not in chosen:
                 hit = None
         return hit, () if hit else self._missing_names(row, own, cols, names)
 
@@ -1828,7 +1836,7 @@ class DiffView(QWidget, ChangeNav):
         multi = len(cols) > 1 or len(self._key_cols) > 1
         if not cols or (self._diff_matrix and (not multi or self._shown_token == self._diff_token)):
             return False
-        if not multi and not self.panel_a.table.model().rowCount():
+        if not multi and not any(p.table.model().rowCount() for p in (self.panel_a, self.panel_b)):
             return False                       # 화면에 앞 표가 없다
         if len(self._memory_paths()) > 1:
             self.status.showMessage(f"비교가 완료된 후 키 {what}을 변경하세요.")

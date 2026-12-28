@@ -113,7 +113,7 @@ def test_bad_write_does_not_touch_the_original(tmp_path, monkeypatch):
         _write_patches_to_file(p, {"B2": "새값"})
 
     assert open(p, "rb").read() == before, "검증에 실패했는데 원본이 바뀌었다"
-    assert not (tmp_path / "a.xlsx.tmp_merge").exists(), "임시 파일이 남았다"
+    assert not list(tmp_path.glob("*.tmp_merge")), "임시 파일이 남았다"
 
 
 def test_verification_reports_the_cell_and_both_values(tmp_path, monkeypatch):

@@ -2,6 +2,7 @@
 """묶은 키를 되찾는 규칙(v241) — 기억은 그 파일 자신의 것이고, 고른 그 열임이 확실할 때만 쓴다. 합성 데이터만 쓴다."""
 import json
 import os
+import shutil
 import threading
 import time
 
@@ -181,13 +182,13 @@ def test_saving_rewrites_only_the_memory_of_this_key(win, tmp_path):  # noqa: F8
     """저장한 머리글로 기억을 고쳐 적는 것은 이 키를 기억하던 파일뿐이다."""
     v = _set(_open(win, tmp_path, [HEAD, *SHOPS], [["Date", "Shop", "Qty"], *_edited()]), (0, 1))
     b = _paths(v)[1]
-    prefs.save_sheet_keys2(b, v._current_sheet, 0, (0, 2), ("Date", "Qty"))      # B 는 다른 비교에서 고른 키
+    prefs.save_sheet_keys2(b, v._current_sheet, 0, (2,), ("Qty",))      # B 는 다른 비교에서 고른 키
     v = _refresh(v)
     assert v._key_cols == (0, 1)
     _stage(v, 0, 1, DIR_B2A)
     _save(v, "a")
     assert v._key_cols == (0, 1)
-    assert _entries(v) == [[0, [0, 1], ["Date", "Shop"]], [0, [0, 2], ["Date", "Qty"]]]
+    assert _entries(v) == [[0, [0, 1], ["Date", "Shop"]], [0, 2, "Qty"]]
 
 
 # ── 다른 시트에서 저장하고 돌아왔을 때 ───────────────────────────────────────────
@@ -585,6 +586,83 @@ def test_only_one_of_two_saves_replaces_the_file(tmp_path, monkeypatch):
     [t.start() for t in ts]
     [t.join() for t in ts]
     assert sorted(got.values()) == [False, True] and got[dst.read_text()]
+
+
+@pytest.mark.parametrize("first", ["a", "b"])
+def test_keys_do_not_change_from_a_preview_while_the_other_file_is_read(win, tmp_path, monkeypatch, first):  # noqa: F811
+    """한 파일만 연 화면에서 다른 파일을 고르고 읽는 동안 — 어느 쪽을 먼저 열었든 받지 않는다."""
+    full = [["Date", "Store", "ID", "Qty"], *[[f"d{i // 2}", f"s{i % 2}", f"n{i}", str(i)] for i in range(6)]]
+    paths = {"b": _book(tmp_path / "b.xlsx", full), "a": _book(tmp_path / "a.xlsx", [[r[3], r[0], r[1], r[2]] for r in full])}
+    v = win.open_file_compare(*[paths[s] if s == first else "" for s in "ab"])
+    t = v.panels[first].table
+    assert _wait(lambda: t.model().rowCount() > 0)
+    other = "ab".replace(first, "")
+
+    def start():
+        v.panels[other].path_edit.setText(str(paths[other]))
+        v.panels[other]._on_path_entered()
+    text = _held(monkeypatch, "LoadWorker", v, lambda: v._on_key_cols_changed((1,), first), start)
+    assert text == "비교가 완료된 후 키 열을 변경하세요."
+    assert _settle(v)._key_cols != (1,) and _entries(v) == [None, None]
+
+
+@pytest.mark.parametrize("empty", [0, 1])
+def test_a_new_key_replaces_the_one_an_empty_file_remembered(win, tmp_path, empty):  # noqa: F811
+    """빈 시트 쪽에 앞서 고른 한 열이 남아, 묶은 키로 바꾼 뒤 새로고침하면 그 한 열로 돌아갔다."""
+    full = [["Date", "Store", "Name", "Qty"], *[[f"d{i // 2}", f"s{i % 2}", f"n{i}", str(i)] for i in range(6)]]
+    v = _set(_open(win, tmp_path, *([], full)[::1 - 2 * empty]), (1,))
+    assert None not in _entries(v)
+    v = _set(v, (0, 1))
+    assert _entries(v)[empty] is None and _refresh(v)._key_cols == (0, 1)
+    _close(win, v)
+    assert _settle(_compare(win, *_paths(v)[::-1]))._key_cols == (0, 1)
+
+
+@pytest.mark.parametrize("empty", [0, 1])
+def test_a_file_emptied_outside_keeps_the_key_of_the_other(win, tmp_path, empty):  # noqa: F811
+    v = _set(_open(win, tmp_path, [HEAD, *SHOPS], [HEAD, *_edited()]), (0, 1))
+    paths = _paths(v)
+    _close(win, v)
+    _book(paths[empty], [])
+    again = _settle(_compare(win, *paths))
+    assert again._key_cols == (0, 1) and "찾을 수 없음" not in again.status.currentMessage()
+
+
+def test_a_warning_after_saving_stays_after_a_refresh(win, tmp_path, boxes):  # noqa: F811
+    """저장으로 머리글의 짝이 자리 기준으로 바뀌면 두 키 열이 갈라진다 — 새로고침해도 다른 열을 키로 쓰지 않는다."""
+    rows = [[f"d{i // 2}", f"s{i}", f"l{i}", f"e{i}"] for i in range(8)]
+    a = [["Date", "Store", "Lang", "Desc"], *rows]
+    b = [["Report"], ["Store", "Date", "Lang", "Desc"], *[[r[1], r[0], *r[2:]] for r in rows]]
+    v = _set(_open(win, tmp_path, a, b), (0, 1))
+    assert _files(v) == [(0, 1), (1, 0)]
+    _stage(v, 0, next(c for c, t in enumerate(v._diff_col_meta) if t[0] == 2), DIR_B2A)
+    v._save_staged("a")
+    assert _wait(lambda: boxes) and LOST in _settle(v).status.currentMessage()
+    assert LOST in _refresh(v).status.currentMessage() and v._key_cols == (0,)
+
+
+def test_what_was_dropped_stays_dropped(win, tmp_path, monkeypatch):  # noqa: F811
+    """밖에서 바뀌어 이어 가지 않기로 한 시트를 비교 도중 떠났다가, 파일이 되돌려진 뒤 돌아와도 멈추지 않는다."""
+    a, b = _two_sheets(["Date", "Store", "Name", "Qty"], ["Date", "Store", "Name", "Qty"])
+    a["One"][1][3], a["One"][2][2] = "77", "zz"
+    v = _set(_go(_open(win, tmp_path, a, b), "One"), (0, 1))
+    _stage(v, *_values(v, 3)[0], DIR_A2B)
+    _stage(v, *_values(v, 2)[0], DIR_B2A)
+    _go(v, "Two")
+    _stage(v, 2, 1, DIR_B2A)
+    _save(v, "a")
+    path = _paths(v)[1]
+    shutil.copy2(path, tmp_path / "keep")
+    _book(path, {**b, "One": [[*r, "x"] for r in b["One"]]})
+
+    def leave():
+        assert _wait(lambda: v._raw_data["a"])
+        v.sheet_tabs.setCurrentIndex(v._sheet_names.index("Two"))
+    _held(monkeypatch, "DiffWorker", v, leave, lambda: v.sheet_tabs.setCurrentIndex(v._sheet_names.index("One")))
+    _settle(v)
+    shutil.copy2(tmp_path / "keep", path)
+    v = _go(v, "One")
+    assert v._key_cols == (0, 1) and not v._staged and v.status.progress is None
 
 
 # ── 두 파일에서 함께 고른 키 ─────────────────────────────────────────────────────

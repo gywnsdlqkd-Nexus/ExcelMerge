@@ -239,7 +239,7 @@ def test_the_verifier_blocks_a_broken_shared_formula(book, monkeypatch):
         _save(book, patches={"B3": "555"})
     assert "공유수식" in str(e.value), str(e.value)
     assert _values(book) == before, "원본이 덮였다"
-    assert not os.path.exists(str(book) + ".tmp_merge"), "임시 파일이 남았다"
+    assert not [n for n in os.listdir(os.path.dirname(book)) if n.endswith(".tmp_merge")], "임시 파일이 남았다"
 
 
 def test_the_verifier_catches_the_self_excluding_ref(book, monkeypatch):

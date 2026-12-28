@@ -315,7 +315,8 @@ def _put_back(old: str, src: str, dst: str, timeout: float = 3.0) -> bool:
                                  + old) from e
 
 
-_REPLACING = threading.Lock()      # 한 파일을 두 탭이 함께 저장하면, 둘 다 '그대로다' 를 확인한 뒤 차례로 덮어 앞 저장이 사라진다
+# 대상 파일마다의 잠금 — 한 파일을 두 탭이 함께 저장하면, 둘 다 '그대로다' 를 확인한 뒤 차례로 덮어 앞 저장이 사라진다
+_REPLACING: dict = {}
 
 
 def replace_file(src: str, dst: str, timeout: float = 3.0, *, expect=None):
@@ -326,8 +327,9 @@ def replace_file(src: str, dst: str, timeout: float = 3.0, *, expect=None):
     FileChangedError 를 낸다."""
     end = time.monotonic() + timeout
     tries = 0
+    lock = _REPLACING.setdefault(os.path.normcase(os.path.abspath(dst)), threading.Lock())
     while True:
-        with _REPLACING:
+        with lock:
             changed = changed_file(expect)
             if changed is not None:
                 raise FileChangedError(changed)

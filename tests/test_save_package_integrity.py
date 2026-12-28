@@ -209,7 +209,7 @@ def test_the_verifier_blocks_a_dangling_reference(book, monkeypatch):
     clear_values_cache()
     assert load_values_any(str(book))[1][1] == before, "원본이 덮였다"
     assert "xl/calcChain.xml" in _names(book), "원본이 손상됐다"
-    assert not os.path.exists(str(book) + ".tmp_merge"), "임시 파일이 남았다"
+    assert not [n for n in os.listdir(os.path.dirname(book)) if n.endswith(".tmp_merge")], "임시 파일이 남았다"
 
 
 def test_the_verifier_names_both_references(book, monkeypatch):

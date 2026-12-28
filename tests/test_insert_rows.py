@@ -271,7 +271,7 @@ def test_the_verifier_blocks_duplicate_rows(blank_tail, monkeypatch):
     msg = str(e.value)
     assert "두 번 들어 있습니다" in msg or "뒤집혔습니다" in msg, msg
     assert _rows(blank_tail) == before, "원본이 덮였다"
-    assert not os.path.exists(str(blank_tail) + ".tmp_merge"), "임시 파일이 남았다"
+    assert not [n for n in os.listdir(os.path.dirname(blank_tail)) if n.endswith(".tmp_merge")], "임시 파일이 남았다"
 
 
 def test_the_verifier_blocks_rows_below_blank_ones(styled_tail, monkeypatch):

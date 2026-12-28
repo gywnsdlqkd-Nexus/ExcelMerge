@@ -233,7 +233,7 @@ def test_the_verifier_blocks_a_new_circular_reference(book, monkeypatch):
         _save(book, delete_row_nums={1})
     assert "순환 참조" in str(e.value), str(e.value)
     assert _formulas(book) == clear_summary, "원본이 덮였다"
-    assert not os.path.exists(str(book) + ".tmp_merge"), "임시 파일이 남았다"
+    assert not [n for n in os.listdir(os.path.dirname(book)) if n.endswith(".tmp_merge")], "임시 파일이 남았다"
 
 
 def test_a_same_row_neighbour_is_not_circular(tmp_path):
