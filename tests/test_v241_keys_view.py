@@ -796,12 +796,14 @@ def test_names_differing_between_the_files_open_either_way(win, tmp_path):  # no
     assert v._key_cols == (0, 1) and _entries(v)[0] == [0, [0, 1], ["Date", "Shop"]]
 
 
-def test_a_missing_column_does_not_rewrite_the_memory(win, tmp_path):  # noqa: F811
-    """A 의 열 이름만 바뀌어 B 의 기억으로 찾았을 때 — 저장한 것이 아니므로 A 의 기억은 그대로다."""
+def test_a_renamed_column_is_not_taken_from_the_other_memory(win, tmp_path):  # noqa: F811
+    """A 의 열 이름만 바뀌면 B 의 기억으로 넘어가지 않고 알린다 — 기억은 그대로라 이름이 돌아오면 되살아난다."""
     v = _shops(win, tmp_path)
     was = _entries(v)
     _rewrite(v, [["Date", "Shop", "Qty"], *SHOPS], [HEAD, *_edited()])
-    assert v._key_cols == (0, 1) and _entries(v) == was
+    assert v._key_cols == (0,) and "⚠ 키 열을 찾을 수 없음: Store(" in v.status.currentMessage() and _entries(v) == was
+    _rewrite(v, [HEAD, *SHOPS], [HEAD, *_edited()])
+    assert v._key_cols == (0, 1)
 
 
 def test_a_key_picked_on_the_detected_header_is_kept(win, tmp_path):  # noqa: F811

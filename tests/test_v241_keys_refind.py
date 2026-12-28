@@ -1,0 +1,275 @@
+# -*- coding: utf-8 -*-
+"""묶은 키를 되찾는 규칙(v241) — 기억은 그 파일 자신의 것이고, 고른 그 열임이 확실할 때만 쓴다. 합성 데이터만 쓴다."""
+import pytest
+
+from excelmerge import diff_view, prefs
+from excelmerge.constants import DIR_A2B, DIR_B2A
+from test_v240_nav import _book, _wait, win  # noqa: F401  win 은 fixture
+from test_v241_keys_view import (HEAD, SHOPS, _changed, _edited, _entries, _go, _key_values, _open, _parts,  # noqa: F401
+                                 _paths, _refresh, _rewrite, _row_of, _save, _set, _settle, _stage, _where, boxes)
+
+LOST = "⚠ 키 열을 찾을 수 없음: "
+
+
+def _files(v):
+    """키 열마다의 (A 파일 열, B 파일 열)."""
+    return [tuple(v._diff_col_meta[c]) if v._diff_col_meta else (c, c) for c in v._key_cols]
+
+
+def _compare(win, a, b):  # noqa: F811
+    return _settle(win.open_file_compare(a, b))
+
+
+def _forget(v, side):
+    prefs._update_prefs(lambda c: c["last_sheet_keys"].pop(prefs._sheet_key_id(_paths(v)[side], v._current_sheet)) and None)
+
+
+def _values(v, col):
+    """값만 다른 칸(머리글 행 제외) — 준비할 곳."""
+    return [rc for rc in sorted(_changed(v)) if rc[1] == col and rc[0] > v._key_row
+            and None not in v._diff_row_meta[rc[0]]]
+
+
+# ── 기억은 그 파일 자신의 것이다 ────────────────────────────────────────────────
+
+def _wide(edit=()):
+    rows = [["Date", "Store", "Item", "Qty"], *[[f"d{i // 4}", f"s{i % 4}", f"i{i % 4}", str(i)] for i in range(12)]]
+    for r in edit:
+        rows[r][3] = f"new{r}"
+    return rows
+
+
+def test_a_key_of_another_comparison_is_not_borrowed(win, tmp_path):  # noqa: F811
+    """A 에서 고른 열이 B 에 없으면, B 가 다른 비교에서 기억한 키로 넘어가지 않고 알린다. 저장해도 두 기억은 그대로다."""
+    def narrow(edit):
+        return [[r[0], r[2], r[3]] for r in _wide(edit)]
+    a, a2 = _book(tmp_path / "a.xlsx", _wide()), _book(tmp_path / "a2.xlsx", _wide([3]))
+    b, b2 = _book(tmp_path / "b.xlsx", narrow([4, 6])), _book(tmp_path / "b2.xlsx", narrow([5]))
+    _set(_compare(win, a, a2), (0, 1))
+    _set(_compare(win, b, b2), (0, 1))
+    v = _compare(win, a, b)
+    was = _entries(v)
+    assert was == [[0, [0, 1], ["Date", "Store"]], [0, [0, 1], ["Date", "Item"]]]
+    assert v._key_cols == (0,) and LOST + "Store(" in v.status.currentMessage()
+    _stage(v, *min(rc for rc in _changed(v) if None not in v._diff_row_meta[rc[0]] and None not in v._diff_col_meta[rc[1]]), DIR_A2B)
+    _save(v, "b")
+    assert _entries(v) == was
+    assert _compare(win, a, a2)._key_cols == (0, 1)
+
+
+def test_each_file_remembers_its_own_column_numbers(win, tmp_path):  # noqa: F811
+    a, b = [HEAD, *SHOPS], [["No", *HEAD], *[["x", *r] for r in _edited()]]
+    v = _set(_open(win, tmp_path, a, b), (1, 2), "b")
+    assert _files(v) == [(0, 1), (1, 2)]
+    assert _entries(v) == [[0, [0, 1], ["Date", "Store"]], [0, [1, 2], ["Date", "Store"]]]
+    back = _compare(win, *_paths(v)[::-1])
+    assert _files(back) == [(1, 0), (2, 1)] and _entries(back) == _entries(v)[::-1]
+
+
+def test_a_blank_header_is_found_only_at_its_own_column(win, tmp_path):  # noqa: F811
+    """머리글이 빈 키 열은 자리까지 같아야 찾은 것이다 — 열이 끼어 자리가 밀리면 다른 열일 수 있어 알린다."""
+    a, b = [["Date", "", "Qty"], *SHOPS], [["Date", "", "Qty"], *_edited()]
+    v = _set(_open(win, tmp_path, a, b), (0, 1))
+    assert _entries(v) == [[0, [0, 1], ["Date", ""]]] * 2 and _refresh(v)._key_cols == (0, 1)
+    _rewrite(v, *([["No", *t[0]], *[["x", *r] for r in t[1:]]] for t in (a, b)))
+    assert v._key_cols == (0,) and LOST + "B열(" in v.status.currentMessage()
+    _rewrite(v, a, b)
+    assert v._key_cols == (0, 1)
+
+
+def test_a_blank_header_does_not_borrow_the_name_of_the_other_file(win, tmp_path):  # noqa: F811
+    """한쪽 머리글만 빈 열 — 그 이름이 그 파일의 다른 열에 있어도 고른 열을 그대로 찾는다."""
+    a = [["ID", "", "Name", "Val"], *[[*r, "v"] for r in SHOPS]]
+    b = [["ID", "Name", "", "Val"], *[[*r, "v"] for r in _edited()]]
+    v = _set(_open(win, tmp_path, a, b), (0, 1))
+    want = _files(v)
+    assert _files(_refresh(v)) == want
+    assert _files(_compare(win, *_paths(v)[::-1])) == [t[::-1] for t in want]
+
+
+def _detected():
+    """저절로 찾은 머리글 화면의 짝(auto_key)이 이름 짝과 다른 두 파일 — A 의 둘째 열이 B 의 다른 이름과 짝이다."""
+    rows = [[f"2026-01-{i // 4 + 1:02d}", f"S{i % 4}", f"I{i % 3}", i * 7 + 3, f"m{i}"] for i in range(12)]
+    b = [[*r, f"z{i}"] for i, r in enumerate(rows[::-1])]
+    b[3][4], b[7][3] = "x3", 700
+    return ([["Report"], [], ["Date", "Code", "Code", "Qty", "Memo"], *rows],
+            [["Report"], [], ["Date", "Store Code", "Code", "Qty", "Memo", "Note"], *b])
+
+
+def test_a_key_of_the_detected_pairs_is_found_again(win, tmp_path):  # noqa: F811
+    a, b = _detected()
+    v = _open(win, tmp_path, a, b)
+    assert v._key_row == 2 and v._raw_col_match != diff_view.match_columns(a, b, 2), "전제: 두 짝이 다르다"
+    want = _files(_set(v, (0, 1)))
+    assert want == [(0, 0), (1, 1)]
+    for _ in range(2):
+        assert _files(_refresh(v)) == want and "찾을 수 없음" not in v.status.currentMessage()
+    _stage(v, *_values(v, 4)[0], DIR_B2A)
+    _stage(v, *_values(v, 3)[0], DIR_A2B)
+    left = {w for w in _where(v) if w[3] == DIR_A2B}
+    _save(v, "a")
+    assert _files(v) == want and _where(v) == left and "해제됨" not in v.status.currentMessage()
+    assert _files(_compare(win, *_paths(v)[::-1])) == want
+
+
+# ── 저장한 뒤에는 보던 열을 그대로 잇는다 ────────────────────────────────────────
+
+@pytest.mark.parametrize("side", ["a", "b"])
+@pytest.mark.parametrize("keys", [(1, 2), (1,)])
+def test_a_header_that_moves_the_name_to_the_next_column(win, tmp_path, side, keys):  # noqa: F811
+    """머리글 Code · Name 을 Name · Label 로 저장한다 — 키의 이름이 옆 열로 옮겨 가도 키는 보던 열이다."""
+    rows = [[f"c{i % 5}", f"n{i // 2 if len(keys) > 1 else i}", f"k{i % 2}", str(i), f"m{i}"] for i in range(12)]
+    other = [r[:] for r in rows]
+    other[3][4], other[7][3] = "x3", "700"
+    old = [["Code", "Name", "Kind", "Qty", "Memo"], *rows]
+    new = [["Name", "Label", "Kind", "Qty", "Memo"], *other]
+    v = _set(_open(win, tmp_path, *((old, new) if side == "a" else (new, old))), keys)
+    want = [(c, c) for c in keys]
+    assert _files(v) == want
+    into, keep = (DIR_B2A, DIR_A2B) if side == "a" else (DIR_A2B, DIR_B2A)
+    for c in (0, 1):
+        _stage(v, 0, c, into)
+    for rc in (*_values(v, 3), *_values(v, 4)):
+        _stage(v, *rc, keep)
+    left = {w for w in _where(v) if w[3] == keep}
+    assert len(left) == 2
+    _save(v, side)
+    assert _files(v) == want and _where(v) == left and "해제됨" not in v.status.currentMessage()
+    assert _files(_refresh(v)) == want, "기억도 새 머리글을 따라온다"
+    assert _files(_compare(win, *_paths(v)[::-1])) == want
+
+
+def test_saving_a_header_that_undoes_a_swap(win, tmp_path):  # noqa: F811
+    v = _open(win, tmp_path, [["Start", "End", "Qty"], *SHOPS], [["End", "Start", "Qty"], *_edited()])
+    v = _set(_set(v, ()), (0, 1))
+    want = _files(v)
+    for c in (0, 1):
+        _stage(v, 0, c, DIR_B2A)
+    _save(v, "a")
+    assert sorted(_files(v)) == sorted(want) and sorted(_files(_refresh(v))) == sorted(want)
+
+
+@pytest.mark.parametrize("keys", [(0, 1), (1,)])
+def test_filling_a_blank_header_keeps_the_other_direction(win, tmp_path, keys):  # noqa: F811
+    rows = SHOPS if len(keys) > 1 else [[d, f"{s}{i}", q] for i, (d, s, q) in enumerate(SHOPS)]
+    a, b = [["Date", "", "Qty"], *rows], [HEAD, *_edited(rows)]
+    v = _set(_open(win, tmp_path, a, b), keys)
+    want = _files(v)
+    assert want == [(c, c) for c in keys]
+    _stage(v, 0, 1, DIR_B2A)
+    for rc in _values(v, 2):
+        _stage(v, *rc, DIR_A2B)
+    left = {w for w in _where(v) if w[3] == DIR_A2B}
+    assert len(left) == 2
+    _save(v, "a")
+    assert _files(v) == want and _where(v) == left and "해제됨" not in v.status.currentMessage()
+    assert _files(_refresh(v)) == want
+
+
+def test_saving_rewrites_only_the_memory_of_this_key(win, tmp_path):  # noqa: F811
+    """저장한 머리글로 기억을 고쳐 적는 것은 이 키를 기억하던 파일뿐이다."""
+    v = _set(_open(win, tmp_path, [HEAD, *SHOPS], [["Date", "Shop", "Qty"], *_edited()]), (0, 1))
+    b = _paths(v)[1]
+    prefs.save_sheet_keys2(b, v._current_sheet, 0, (0, 2), ("Date", "Qty"))      # B 는 다른 비교에서 고른 키
+    v = _refresh(v)
+    assert v._key_cols == (0, 1)
+    _stage(v, 0, 1, DIR_B2A)
+    _save(v, "a")
+    assert v._key_cols == (0, 1)
+    assert _entries(v) == [[0, [0, 1], ["Date", "Shop"]], [0, [0, 2], ["Date", "Qty"]]]
+
+
+# ── 다른 시트에서 저장하고 돌아왔을 때 ───────────────────────────────────────────
+
+def _numbered(name="Store", back=False):
+    """A 의 빈 머리글과 B 의 No 가 이름으로는 짝이 아니다 — A 에 No 를 적으면 짝이 되어 화면 열 번호가 당겨진다."""
+    rows = [[f"x{i}", f"n{i % 5}", f"d{i // 4}", f"s{i % 4}", str(i), f"m{i}"] for i in range(12)]
+    other = [[f"k{i}", *r[1:]] for i, r in enumerate(rows)]
+    other[3][5], other[7][4] = "x3", "700"
+    two = [["ID", "V"], ["1", "a"], ["2", "b"]]
+    return ({"One": [["ID", "", "Date", "Store", "Qty", "Memo"], *rows], "Two": two},
+            {"One": [["Key", "No", "Date", name, "Qty", "Memo"], *other], "Two": [two[0], ["1", "a"], ["2", "B"]]})
+
+
+def _save_from_two(v):
+    _go(v, "Two")
+    v._save_staged("a")
+    assert _wait(lambda: "One" in v._sheet_carry) and _settle(v)
+    return _go(v, "One")
+
+
+@pytest.mark.parametrize("keys", [(2, 3), (3,)])
+def test_coming_back_after_saving_from_another_sheet(win, tmp_path, keys):  # noqa: F811
+    v = _open(win, tmp_path, *_numbered())
+    _set(v, keys)
+    want = _files(v)
+    assert want == [(c, c) for c in keys]
+    _stage(v, 0, 1, DIR_B2A)
+    _save_from_two(v)
+    assert v._diff_matrix[0][v._key_cols[-1]][1] == "Store" and v._key_cols != keys, "전제: 화면 열 번호가 밀린다"
+    assert _files(v) == want and "찾을 수 없음" not in v.status.currentMessage()
+    assert _files(_refresh(v)) == want
+
+
+def test_a_key_split_by_the_save_is_reported(win, tmp_path):  # noqa: F811
+    """저장한 뒤 키 열의 짝이 갈라졌으면 A열로 조용히 바꾸지 않고 알린다."""
+    v = _open(win, tmp_path, *_numbered("Shop"))
+    _set(v, (2, 3))
+    assert _files(v) == [(2, 2), (3, 3)]
+    was = _entries(v)
+    _stage(v, 0, 1, DIR_B2A)
+    _save_from_two(v)
+    assert v._key_cols == (0,) and LOST + "Shop(" in v.status.currentMessage() and _entries(v) == was
+
+
+# ── 실제로 있는 열만 키가 된다 ───────────────────────────────────────────────────
+
+PLAIN = [["Date", "Store", "Lang", "Val"], *[[f"d{i // 3}", f"s{i % 3}", f"e{i % 2}", f"v{i}"] for i in range(9)]]
+
+
+@pytest.mark.parametrize("cleared", [False, True])
+@pytest.mark.parametrize("keys", [(1,), (3,), (1, 2)])
+@pytest.mark.parametrize("side", ["a", "b"])
+def test_a_title_line_in_one_file_only(win, tmp_path, boxes, cleared, keys, side):  # noqa: F811
+    """한 파일에만 제목 줄이 있으면 이름 짝이 파일에 없는 열을 가리킨다 — 키는 두 파일에 실제로 있는 열이다."""
+    other = [r[:] for r in PLAIN]
+    other[3][3] = "new"
+    pair = [["Umsatz"], *PLAIN], other
+    v = _open(win, tmp_path, *(pair if side == "a" else pair[::-1]))
+    if cleared:
+        _set(v, ())
+    _set(v, keys)
+    assert _files(v) == [(c, c) for c in keys] and not boxes
+    both = [r for r, t in enumerate(v._diff_row_meta) if None not in t]
+    assert len(both) >= 9, "제목 줄을 뺀 행은 모두 맞춰진다"
+    assert _files(_refresh(v)) == [(c, c) for c in keys]
+
+
+def test_a_column_beyond_a_file_is_not_joined_to_the_key(win, tmp_path, boxes):  # noqa: F811
+    """이름 짝에만 있고 파일에는 없는 열은 묶은 키가 되지 않는다."""
+    a = [["Id", "Lang", "Text", "", ""], *[[str(i // 2), "ko" if i % 2 else "en", f"t{i}", "p", "q"] for i in range(8)]]
+    b = [["Id", "Lang", "Text"], *[r[:3] for r in a[1:]]]
+    b[4][2] = "new"
+    v = _open(win, tmp_path, a, b)
+    beyond = [c for c, (x, y) in enumerate(v._diff_col_meta or [(c, c) for c in range(5)]) if x is not None and x > 2]
+    assert beyond
+    was = v._key_cols, _entries(v)
+    v._on_key_cols_changed((0, beyond[0]))
+    assert len(boxes) == 1 and "한쪽 파일에만 있어" in boxes[0][1]
+    assert (_settle(v)._key_cols, _entries(v)) == was
+
+
+# ── 파일이 하나뿐일 때 ───────────────────────────────────────────────────────────
+
+def test_the_key_row_of_a_grouped_key_needs_two_files(win, tmp_path):  # noqa: F811
+    a, b = [HEAD, ["date", "text", "int"], *SHOPS], [HEAD, ["date", "text", "int"], *_edited()]
+    v = _set(_open(win, tmp_path, a, b), (0, 1))
+    was, path_b = _entries(v), _paths(v)[1]
+    v.panel_b.path_edit.setText("")
+    v._run_refresh()
+    assert _wait(lambda: v._preview_data["a"] and v.panel_a.table._model._mode == "preview")
+    v._on_key_row_changed(1)
+    assert v._key_row == 0 and "두 파일을 비교할 때 키 행을 변경할 수 있습니다." in v.status.currentMessage()
+    v.panel_b.path_edit.setText(path_b)
+    assert _entries(v) == was
+    assert _refresh(v)._key_cols == (0, 1) and v._key_row == 0
