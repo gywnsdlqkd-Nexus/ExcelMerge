@@ -665,6 +665,53 @@ def test_what_was_dropped_stays_dropped(win, tmp_path, monkeypatch):  # noqa: F8
     assert v._key_cols == (0, 1) and not v._staged and v.status.progress is None
 
 
+@pytest.mark.parametrize("names", [("Shop", "Lang"), ("Laden", "Sprache")])
+@pytest.mark.parametrize("saved", ["a", "b", None])
+def test_a_file_saved_in_another_comparison_keeps_its_key(win, tmp_path, boxes, names, saved):  # noqa: F811
+    """머리글이 다른 자리 짝 — 열 순서가 다른 셋째 파일과 비교하고 돌아와도 원래 비교의 키를 잃지 않는다."""
+    vals = [[f"i{i}", f"s{i % 2}", f"l{i // 2}", f"q{i}"] for i in range(8)]
+    a = _book(tmp_path / "a.xlsx", [["ID", "Store", "Lang", "Qty"], *vals])
+    b = _book(tmp_path / "b.xlsx", [["ID", *names, "Qty"], *vals])
+    c = _book(tmp_path / "c.xlsx", [[names[1], "ID", names[0], "Qty"], *[[r[2], r[0], r[1], r[3] + "c"] for r in vals]])
+    v = _set(_compare(win, a, b), (1, 2))
+    assert _files(v) == [(1, 1), (2, 2)]
+    _close(win, v)
+    v = _compare(win, c, b)
+    keys = sorted(_files(v))
+    assert keys == [(0, 2), (2, 1)]
+    if saved:
+        _stage(v, 1, next(k for k, t in enumerate(v._diff_col_meta) if t == (3, 3)), DIR_B2A if saved == "a" else DIR_A2B)
+        _save(v, saved)
+    else:
+        key = v._key_cols
+        v = _set(_set(v, (key[0],)), key)
+    assert sorted(_files(_refresh(v))) == keys
+    _close(win, v)
+    v = _compare(win, a, b)
+    if saved or names[1] == "Lang":      # 한 열로 바꿨다가 다시 고르면 순서가 남지 않아, 이름으로 이어지는 짝만 되찾는다
+        assert _files(v) == [(1, 1), (2, 2)] and LOST not in v.status.currentMessage()
+
+
+def test_names_of_one_file_are_one_lock(tmp_path):
+    """표기만 다른 경로로 연 두 탭이 함께 저장해도 하나씩 바꾼다."""
+    from excelmerge.file_replace import _same_file_key as key
+    d = tmp_path / "long folder name"
+    d.mkdir()
+    f = d / "Target File.xlsx"
+    f.write_text("x")
+    same = [str(f), str(d / ".." / d.name / f.name)]
+    if os.name == "nt":
+        import _winapi
+        import ctypes
+        _winapi.CreateJunction(str(d), str(tmp_path / "junction"))
+        short = ctypes.create_unicode_buffer(600)
+        ctypes.windll.kernel32.GetShortPathNameW(str(f), short, 600)
+        same += [str(f).upper(), str(f).replace("\\", "/"), str(tmp_path / "junction" / f.name), short.value,
+                 "\\\\?\\" + str(f), "\\\\?\\" + short.value]
+    assert len({key(p) for p in same}) == 1
+    assert key(str(d / "other.xlsx")) != key(str(f))
+
+
 # ── 두 파일에서 함께 고른 키 ─────────────────────────────────────────────────────
 
 def test_a_new_column_of_the_same_name_in_b(win, tmp_path):  # noqa: F811

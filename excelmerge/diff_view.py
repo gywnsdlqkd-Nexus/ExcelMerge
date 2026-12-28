@@ -216,13 +216,21 @@ def _changed_since(was, now) -> bool:
     return any(x is not None and y is not None and x != y for x, y in zip(was or (), now or ()))
 
 
-def _key_after_write(row: int, cols: tuple, raw: list, matrix, row_meta, col_meta, saved: dict, side: int) -> tuple:
-    """묶은 키(row 행 · side 파일의 cols 열)를 saved 를 그 파일에 쓴 뒤의 머리글로 적은 기억(load_sheet_keys2). raw 는 쓰기 전의
-    그 파일이다. 머리글을 쓰지 않아도 열이 늘면 빈 이름의 개수가 달라진다. 머리글 행을 지우는 저장이면 None — 그 열이 있는 파일로
+def _keep_order(cols: tuple, was) -> list | None:
+    """cols 를 앞선 기억의 열(was) 순서로 늘어놓는 차례. 같은 열들이 아니면 None. 두 파일의 기억은 적힌 순서로 짝을 이루므로,
+    열 순서가 다른 파일과 비교했다고 순서를 바꿔 적으면 원래 비교로 돌아갔을 때 짝이 어긋난 것으로 보인다."""
+    return [cols.index(c) for c in was] if len(was) == len(cols) and set(was) == set(cols) else None
+
+
+def _key_after_write(row: int, cols: tuple, was: tuple, raw: list, matrix, row_meta, col_meta, saved: dict, side: int) -> tuple:
+    """묶은 키(row 행 · side 파일의 cols 열)를 saved 를 그 파일에 쓴 뒤의 머리글로 적은 기억(load_sheet_keys2). was 는 지금 기억의
+    열 이름, raw 는 쓰기 전의 그 파일이다. 머리글을 쓰지 않아도 열이 늘면 빈 이름의 개수가 달라진다. 머리글 행을 지우는 저장이면 None — 그 열이 있는 파일로
     돌아올 때를 위해 기억을 그대로 둔다."""
     at = {c: _col_name(col_meta, c)[side] for _r, c in saved}
     head = [name_text(v) for v in raw[row]]
     width = max([*map(len, raw), *(f + 1 for f in at.values() if f is not None)], default=0)
+    now = {n: c for c, n in enumerate(_header_ids(head + [""] * (max(map(len, raw)) - len(head))))}
+    cols = tuple(cols[i] for i in _keep_order(cols, [now.get(n) for n in was]) or range(len(cols)))
     head += [""] * (width - len(head))
     for r, c in saved:
         if at[c] is not None and row_meta[r][side] == row:
@@ -1316,6 +1324,14 @@ class DiffView(QWidget, ChangeNav):
         name = shown[self._key_cols[0]] if len(self._key_cols) == 1 and self._key_cols[0] < len(shown) else ""
         files = file_keys(cm, one_key(self._key_cols))
         single = len(self._sheet_names) <= 1
+        if len(self._key_cols) > 1 and not self._key_pos:
+            mems, own = self._key_memories()
+            for side in (own, 1 - own):
+                m = mems[side]
+                order = m and m[0] == self._key_row and m[2] and _keep_order(files[side], self._cols_in_file(side, *m))
+                if order:
+                    files = tuple(tuple(f[i] for i in order) for f in files)
+                    break
         self._key_auto = False
         self._key_chosen = (*self._memory_paths(), self._current_sheet)
         for side, path in enumerate((self.panel_a.get_path(), self.panel_b.get_path())):
@@ -1456,11 +1472,17 @@ class DiffView(QWidget, ChangeNav):
             # 서로 다른 짝(Store / Shop)은 자리로만 이어진 것이라, 그 파일의 기억이 찾아지면 그것과도 맞아야 한다
             real, ids = self._both_sided(self._key_pairs), [self._file_ids(side, row) for side in (0, 1)]
             by_place = any(_plain(ids[0][real[c][0]]) != _plain(ids[1][real[c][1]]) for c in hit)
-            # 짝은 고른 순서로 견준다. 다른 비교에서 온 기억은 순서가 다를 수 있어, 이름이 같으면 이름으로도 맞춰 본다
-            order = [sorted(range(len(n)), key=lambda i, n=n: _plain(n[i])) for n in (names, mate[2])]
-            same = [_plain(names[i]) for i in order[0]] == [_plain(mate[2][i]) for i in order[1]]
-            mine, theirs = found[own], found[1 - own]
-            chosen = [set(zip(mine, theirs)), *([{(mine[i], theirs[k]) for i, k in zip(*order)}] if same else [])]
+            # 짝은 적힌 순서로 견준다. 다른 비교에서 온 기억은 순서가 다를 수 있어, 이름이 같은 열끼리 먼저 맞춘 짝도 본다
+            left, order, rest = list(range(len(mate[2]))), [], []
+            for i, n in enumerate(names):
+                k = next((k for k in left if _plain(mate[2][k]) == _plain(n)), None)
+                if k is None:
+                    rest.append(i)
+                else:
+                    left.remove(k)
+                    order.append((i, k))
+            same, mine, theirs = not rest and not left, found[own], found[1 - own]
+            chosen = [set(zip(mine, theirs)), {(mine[i], theirs[k]) for i, k in (*order, *zip(rest, left))}]
             if (same or by_place and None not in theirs) and {(real[c][own], real[c][1 - own]) for c in hit} not in chosen:
                 hit = None
         return hit, () if hit else self._missing_names(row, own, cols, names)
@@ -2889,7 +2911,7 @@ class DiffView(QWidget, ChangeNav):
             try:
                 # 기억에 적힌 열 번호는 낡았을 수 있다(밖에서 열이 끼거나 빠짐) — 지금 화면의 열로 적는다
                 cols = key_cols(file_keys(cells[2], key[1])[side])
-                now = _key_after_write(key[0], cols, raw, *cells, side)
+                now = _key_after_write(key[0], cols, own[side][2], raw, *cells, side)
                 if now is not None:
                     out.append((name, own, now))
             except Exception:       # noqa: BLE001  기억을 고쳐 적지 못한다고 저장까지 막지 않는다 — 다음에 열 때 ⚠ 로 알린다

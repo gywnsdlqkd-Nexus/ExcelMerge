@@ -319,6 +319,17 @@ def _put_back(old: str, src: str, dst: str, timeout: float = 3.0) -> bool:
 _REPLACING: dict = {}
 
 
+def _same_file_key(path: str) -> str:
+    """같은 파일이면 표기가 달라도(짧은 폴더 이름 · 정션 · 대소문자 · \\\\?\\ 접두어) 같은 글자."""
+    real = os.path.realpath(path)
+    if real.startswith("\\\\?\\UNC\\"):
+        real = "\\\\" + real[8:]
+    elif real.startswith("\\\\?\\"):
+        real = real[4:]
+        real = os.path.realpath(real) if os.path.exists(real) else real      # 접두어를 붙인 경로는 짧은 이름을 풀지 않는다
+    return os.path.normcase(real)
+
+
 def replace_file(src: str, dst: str, timeout: float = 3.0, *, expect=None):
     """다 쓴 임시 파일로 원본을 바꾼다 → 바꾼 뒤의 file_stat. Windows 는 누가 원본을 **읽는 중이면** 바꾸지 못한다 —
     시트 탭 색칠처럼 뒤에서 읽던 것이 끝나길 잠깐 기다린다. 계속 막혀 있으면 오류를 낸다.
@@ -327,7 +338,7 @@ def replace_file(src: str, dst: str, timeout: float = 3.0, *, expect=None):
     FileChangedError 를 낸다."""
     end = time.monotonic() + timeout
     tries = 0
-    lock = _REPLACING.setdefault(os.path.normcase(os.path.abspath(dst)), threading.Lock())
+    lock = _REPLACING.setdefault(_same_file_key(dst), threading.Lock())
     while True:
         with lock:
             changed = changed_file(expect)
