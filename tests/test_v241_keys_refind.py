@@ -267,6 +267,67 @@ def test_closing_without_coming_back_keeps_the_key(win, tmp_path, side, swap):  
     assert "찾을 수 없음" not in again.status.currentMessage()
 
 
+def _two_sheets(head_a, head_b, tail=None):
+    """One 에 묶은 키를 둘 표, Two 는 함께 저장할 값 하나. tail 은 B 에만 있는 끝 열의 머리글(None 이면 없음)."""
+    rows = [[f"d{i // 3}", f"s{i % 3}", f"n{i}", str(i)] for i in range(9)]
+    wide = [[*r, *([f"t{i}"] if tail is not None else [])] for i, r in enumerate(rows)]
+    two = [["ID", "V"], ["1", "a"], ["2", "b"]]
+    return ({"One": [head_a, *rows], "Two": two},
+            {"One": [[*head_b, *([tail] if tail is not None else [])], *wide], "Two": [*two[:2], ["2", "B"]]})
+
+
+@pytest.mark.parametrize("tail, cells", [("Note", range(10)), ("Note", [0]), ("", range(1, 10))])
+@pytest.mark.parametrize("keys", [(0, 1), (0, 2)])
+def test_a_new_last_column_saved_from_another_sheet(win, tmp_path, boxes, tail, cells, keys):  # noqa: F811
+    """빈 머리글이 있어 자리로 맞춘 표 — 저장하는 파일에 없던 끝 열을 준비하고 다른 시트에서 저장해도 저장이 끝까지 마무리된다."""
+    v = _open(win, tmp_path, *_two_sheets(["Date", "", "Store", "Qty"], ["Date", "", "Store", "Qty"], tail))
+    v = _set(_go(v, "One"), keys)
+    for r in cells:
+        _stage(v, r, 4, DIR_B2A)
+    _go(v, "Two")
+    _stage(v, 2, 1, DIR_B2A)
+    _save(v, "a")
+    assert [t for t, _x in boxes] == ["저장 완료"] and not v._staged and not v.pending_cells()
+    again = _go(_compare(win, *_paths(v)), "One") if v._current_sheet != "One" else v
+    assert _files(again) == [(c, c) for c in keys] and "찾을 수 없음" not in again.status.currentMessage()
+
+
+@pytest.mark.parametrize("keys, other", [((0, 1), (2, 3)), ((0,), (2,))])
+def test_a_key_chosen_in_another_tab_is_not_overwritten(win, tmp_path, keys, other):  # noqa: F811
+    """머리글까지 저장하는 동안의 옛 키로, 그사이 다른 탭에서 같은 시트에 새로 고른 키의 기억을 덮지 않는다."""
+    a, b = _two_sheets(["Date", "Store", "Name", "Qty"], ["Day", "Shop", "Name", "Qty"])
+    v = _set(_go(_open(win, tmp_path, a, b), "One"), keys)
+    _stage(v, 0, 0, DIR_B2A)
+    _go(v, "Two")
+    _stage(v, 2, 1, DIR_B2A)
+    w = _set(_go(_compare(win, _paths(v)[0], _book(tmp_path / "c.xlsx", a)), "One"), other)
+    was = prefs.load_sheet_keys2(_paths(v)[0], "One")
+    assert was[1] == other
+    win.tabs.setCurrentIndex(win.tabs.indexOf(v))
+    _save(v, "a")
+    assert _files(_go(v, "One")) == [(c, c) for c in keys]        # 이 탭은 보던 키를 잇는다
+    assert prefs.load_sheet_keys2(_paths(v)[0], "One") == was
+    win.tabs.setCurrentIndex(win.tabs.indexOf(w))
+    assert _files(_refresh(_settle(w))) == [(c, c) for c in other]
+
+
+@pytest.mark.parametrize("from_two", [True, False])
+def test_closing_while_saving_keeps_the_key(win, tmp_path, boxes, from_two):  # noqa: F811
+    a, b = _two_sheets(["Date", "Store", "Name", "Qty"], ["Date", "Shop", "Name", "Qty"])
+    v = _set(_go(_open(win, tmp_path, a, b), "One"), (0, 1))
+    paths = _paths(v)
+    _stage(v, 0, 1, DIR_B2A)
+    if from_two:
+        _go(v, "Two")
+        _stage(v, 2, 1, DIR_B2A)
+    v._save_staged("a")
+    win._close_tab(win.tabs.indexOf(v))
+    assert _wait(lambda: any(t == "저장 완료" for t, _x in boxes))
+    assert prefs.load_sheet_keys2(paths[0], "One") == (0, (0, 1), ("Date", "Shop"))
+    again = _go(_compare(win, *paths), "One")
+    assert _files(again) == [(0, 0), (1, 1)] and "찾을 수 없음" not in again.status.currentMessage()
+
+
 # ── 두 파일에서 함께 고른 키 ─────────────────────────────────────────────────────
 
 def test_a_new_column_of_the_same_name_in_b(win, tmp_path):  # noqa: F811
