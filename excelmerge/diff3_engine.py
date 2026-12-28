@@ -33,7 +33,7 @@ from operator import eq, itemgetter
 
 from .constants import STATUS_SAME
 from .diff_engine import (_column, _joined_rows, _last_value_col, _match_columns, _names_contradicted, body_keys,
-                          match_columns, name_text, row_key, row_order, split_case_keys)
+                          file_keys, join_key, key_cols, match_columns, name_text, row_key, row_order, split_case_keys)
 
 S3_SAME = STATUS_SAME          # 'same' — 마스크·필터 공용 함수가 그대로 동작하도록 같은 값
 S3_LEFT = "left"
@@ -284,13 +284,22 @@ def _title_stayed(cols, l_row, b_row, r_row) -> bool:
 
 def _pair_rows(left, base, right, cols, key_col, kr):
     """세 파일의 본문 행을 짝짓는다 → [(식별자 → (원본 행 번호, 행), 파일 순서의 식별자 목록)] × 3.
-    식별자가 튜플이면 키가 아니라 내용으로 짝지은 행이다(_row_ids)."""
+    식별자가 튜플이면 키가 아니라 내용으로 짝지은 행이다(_row_ids). key_col 은 화면 열이고, 2파일의 묶은 키는
+    열 튜플이다(3파일은 늘 정수)."""
     n_head = kr + 1
-    lk, bk, rk = cols[key_col] if 0 <= key_col < len(cols) else (key_col,) * 3
+    kcs = key_cols(key_col)
+    here = bool(kcs) and all(c < len(cols) for c in kcs)
+    lk, bk, rk = file_keys(cols if here else None, key_col, 3)
+
+    def key_of(pr):
+        """화면 열 순서로 투영한 행의 키 — 본문의 키(body_keys)와 같은 글자."""
+        if not here:
+            return ""
+        return pr[kcs[0]] if len(kcs) == 1 else join_key([pr[c] for c in kcs])
 
     rows3 = _body_rows3((left, base, right), (lk, bk, rk), n_head)
     heads = tuple(_head_rows(d, kr) for d in (left, base, right))
-    key_t = cols[key_col] if 0 <= key_col < len(cols) else None
+    key_ts = [cols[c] for c in sorted(kcs)] if here else []
     # 키 행 바로 아래 글자 행 묶음(2·3단 머리글의 설명·형식 행 — '정렬'·'int32')이 세 파일 모두 같은 줄 수로
     # 있고 번호 열을 설명하면, 머리글 행처럼 그 자리끼리 짝짓고 내용 짝짓기에서는 뺀다 — 본문 첫 행으로 남으면
     # 번호 열 첫 값이 '정렬'이 되어 다시 매김 감지가 꺼지고 복사본 끼움을 원본과 짝지었다(검토 실측). 한쪽이 열을
@@ -311,7 +320,7 @@ def _pair_rows(left, base, right, cols, key_col, kr):
         pr = [_project(d[kr + 1 + j], cols, f) for f, d in enumerate(datas)]
         same = pr[0] == pr[1] == pr[2]
         if not same:
-            filled = [c for c, v in enumerate(pr[1]) if v != "" and c != key_col]
+            filled = [c for c, v in enumerate(pr[1]) if v != "" and c not in kcs]
             if sum(1 for v in pr[1] if v != "") * 2 < max(named, 2) or not filled:
                 break
             if not all(2 * sum(1 for c in filled if pr[f][c] == pr[1][c]) > len(filled) for f in (0, 2)):
@@ -326,8 +335,7 @@ def _pair_rows(left, base, right, cols, key_col, kr):
                 for f, d in enumerate(datas):
                     rows_f = d[kr + 1:]
                     proj_sets.append(({_project(r, cols, f): i for i, r in enumerate(rows_f, kr + 1)},
-                                      {_project(r, cols, f)[key_col]: i for i, r in enumerate(rows_f, kr + 1)}
-                                      if 0 <= key_col < len(cols) else {}))
+                                      {key_of(_project(r, cols, f)): i for i, r in enumerate(rows_f, kr + 1)}))
             at = kr + 1 + j
             moved = False
             for f in (0, 2):
@@ -335,7 +343,7 @@ def _pair_rows(left, base, right, cols, key_col, kr):
                     whole, keyed = proj_sets[b]
                     if whole.get(pr[a], at) != at:
                         moved = True
-                    k = pr[a][key_col] if 0 <= key_col < len(cols) else ""
+                    k = key_of(pr[a])
                     if k != "" and keyed.get(k, at) != at:
                         moved = True
             if moved:
@@ -346,7 +354,7 @@ def _pair_rows(left, base, right, cols, key_col, kr):
         sub = 0
     if sub:
         rows3 = [[e for e in rows if not kr < e[0] <= kr + sub] for rows in rows3]
-    (l_map, l_order), (b_map, b_order), (r_map, r_order) = _row_ids(rows3, cols, heads, key_t, left is base)
+    (l_map, l_order), (b_map, b_order), (r_map, r_order) = _row_ids(rows3, cols, heads, key_ts, left is base)
     if sub:
         hks = [f"\x00sub-head{j}" if same_rows[j] else ("\x00sub-head", j) for j in range(sub)]
         for mp, order, d in ((l_map, l_order, left), (b_map, b_order, base), (r_map, r_order, right)):
@@ -403,10 +411,10 @@ def _describes_numbers(data, i, m, idxs) -> bool:
     return False
 
 
-def _body_rows3(datas, key_cols, n_head) -> list:
+def _body_rows3(datas, file_kcs, n_head) -> list:
     """파일마다 본문 행 [(원본 행 번호, 행, 키)] — 값이 하나도 없는 행은 뺀다. 키는 대소문자를 무시하되 그러면
     헷갈리는 키는 적힌 그대로다(split_case_keys) — 2파일과 같은 규칙."""
-    rows = [body_keys(d, kc, n_head) for d, kc in zip(datas, key_cols)]
+    rows = [body_keys(d, kc, n_head) for d, kc in zip(datas, file_kcs)]
     split = split_case_keys(*([k for _i, _r, k in rs] for rs in rows))
     return [[(i, row, row_key(k, split)) for i, row, k in rs] for rs in rows]
 
@@ -1326,7 +1334,7 @@ def _is_id_name(name) -> bool:
             or n in ("no", "num", "number") or n.endswith(("_no", " no", "number", "_num")))
 
 
-def _row_ids(rows3, cols, heads=None, key_t=None, two=False):
+def _row_ids(rows3, cols, heads=None, key_ts=(), two=False):
     """세 파일의 행 식별자 — [(식별자 → (원본 행 번호, 행), 파일 순서의 식별자 목록)] × 3.
 
     키가 세 파일 모두에서 한 번씩만 나오면 식별자 = 키. 그 밖의 행은 묶음
@@ -1343,6 +1351,7 @@ def _row_ids(rows3, cols, heads=None, key_t=None, two=False):
     이런 행을 비교에서 빼면 안 된다. 3파일 저장은 가운데 원본에서 다시 만들기 때문에 빠진 행의 양쪽
     수정이 기준값으로 되돌아가고(검토 실측), 2파일은 바뀐 행이 안 보인 채 '변경 0개' 로 나온다.
 
+    key_ts: 키 열들의 (왼쪽, 가운데, 오른쪽) 열 번호 — 화면 순서.
     two: 왼쪽이 가운데와 같은 파일이다(2파일 — pair_rows2). 왼쪽 짝짓기를 되풀이하지 않는다.
     """
     counts = [Counter(k for _i, _r, k in rows) for rows in rows3]
@@ -1350,10 +1359,16 @@ def _row_ids(rows3, cols, heads=None, key_t=None, two=False):
     unique = {k for k in keys if k != "" and all(c.get(k, 0) <= 1 for c in counts)}
     anchors = {k for k in unique if all(c.get(k) for c in counts)}
     common = [t for t in cols if None not in t] or list(cols)
+    # 묶은 키의 둘째 열부터는 맨 뒤로 보내고, 묶음 안에서 견주는 칸(body)에서 뺀다 — 한 묶음에서는 키 열이 늘 같은
+    # 값이라, 세면 값이 모두 다른 두 행도 '절반이 같은 행' 이 되어 짝지어졌다. 첫 키 열은 남겨 키가 하나일 때와
+    # 같은 자로 견준다. 맨 뒤로 보내므로 ID 열 후보의 자리는 common 과 body 에서 같다.
+    more = [t for t in common if t in key_ts[1:]]
+    body = [t for t in common if t not in more]
+    common = body + more
     # 투영한 행에서 ID 열 후보의 자리(맨 앞 표식 칸 때문에 +1).
     #   · 머리글(2단 머리글 포함) 이름이 ID 인 열 — 시트 전체 가운데 쪽 값 종류가 많은 순서로. 가장 왼쪽을
     #     고르면 GradeID 같은 분류 열이 ItemID 보다 먼저 뽑혀 같은 등급의 다른 아이템끼리 짝지었다(검토 실측).
-    #   · 그런 이름이 없으면 키 열 바로 오른쪽 열을 대신 후보로(Index·No·번호 같은 ID 열) — 이름 규칙에 걸리지
+    #   · 그런 이름이 없으면 (첫) 키 열 바로 오른쪽 열을 대신 후보로(Index·No·번호 같은 ID 열) — 이름 규칙에 걸리지
     #     않는다고 ID 짝을 끄면 몬스터 표의 밸런스 패치 + 행 지움이 이웃과 엇갈렸다(검토 실측). 이 열은 _align
     #     에서 정수이고 고유할 때만 쓴다.
     # 시트 전체 행 번호를 **다시 매긴** 열 — 가운데와 그쪽 파일 모두 본문 전체가 처음부터 매긴 번호(No·번호·Index
@@ -1399,7 +1414,7 @@ def _row_ids(rows3, cols, heads=None, key_t=None, two=False):
 
     def _id_named(k):
         t = common[k]
-        if not heads or t == key_t:
+        if not heads or t in key_ts:
             return False
         return any(_is_id_name(h[t[f]]) for f, hrows in enumerate(heads) for h in hrows
                    if t[f] is not None and t[f] < len(h))
@@ -1865,7 +1880,7 @@ def _row_ids(rows3, cols, heads=None, key_t=None, two=False):
                    행으로 잡힌다."""
         sides = ({}, None, {})
         for k, t in enumerate(common):
-            if t == key_t:
+            if t in key_ts:
                 continue
             bcol = _numbered(rows3[1], t[1])
             if bcol is None:
@@ -1888,7 +1903,7 @@ def _row_ids(rows3, cols, heads=None, key_t=None, two=False):
     def _strong_id_name(k):
         """…ID·…Key·…Code·코드·아이디 이름 — No·Num·Index·Idx·번호 처럼 행 번호일 수도 있는 이름은 아니다."""
         t = common[k]
-        if not heads or t == key_t:
+        if not heads or t in key_ts:
             return False
         for f, hrows in enumerate(heads):
             for h in hrows:
@@ -1901,7 +1916,7 @@ def _row_ids(rows3, cols, heads=None, key_t=None, two=False):
     if heads:
         named = []
         for k, t in enumerate(common):
-            if t == key_t:
+            if t in key_ts:
                 continue                     # 키 열은 묶음 안에서 늘 같은 값(또는 빈 값)이라 ID 가 될 수 없다
             names = [h[t[f]] if (t[f] is not None and t[f] < len(h)) else ""
                      for f, rows in enumerate(heads) for h in rows]
@@ -1911,13 +1926,13 @@ def _row_ids(rows3, cols, heads=None, key_t=None, two=False):
                 named.append((-kinds, k + 1))
         id_cols = [c for _n, c in sorted(named)]
     fallback = None
-    if not id_cols and key_t is not None and key_t in common:
-        ki = common.index(key_t)
-        if ki + 1 < len(common):
+    if not id_cols and key_ts and key_ts[0] in body:
+        ki = body.index(key_ts[0])
+        if ki + 1 < len(body):
             # 대신 쓰는 열은 가운데 파일 **시트 전체**에서 고유해야 한다 — 묶음 안에서만 고유하면 확률(Weight)
             # 같은 열이 ID 노릇을 해, 확률을 맞바꾸거나 같은 확률의 새 보상으로 바꾸면 다른 보상끼리 짝지었다
             # (검토 실측). _align 에서 정수이고 오름차순인지도 본다.
-            bcol = common[ki + 1][1]
+            bcol = body[ki + 1][1]
             vals = [row[bcol] if bcol is not None and bcol < len(row) else "" for _i, row, _k in rows3[1]]
             vals = [v for v in vals if v != ""]      # 구간 표시 행의 빈칸은 세지 않는다
             if vals and len(set(vals)) == len(vals):
@@ -1967,9 +1982,9 @@ def _row_ids(rows3, cols, heads=None, key_t=None, two=False):
         if renums is None:
             renums = _renums()
         renum, renum_w = renums
-        bp = [(tags[1][(g, n)],) + _project(row, common, 1) for n, (_i, row) in enumerate(B)]
-        lp = bp if two else [(tags[0][(g, n)],) + _project(row, common, 0) for n, (_i, row) in enumerate(L)]
-        rp = [(tags[2][(g, n)],) + _project(row, common, 2) for n, (_i, row) in enumerate(R)]
+        bp = [(tags[1][(g, n)],) + _project(row, body, 1) for n, (_i, row) in enumerate(B)]
+        lp = bp if two else [(tags[0][(g, n)],) + _project(row, body, 0) for n, (_i, row) in enumerate(L)]
+        rp = [(tags[2][(g, n)],) + _project(row, body, 2) for n, (_i, row) in enumerate(R)]
         lid = _align(bp, lp, g, "l", id_cols, fallback, set(renum[0]), set(renum_w[0]), sheet_unique)
         rid = _align(bp, rp, g, "r", id_cols, fallback, set(renum[2]), set(renum_w[2]), sheet_unique, budget)
         # 양쪽이 똑같이 새로 넣은 행 — 오른쪽 것을 왼쪽 것의 식별자로. **같은 자리**(그 파일에서

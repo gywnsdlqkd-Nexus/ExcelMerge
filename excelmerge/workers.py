@@ -164,6 +164,7 @@ class DiffWorker(QThread):
         super().__init__()
         self.a_data = a_data
         self.b_data = b_data
+        # 정수 · -1(행 순서) · 화면 열 튜플(묶은 키). 여기서는 넘기기만 한다 — 엔진이 모양을 가린다.
         self.key_col = key_col
         self.key_row = key_row
         self.excluded_cols = excluded_cols

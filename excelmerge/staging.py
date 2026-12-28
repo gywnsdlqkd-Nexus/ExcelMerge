@@ -11,6 +11,7 @@ UI 효과 적용만 남는다.
 옮기면 공유 참조가 조용히 갈라질 위험이 있어, 여기서는 상태를 인자로 받아 계산만 한다.
 """
 from .constants import STATUS_SAME, DIR_A2B
+from .diff_engine import key_cols
 
 
 def stageable_cells(diff_matrix, cells) -> set:
@@ -55,5 +56,7 @@ def staged_display_value(diff_matrix, r: int, c: int, direction: str) -> str:
 
 
 def excludable_cols(cols, key_col, excluded_cols) -> list:
-    """제외 '추가' 대상으로 유효한 열만 — 키 열은 제외 불가, 이미 제외된 열은 중복 제외 안 함."""
-    return [c for c in cols if c != key_col and c not in excluded_cols]
+    """제외 '추가' 대상으로 유효한 열만 — 키 열은 제외 불가, 이미 제외된 열은 중복 제외 안 함.
+    key_col 은 정수 · -1(행 순서) · 열 튜플(묶은 키 — 어느 키 열도 제외할 수 없다)."""
+    keys = key_cols(key_col)
+    return [c for c in cols if c not in keys and c not in excluded_cols]

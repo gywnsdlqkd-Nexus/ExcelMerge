@@ -43,16 +43,58 @@ def row_key(value, split=frozenset()):
     return value if k in split else k
 
 
+_KEY_SEP, _KEY_ESC = "\x1f", "\x1e"
+
+
+def key_cols(key_col) -> tuple:
+    """키 인수(정수 · None · 음수 · 열 목록) → 열 튜플. 없으면(행 순서) (). 받은 순서를 지키고 겹친 열은 한 번만."""
+    if key_col is None:
+        return ()
+    if isinstance(key_col, int):
+        return (key_col,) if key_col >= 0 else ()
+    return tuple(dict.fromkeys(c for c in key_col if c >= 0))
+
+
+def one_key(key_col):
+    """키 인수의 표준 모양 — 열 하나는 정수, 없으면(행 순서) -1, 둘 이상만 튜플. 키가 하나인 비교는 정수가 다녀
+    묶은 키를 모르던 때와 같은 길을 간다."""
+    t = key_cols(key_col)
+    return -1 if not t else t[0] if len(t) == 1 else t
+
+
+def join_key(parts) -> str:
+    """키 열이 여럿인 행의 칸 값들 → 묶은 키 글자. 오류 칸은 빈 칸으로 보고, 모두 비면 빈 키("")다.
+
+    튜플 대신 글자로 만든다 — 튜플 식별자는 '내용으로 짝지은 행' 이라는 뜻이라(diff3_engine._row_ids) 키로 맞춘
+    행이 모두 불확실한 짝으로 읽힌다. 맨 앞이 늘 구분자여서 앞에 붙는 다른 표식(\\x00 설명 행 · \\x01 JSON 의 표 밖
+    항목)과 겹치지 않는다. 경계는 구분자로 적는다 — 칸의 길이를 적으면 대소문자를 접을 때(ß → ss) 길이가 달라져
+    같은 키가 갈라진다. 값에 든 구분자는 바꿔 적어 ('a', 'bc') 와 ('ab', 'c') 처럼 서로 다른 칸들이 같은 글자가 되지
+    않게 한다."""
+    vals = ["" if isinstance(v, ErrorText) else v for v in parts]
+    if not any(vals):
+        return ""
+    s = _KEY_SEP + _KEY_SEP.join(vals)
+    if _KEY_ESC in s or s.count(_KEY_SEP) != len(vals):
+        s = _KEY_SEP + _KEY_SEP.join(
+            [v.replace(_KEY_ESC, _KEY_ESC + "0").replace(_KEY_SEP, _KEY_ESC + "1") for v in vals])
+    return s
+
+
 def body_keys(data: list, kc, n_head: int) -> list:
-    """본문 행 [(원본 행 번호, 행, 적힌 그대로의 키)] — 값이 하나도 없는 행은 뺀다. kc: 그 파일의 키 열.
+    """본문 행 [(원본 행 번호, 행, 적힌 그대로의 키)] — 값이 하나도 없는 행은 뺀다. kc: 그 파일의 키 열(여럿이면
+    튜플 — 키는 join_key 의 글자이고, 일부 칸만 비면 그대로 키다).
     JSON 의 표 밖 항목(loaders.JsonTable)은 어느 열이 키든 경로로 맞추고, 앞에 표식을 붙여 레코드와 짝짓지 않는다."""
     out = []
     extra = len(data) - getattr(data, "extra_rows", 0)
+    joined = isinstance(kc, tuple)
     for i, row in enumerate(data[n_head:], start=n_head):
         if i >= extra:
             out.append((i, row, "\x01" + row[data.path_col]))
             continue
-        k = row[kc] if (kc is not None and kc < len(row)) else ""
+        if joined:
+            k = join_key([row[c] if c < len(row) else "" for c in kc])
+        else:
+            k = row[kc] if (kc is not None and kc < len(row)) else ""
         if isinstance(k, ErrorText):
             k = ""                     # 오류 칸은 키가 아니다(행은 비교에 남는다)
         if k == "" and not any(v != "" for v in row):
@@ -122,23 +164,24 @@ def count_changed_masked(masks: list, keep: int) -> int:
     return sum((m & keep).bit_count() for m in masks)
 
 
-def count_dropped_key_rows(a_data: list, b_data: list, key_col: int, key_row: int = 0,
+def count_dropped_key_rows(a_data: list, b_data: list, key_col: int | tuple, key_row: int = 0,
                            col_meta: list | None = None) -> int:
     """키가 비었거나 중복인 본문 행 수(A+B 합산). 이 행들은 빠지지 않고 **내용으로** 짝지어진다.
 
     짝이 틀릴 수 있으므로 사용자에게 그 수를 알린다. 같은 키의 첫 행은 세지 않고, 값이 하나도 없는 행은
-    비교 대상이 아니라 세지 않는다. ROW 순서(key_col == -1)면 0.
+    비교 대상이 아니라 세지 않는다. ROW 순서(key_col == -1)면 0. 키 열이 여럿이면 모든 키 칸이 같은 행이 중복이고,
+    모든 키 칸이 비어야 빈 키다.
     key_row: 헤더 행 인덱스 — 행 0..key_row(프리앰블+헤더)는 본문에서 제외한다.
 
     ★ key_col 은 **화면 열**이다. 열을 이름으로 맞춘 비교에서는 두 파일의 키 열 번호가
     다를 수 있으므로 col_meta 로 side 별 파일 열을 풀어 쓴다. 이 변환을 빼먹으면 엉뚱한
     열의 중복을 세서, 실제로는 멀쩡한 비교에 경고가 뜬다(그 반대도 된다).
     col_meta 가 없으면 화면 열 = 양쪽 파일의 같은 열(예전 그대로)."""
-    if key_col is None or key_col < 0:
+    key_col = one_key(key_col)
+    if key_col == -1:
         return 0
 
-    cm = usable_col_meta(col_meta, key_col)
-    a_key, b_key = cm[key_col] if cm else (key_col, key_col)
+    a_key, b_key = file_keys(usable_col_meta(col_meta, key_col), key_col)
     n_head = (key_row if key_row and key_row > 0 else 0) + 1  # 본문 시작 = 헤더 다음 행
     sides = [[k for _i, _r, k in body_keys(d or [], kc, n_head)]
              for d, kc in ((a_data, a_key), (b_data, b_key))]
@@ -576,11 +619,12 @@ def _last_value_col(data: list, start: int) -> int:
     return best
 
 
-def usable_col_meta(col_meta: list | None, key_col: int) -> list | None:
+def usable_col_meta(col_meta: list | None, key_col: int | tuple) -> list | None:
     """그 col_meta 를 실제로 쓸 수 있나 — 못 쓰면 None(= 위치 기준).
 
     키 열이 **양쪽 파일에 다 있어야** 행을 맞출 수 있다. 한쪽에만 있으면 그쪽 파일의 모든
-    행이 빈 키로 탈락해 비교에서 통째로 사라진다.
+    행이 빈 키로 탈락해 비교에서 통째로 사라진다. 키 열이 여럿이면 하나라도 한쪽에만 있을 때 쓰지 않는다 —
+    남은 열만으로 맞추면 고르지 않은 키로 비교한 것이 된다.
 
     판정을 여기 한 군데로 모은 이유: compute_diff 가 속으로 물러서 버리면, 화면은 맞춘
     col_meta 로 그리는데 매트릭스는 위치 기준으로 만들어진 상태가 된다 — 열이 어긋난 채
@@ -588,12 +632,21 @@ def usable_col_meta(col_meta: list | None, key_col: int) -> list | None:
     """
     if not col_meta:
         return None
-    if key_col == -1:                       # ROW 순서 — 헤더 개념이 없다
+    keys = key_cols(key_col)
+    if not keys:                            # ROW 순서 — 헤더 개념이 없다
         return None
-    if not (0 <= key_col < len(col_meta)):
-        return None
-    a_key, b_key = col_meta[key_col]
-    return col_meta if (a_key is not None and b_key is not None) else None
+    return col_meta if all(c < len(col_meta) and None not in col_meta[c] for c in keys) else None
+
+
+def file_keys(col_meta: list | None, key_col, n: int = 2) -> tuple:
+    """화면 키 열 → 파일마다의 키 열 n 개(하나면 정수, 여럿이면 key_col 과 같은 순서의 튜플).
+    col_meta 는 usable_col_meta 를 거친 것 — 없으면 화면 열이 곧 파일 열이다."""
+    key_col = one_key(key_col)
+    if not col_meta:
+        return (key_col,) * n
+    if isinstance(key_col, int):
+        return tuple(col_meta[key_col])
+    return tuple(zip(*(col_meta[c] for c in key_col)))
 
 
 def _cell_status(a_val: str, b_val: str) -> str:
@@ -640,17 +693,19 @@ def _compute_diff_row_order(
 
 
 def compute_diff(
-    a_data: list[list], b_data: list[list], key_col: int = 0, key_row: int = 0,
+    a_data: list[list], b_data: list[list], key_col: int | tuple = 0, key_row: int = 0,
     col_meta: list | None = None, by_content: set | None = None,
 ) -> tuple[list[list], list[tuple[int | None, int | None]]]:
     """
     key_col 열 값을 키로 행을 매칭하여 diff를 계산한다.
     key_col == -1 이면 행 순서 기반(ROW order) 비교를 수행한다(key_row 무시).
+    key_col 이 열 튜플이면 **그 열들의 값이 모두 같은** 행끼리 맞춘다(묶은 키 — join_key). 열을 적은 순서는 결과에
+    영향을 주지 않는다. 모든 키 칸이 빈 행만 빈 키이고, 일부만 빈 행은 그대로 키다. 위 행의 값으로 채우지 않는다.
 
     col_meta: match_columns() 가 만든 [(a_col, b_col), ...] — 화면 열 ↔ 파일 열.
     None 이면 항등 매핑(화면 열 = 양쪽 파일의 같은 열 번호) = 예전 그대로의 동작이다.
     key_col 은 **화면 열** 번호이며, 항등 매핑에서는 파일 열 번호와 같다.
-    키 열이 양쪽 파일에 다 있지 않으면 행을 맞출 수 없으므로 항등 매핑으로 물러선다.
+    키 열이(여럿이면 모두) 양쪽 파일에 다 있지 않으면 행을 맞출 수 없으므로 항등 매핑으로 물러선다.
 
     key_row: 헤더 행 인덱스(기본 0). 행 0..key_row(프리앰블 + 헤더)는 키 매칭 없이
     위치 기준 1:1로 상단에 그대로 방출하고, 행 key_row+1 이후만 key_col 값으로 매칭한다.
@@ -670,6 +725,7 @@ def compute_diff(
     """
     if not a_data and not b_data:
         return [], []
+    key_col = one_key(key_col)
     if key_col == -1:
         return _compute_diff_row_order(a_data, b_data)
 
@@ -681,11 +737,9 @@ def compute_diff(
         (max(len(r) for r in b_data) if b_data else 0),
     )
     col_meta = usable_col_meta(col_meta, key_col)
-    if col_meta:
-        a_key, b_key = col_meta[key_col]
-    else:
+    a_key, b_key = file_keys(col_meta, key_col)
+    if not col_meta:
         col_meta = [(c, c) for c in range(wide)]
-        a_key = b_key = key_col
     cols = len(col_meta)
 
     def make_row(a_row, b_row):

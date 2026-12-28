@@ -388,6 +388,49 @@ def save_sheet_key2(path: str, sheet, key_row: int, key_col: int, key_name: str 
                                      _SHEET_MEMORY_MAX))
 
 
+def load_sheet_keys2(path: str, sheet):
+    """2파일이 그 파일의 그 시트에서 고른 (key_row, 키 열 튜플, 헤더이름 튜플 | None). 없으면 None.
+    행 순서로 비교한 시트면 (key_row, (), ()), 이름이 None 이면 자리로 고른 키다(열 번호로 되찾는다).
+
+    묶은 키와 자리로 고른 키는 같은 항목에 열을 **목록으로** 적는다(save_sheet_keys2). 열이 하나이고 이름이 있으면
+    예전 모양 그대로다. 목록을 모르는 이전 버전과 load_sheet_key2 는 '기억 없음' 으로 읽어, 묶은 키의 한 열만
+    키로 쓰는 일이 없다. 모양이 어긋난 항목은 일부만 쓰지 않고 통째로 버린다.
+    """
+    one = load_sheet_key2(path, sheet)
+    if one is not None:
+        row, col, name = one
+        return (row, (col,), (name,)) if col >= 0 else (row, (), ())
+    if not path:
+        return None
+    m = _read_prefs().get("last_sheet_keys")
+    v = m.get(_sheet_key_id(path, sheet)) if isinstance(m, dict) else None
+    if not (isinstance(v, list) and len(v) == 3 and type(v[0]) is int and v[0] >= 0):
+        return None
+    row, cols, names = v
+    if not (isinstance(cols, list) and cols and all(type(c) is int and c >= 0 for c in cols)
+            and len(set(cols)) == len(cols)):
+        return None
+    if names is None:
+        return row, tuple(cols), None
+    if (len(cols) > 1 and isinstance(names, list) and len(names) == len(cols)
+            and all(isinstance(n, str) for n in names)):
+        return row, tuple(cols), tuple(names)
+    return None
+
+
+def save_sheet_keys2(path: str, sheet, key_row: int, cols, names) -> None:
+    """2파일 시트별 키 기억 — 키 열이 여럿이어도 된다(모양은 load_sheet_keys2 참조). names=None 이면 자리로 고른 키.
+    행 순서(cols 가 빔)와 이름 있는 열 하나는 예전 모양으로 적는다 — 이전 버전으로 돌아가도 그대로 읽힌다."""
+    if not cols or (names is not None and len(cols) == 1):
+        save_sheet_key2(path, sheet, key_row, cols[0] if cols else -1, names[0] if cols else "")
+        return
+    if not path:
+        return
+    entry = [int(key_row), [int(c) for c in cols], None if names is None else [str(n or "") for n in names]]
+    _update_prefs(lambda c: _lru_put(c, "last_sheet_keys", _sheet_key_id(path, sheet), entry,
+                                     _SHEET_MEMORY_MAX))
+
+
 def load_sheet_excluded2(path: str, sheet):
     """2파일이 그 파일의 그 시트에서 지정한 검사 제외 열. 없으면 None(빈 목록 = 전부 해제한 선택).
     모양은 load_last_excluded 와 같다."""
