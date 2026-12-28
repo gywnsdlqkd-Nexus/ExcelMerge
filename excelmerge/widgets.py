@@ -870,14 +870,13 @@ class FreezeController(QObject):
         return self._active
 
     @staticmethod
-    def frozen_span(key_row: int, key_col: int, rows: int, cols: int) -> tuple:
+    def frozen_span(key_row: int, key_col: int | tuple, rows: int, cols: int) -> tuple:
         """앵커(key_row/key_col)와 데이터 크기로 고정 (행수, 열수) 계산.
         key_col 은 열 하나(정수) 또는 묶은 키(열 튜플). 첫 키 열까지 고정하고, 바로 이어지는
         키 열이 있으면 거기까지 넓힌다 — 떨어져 있는 키 열까지 고정하면 사이의 본문 열이 모두
         고정되어 스크롤할 자리가 없다. 키가 없으면(ROW 순서: 음수 · None · 빈 튜플) 0."""
         n_rows = min((key_row if key_row and key_row > 0 else 0) + 1, max(rows, 0))
-        given = key_col if isinstance(key_col, (tuple, list)) else (key_col,)
-        keys = {c for c in given if c is not None and c >= 0}
+        keys = key_cols(key_col)
         n_cols = min(keys) + 1 if keys else 0
         while n_cols in keys:
             n_cols += 1
@@ -985,11 +984,8 @@ class FreezeController(QObject):
         if not rows or getattr(model, "_mode", None) != "diff":
             self.clear()
             return
-        keys = getattr(host, "_key_cols", None)   # 묶은 키 — 없는 표는 한 열(_key_col)
         self._n_rows, self._want_cols = self.frozen_span(
-            getattr(host, "_key_row", 0),
-            getattr(host, "_key_col", 0) if keys is None else keys,
-            rows, getattr(model, "data_cols", 0))
+            host._key_row, host._key_cols, rows, getattr(model, "data_cols", 0))
         self._active = True
         ncols = model.columnCount()
         # 벌크 뮤테이션 구간: _applying_sizes로 freeze 핸들러/오버라이드의 per-op 무거운 작업을 억제하고
@@ -2120,7 +2116,7 @@ class ExcelTableView(QTableView):
 
     @property
     def _key_col(self) -> int:
-        """첫 키 열(없으면 -1) — 틀 고정과 키가 한 열인 화면(3파일 · 미리보기)이 읽는다."""
+        """첫 키 열(없으면 -1) — 키가 한 열인 화면(3파일 · 미리보기)의 메뉴가 읽는다."""
         return self._key_cols[0] if self._key_cols else -1
 
     def set_key_col(self, col: int):

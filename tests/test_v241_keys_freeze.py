@@ -84,11 +84,7 @@ def _fcs(view):
 def _set_keys(view, cols):
     """표가 묶은 키를 들고 있는 상태를 만든다(표 상태만 — 비교는 다시 하지 않는다)."""
     for fc in _fcs(view):
-        t = fc.host
-        if hasattr(t, "set_key_cols"):
-            t.set_key_cols(cols)
-        else:
-            t._key_cols = cols
+        fc.host.set_key_cols(cols)
     view._refresh_freeze()
 
 
