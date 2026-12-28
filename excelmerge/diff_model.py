@@ -18,6 +18,7 @@ from .theme import (
     HEADER_FG, HEADER_EXCL_FG,
 )
 from .value_notes import cell_tip
+from .diff_engine import key_cols
 from .constants import (
     STATUS_SAME, STATUS_ADDED, STATUS_MODIFIED,
     MODE_EMPTY, MODE_DIFF, MODE_PREVIEW, DIR_A2B, DIR_B2A,
@@ -69,7 +70,7 @@ class DiffTableModel(QAbstractTableModel):
         self._formula_flags: set = set()
         self._noted: dict = {}               # 값 외 차이 셀 — set_noted
         self._note_names: tuple = ()
-        self._key_col: int = 0
+        self._key_cols: tuple = (0,)         # 키 열(화면 열) — 행 순서로 비교하면 ()
         self._key_row: int = 0
         self._data_rows: int = 0
         self._data_cols: int = 0
@@ -212,9 +213,12 @@ class DiffTableModel(QAbstractTableModel):
                 self.headerDataChanged.emit(Qt.Horizontal, c, c)
 
     def set_key_col(self, col: int):
-        old = self._key_col
-        self._key_col = col
-        for c in (old, col):
+        self.set_key_cols(key_cols(col))
+
+    def set_key_cols(self, cols):
+        """키 열을 바꾸고, 키에서 빠진 열과 든 열의 머리글을 함께 다시 그린다."""
+        old, self._key_cols = self._key_cols, tuple(cols)
+        for c in sorted({*old, *self._key_cols}):
             if 0 <= c < self.columnCount():
                 self.headerDataChanged.emit(Qt.Horizontal, c, c)
 
@@ -476,13 +480,13 @@ class DiffTableModel(QAbstractTableModel):
                 # 아이콘(DecorationRole)으로 표시하므로 텍스트는 열 문자만.
                 return col_letter
             if role == Qt.DecorationRole:
-                if section == self._key_col:
+                if section in self._key_cols:
                     return key_header_icon()
                 if section in self._excluded:
                     return exclude_header_icon()
                 return None
             if role == Qt.BackgroundRole:
-                if section == self._key_col:
+                if section in self._key_cols:
                     return HEADER_KEY_BG
                 if section in self._excluded:
                     return HEADER_EXCL_BG
@@ -496,9 +500,9 @@ class DiffTableModel(QAbstractTableModel):
                 return None
             if role == Qt.ForegroundRole:
                 return HEADER_EXCL_FG if (section in self._excluded
-                                     and section != self._key_col) else HEADER_FG
+                                     and section not in self._key_cols) else HEADER_FG
             if role == Qt.FontRole:
-                return ui_font(9, bold=(section == self._key_col))
+                return ui_font(9, bold=(section in self._key_cols))
             return None
         # 세로 헤더 — 키 행(헤더 행)이면 아이콘/노랑 배경/볼드(가로 키 열과 대칭)
         if (self._mode == MODE_DIFF and self._row_meta

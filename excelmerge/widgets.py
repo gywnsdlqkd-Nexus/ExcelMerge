@@ -22,6 +22,7 @@ from .colref import get_column_letter
 
 from .diff_model import DiffTableModel
 from .loaders import _SUPPORTED_EXTS
+from .diff_engine import key_cols
 from .constants import DIR_A2B, DIR_B2A
 from .theme import (
     CELL_DIFF_HL, CELL_DIFF_FG, HATCH_COLOR, MENU_QSS,
@@ -690,7 +691,7 @@ class FreezeController(QObject):
         # 병합 준비/취소 — 본체 헤더 메뉴와 동일(대상 열 = 선택 반영). 키 열도 변경/스테이징
         # 셀이 있으면 노출(예: 신규 행의 키 값). 없으면 항목 자체가 안 뜬다.
         target_cols = host._selected_header_cols(col)
-        cols_label = ", ".join(get_column_letter(c + 1) for c in target_cols)
+        cols_label = ", ".join(host._col_letter(c) for c in target_cols)
         has_changed = any(host._col_has_changed(c) for c in target_cols)
         has_staged = host._cols_have_staged(target_cols)
         keys = host._keys_match_header(AX_COL, target_cols)
@@ -708,29 +709,33 @@ class FreezeController(QObject):
         if has_changed or has_staged:
             m.addSeparator()
 
-        if col == host._key_col:
+        if host._picks_keys():
+            for text, icon, cols in host._key_menu_items(col):
+                act = m.addAction(icon, text) if icon is not None else m.addAction(text)
+                act.triggered.connect(
+                    lambda _=False, cs=cols, was=host._key_cols: host._request_keys(cs, was))
+        elif col == host._key_col:
             m.addAction("🔓  키 열 해제 (행 순서로 비교)").triggered.connect(
                 lambda: host.key_col_changed.emit(-1))
         else:
-            letter = get_column_letter(col + 1)
-            m.addAction(key_header_icon(), f"키 열로 설정  [{letter}열]").triggered.connect(
+            m.addAction(key_header_icon(), f"키 열로 설정  [{host._col_letter(col)}열]").triggered.connect(
                 lambda: host.key_col_changed.emit(col))
 
         # ── 변경 검사 제외/해제 — 키 열보다 좌측(고정 밴드) 열도 제외 가능하게 노출 ──
-        # 키 열 자신은 키 매칭 기준이라 제외 대상에서 뺀다(본체 헤더 메뉴와 동일 규칙).
+        # 키 열은 키 매칭 기준이라 모두 제외 대상에서 뺀다(본체 헤더 메뉴와 동일 규칙).
         # 선택에 '제외됨'과 '비제외'가 섞이면 두 항목을 모두 노출한다.
-        excl_cols = [c for c in target_cols if c != host._key_col]
+        excl_cols = [c for c in target_cols if c not in host._key_cols]
         to_exclude = [c for c in excl_cols if c not in host._excluded_cols]
         to_unexclude = [c for c in excl_cols if c in host._excluded_cols]
         if to_exclude or to_unexclude:
             m.addSeparator()
         if to_exclude:
-            lbl = ", ".join(get_column_letter(c + 1) for c in to_exclude)
+            lbl = ", ".join(host._col_letter(c) for c in to_exclude)
             m.addAction(exclude_header_icon(),
                         f"비교에서 제외  [{lbl}열]").triggered.connect(
                 lambda _=False, cs=to_exclude: host.columns_exclude_set.emit(cs, True))
         if to_unexclude:
-            lbl = ", ".join(get_column_letter(c + 1) for c in to_unexclude)
+            lbl = ", ".join(host._col_letter(c) for c in to_unexclude)
             m.addAction(reset_header_icon(),
                         f"비교 제외 해제  [{lbl}열]").triggered.connect(
                 lambda _=False, cs=to_unexclude: host.columns_exclude_set.emit(cs, False))
@@ -1283,7 +1288,8 @@ class _BandHeaderView(_TintHeaderView):
 class ExcelTableView(QTableView):
     stage_requested   = pyqtSignal(str)   # direction: 'a_to_b' | 'b_to_a'
     unstage_requested = pyqtSignal()
-    key_col_changed   = pyqtSignal(int)   # 키 열 변경 요청
+    key_col_changed   = pyqtSignal(int)   # 키 열 변경 요청 — 고른 뒤의 키가 한 열이거나 없음(-1)
+    key_cols_changed  = pyqtSignal(object)   # 〃 — 고른 뒤의 키가 둘 이상(키 열 전체의 튜플). 한 번에 둘 중 하나만 나간다
     key_row_changed   = pyqtSignal(int)   # 키 행(헤더 행) 변경 요청
     columns_exclude_set = pyqtSignal(list, bool)   # (cols, exclude) — True: 제외 추가, False: 제외 해제
     column_resized    = pyqtSignal(int, int)   # (col, new_width) — 사용자 조작에 의한 변경만
@@ -1294,6 +1300,9 @@ class ExcelTableView(QTableView):
     # 2파일은 A → B / B → A. 3파일 화면은 인스턴스에서 '왼쪽 → 가운데' / '오른쪽 → 가운데' 로
     # 바꾼다 — 메뉴 여섯 곳과 단축키가 이 목록 하나를 본다.
     stage_choices = (("A → B", DIR_A2B), ("B → A", DIR_B2A))
+
+    # 여러 열을 묶어 키로 쓸 수 있는 표인가 — 2파일 비교 화면(DiffView)만 켠다. 3파일은 키가 한 열이다.
+    multi_key = False
 
     def __init__(self, side: str, parent=None, model=None):
         super().__init__(parent)
@@ -1322,7 +1331,7 @@ class ExcelTableView(QTableView):
         # A/B 값이 다른 문자 구간을 셀 안에서 핑크로 강조 (modified 셀 한정)
         self.setItemDelegate(DiffHighlightDelegate(self))
         self._populating = False
-        self._key_col: int = 0
+        self._key_cols: tuple = (0,)     # 키 열(화면 열, 오름차순) — 행 순서로 비교하면 ()
         self._key_row: int = 0
         self._excluded_cols: set[int] = set()   # 변경 검사 제외 열 (display 인덱스)
         # 사용자가 직접 조정한 열/행 크기 — 세션 동안만 유지 (재로드/저장/새로고침 후 복원)
@@ -2034,9 +2043,66 @@ class ExcelTableView(QTableView):
         finally:
             self._applying_sizes = False
 
+    @property
+    def _key_col(self) -> int:
+        """첫 키 열(없으면 -1) — 틀 고정과 키가 한 열인 화면(3파일 · 미리보기)이 읽는다."""
+        return self._key_cols[0] if self._key_cols else -1
+
     def set_key_col(self, col: int):
-        self._key_col = col
-        self._model.set_key_col(col)
+        """키가 한 열인 화면(3파일)용 — -1 이면 행 순서."""
+        self.set_key_cols(key_cols(col))
+
+    def set_key_cols(self, cols):
+        self._key_cols = tuple(cols)
+        self._model.set_key_cols(self._key_cols)
+
+    def _col_letter(self, c: int) -> str:
+        """메뉴에 적을 열 문자 — 이 표의 머리글에 보이는 문자. 이 파일에 없는 열(머리글 '-')이면 다른 파일의 것.
+        화면 열 번호로 적으면 열이 끼인 파일에서 머리글이 C 인 열을 D열로 부른다."""
+        cm = self._model._col_meta if self.multi_key else ()
+        if c < len(cm):
+            own, other = cm[c] if self.side == "a" else cm[c][::-1]
+            c = other if own is None else own
+        return get_column_letter(c + 1)
+
+    def _picks_keys(self) -> bool:
+        """키 항목을 _key_menu_items 로 만드는가 — 비교 결과를 보이는 2파일 표만."""
+        return self.multi_key and self._model._mode == "diff"
+
+    def _key_menu_items(self, col: int) -> list:
+        """머리글 메뉴의 키 항목 [(글자, 아이콘 | None, 고른 뒤의 키 열)] — 본체와 고정 띠가 함께 쓴다.
+
+        대상은 머리글로 열 전체를 선택한 열들(누른 열이 그 안에 있을 때), 아니면 누른 열 하나. 셀 범위에 닿기만 한
+        열은 넣지 않는다 — 키는 열 전체의 성질이라, 셀 몇 개를 선택한 것으로 여러 열을 고른 셈 치지 않는다."""
+        width = self._model.data_cols            # 데이터 오른쪽의 빈 열까지 끌어 선택해도 그 열은 묶지 않는다
+        full = [c for c in AX_COL.full_selected(self) if c < width]
+        picked = set(full) if len(full) > 1 and col in full else {col}
+        now = set(self._key_cols)
+
+        def names(cols):
+            return ", ".join(self._col_letter(c) for c in sorted(cols))
+
+        out = []
+        if picked - now:
+            out.append((f"키 열로 설정  [{names(picked)}열]", key_header_icon(), tuple(sorted(picked))))
+            if now - picked and col < width:
+                out.append((f"키 열에 추가  [{names(picked - now)}열]", key_header_icon(),
+                            tuple(sorted(picked | now))))
+        elif now - picked:
+            out.append((f"키 열에서 제거  [{names(picked)}열]", None, tuple(sorted(now - picked))))
+        if picked & now:
+            out.append(("🔓  키 열 해제 (행 순서로 비교)", None, ()))
+        return out
+
+    def _request_keys(self, cols: tuple, was: tuple):
+        """고른 항목의 키(cols)로 바꿔 달라고 알린다 — 신호는 하나만. was: 메뉴를 만들 때의 키.
+        띠 메뉴는 비모달이라 떠 있는 사이 키가 바뀔 수 있다. 그때의 '추가 · 제거' 는 옛 키로 만든 것이라 버린다."""
+        if self._key_cols != was:
+            return
+        if len(cols) > 1:
+            self.key_cols_changed.emit(cols)
+        else:
+            self.key_col_changed.emit(cols[0] if cols else -1)
 
     def set_key_row(self, row: int):
         self._key_row = row
@@ -2310,8 +2376,7 @@ class ExcelTableView(QTableView):
 
         target_cols = self._selected_header_cols(col)
         multi = len(target_cols) > 1
-        col_letter = get_column_letter(col + 1)
-        cols_label = ", ".join(get_column_letter(c + 1) for c in target_cols)
+        cols_label = ", ".join(self._col_letter(c) for c in target_cols)
 
         # 병합 준비/취소는 단일·다중 모두 지원 — 대상 열들 중 하나라도 변경/스테이징 셀이 있으면 노출.
         # (변경 검사 제외 열도 cell_kind가 실제 status를 보고하므로 여기에 기여한다 — 제외 열만
@@ -2338,31 +2403,35 @@ class ExcelTableView(QTableView):
         if has_changed or has_staged:
             menu.addSeparator()
 
-        # ── 키 열 항목 (단일 선택일 때만) ──
+        # ── 키 열 항목 (키가 한 열인 화면은 단일 선택일 때만) ──
         act_key_clear = act_key_set = None
-        if not multi:
+        key_acts, was = [], self._key_cols
+        if self._picks_keys():
+            key_acts = [(menu.addAction(icon, text) if icon is not None else menu.addAction(text), cols)
+                        for text, icon, cols in self._key_menu_items(col)]
+        elif not multi:
             if col == self._key_col:
                 act_key_clear = menu.addAction("🔓  키 열 해제 (행 순서로 비교)")
             else:
                 # 키 아이콘을 함께 노출해 키 지정 동작임을 시각적으로 표시.
                 act_key_set = menu.addAction(
-                    key_header_icon(), f"키 열로 설정  [{col_letter}열]")
+                    key_header_icon(), f"키 열로 설정  [{self._col_letter(col)}열]")
 
         # ── 변경 검사 제외/해제 토글 ──
-        # 키 열은 변경 검사에서 제외할 수 없으므로 대상에서 뺀다. 선택에 '제외됨'과 '비제외'가
+        # 키 열은 하나도 변경 검사에서 제외할 수 없으므로 모두 대상에서 뺀다. 선택에 '제외됨'과 '비제외'가
         # 섞여 있으면 두 항목(제외 / 해제)을 모두 노출한다.
-        exclude_cols = [c for c in target_cols if c != self._key_col]
+        exclude_cols = [c for c in target_cols if c not in self._key_cols]
         to_exclude = [c for c in exclude_cols if c not in self._excluded_cols]
         to_unexclude = [c for c in exclude_cols if c in self._excluded_cols]
         act_excl = act_unexcl = None
         if to_exclude or to_unexclude:
             menu.addSeparator()
         if to_exclude:
-            lbl = ", ".join(get_column_letter(c + 1) for c in to_exclude)
+            lbl = ", ".join(self._col_letter(c) for c in to_exclude)
             act_excl = menu.addAction(
                 exclude_header_icon(), f"비교에서 제외  [{lbl}열]")
         if to_unexclude:
-            lbl = ", ".join(get_column_letter(c + 1) for c in to_unexclude)
+            lbl = ", ".join(self._col_letter(c) for c in to_unexclude)
             act_unexcl = menu.addAction(
                 reset_header_icon(), f"비교 제외 해제  [{lbl}열]")
 
@@ -2371,12 +2440,15 @@ class ExcelTableView(QTableView):
             return
 
         stage_dir = next((d for a, d in stage_acts if act == a), None)
+        key_cols_new = next((cs for a, cs in key_acts if act == a), None)
         if stage_dir is not None:
             self._select_cols(target_cols)
             self.stage_requested.emit(stage_dir)
         elif act_unstage is not None and act == act_unstage:
             self._select_cols(target_cols)
             self.unstage_requested.emit()
+        elif key_cols_new is not None:
+            self._request_keys(key_cols_new, was)
         elif act_key_clear is not None and act == act_key_clear:
             self.key_col_changed.emit(-1)
         elif act_key_set is not None and act == act_key_set:

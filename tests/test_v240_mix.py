@@ -47,7 +47,7 @@ def test_two_files_with_every_note(win, tmp_path):  # noqa: F811
     _refresh(v)
     _late(v, NOTE)
     assert _parts(v) == [
-        "비교 완료: 수정된 셀 1개 · 새 행 1개", "⚠ 키가 중복되거나 비어 있는 행 2개는 내용 기준으로 비교함(확인 필요)", NOTE,
+        "비교 완료: 수정된 셀 1개 · 새 행 1개", "⚠ 키가 중복되거나 비어 있는 행 2개는 내용 기준으로 비교함(열 머리글 우클릭 → 키 열에 추가)", NOTE,
         "머리글: 3행(자동)", "비교 제외 열: C", "10행 × 3열", USAGE]
 
 
