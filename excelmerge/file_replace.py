@@ -65,12 +65,16 @@ def changed_by(error, expect):
     return None if isinstance(error, OriginalMovedError) else changed_file(expect)
 
 
-def _side_path(path: str) -> str:
-    """같은 폴더의 짧은 임시 이름 — 지원 확장자가 아니라 폴더 비교에 나오지 않는다."""
+def temp_beside(path: str, ext: str = ".tmp") -> str:
+    """같은 폴더의 짧은 임시 이름 — 지원 확장자가 아니라 폴더 비교에 나오지 않는다. 부를 때마다 다르다: 두 탭이 한 파일을 함께
+    저장할 때 이름이 같으면 서로의 내용을 덮어, 저장했다고 알린 값이 파일에 없었다."""
     while True:
-        p = os.path.join(os.path.dirname(path), f"~em{uuid.uuid4().hex[:8]}.tmp")
+        p = os.path.join(os.path.dirname(path), f"~em{uuid.uuid4().hex[:8]}{ext}")
         if not os.path.lexists(p):
             return p
+
+
+_side_path = temp_beside
 
 
 def _remove(path: str, timeout: float = 1.0) -> None:

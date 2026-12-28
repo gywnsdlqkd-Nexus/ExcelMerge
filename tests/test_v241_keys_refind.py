@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """묶은 키를 되찾는 규칙(v241) — 기억은 그 파일 자신의 것이고, 고른 그 열임이 확실할 때만 쓴다. 합성 데이터만 쓴다."""
 import json
+import threading
 import time
 
 import pytest
@@ -21,6 +22,12 @@ def _files(v):
 
 def _compare(win, a, b):  # noqa: F811
     return _settle(win.open_file_compare(a, b))
+
+
+def _close(win, v):  # noqa: F811
+    """탭을 닫는다 — 열려 있는 두 파일을 다시 열면 새로 읽지 않고 그 탭으로 간다."""
+    win._new_tab()
+    win._close_tab(win.tabs.indexOf(v))
 
 
 def _forget(v, side):
@@ -394,6 +401,161 @@ def test_saving_another_sheet_while_the_key_row_changes(win, tmp_path, boxes, mo
     assert _wait(lambda: boxes and v._shown_token == v._diff_token and "비교 완료" in v.status.currentMessage())
     assert [t for t, _x in boxes] == ["저장 완료"] and not _settle(v).pending_cells()
     assert v._key_row == 1 and _files(v) == [(2, 1)]
+
+
+# ── 끝나기 전에 바꾸는 키 · 그사이 바뀐 파일 ─────────────────────────────────────────
+
+_ABC = [["Date", "Store", "Name"], *[[f"d{i // 2}", f"s{i % 2}", f"n{i}"] for i in range(6)]]
+_ABC2 = [["Shop", "Store", "Name"], *[[r[0], r[1], r[2] + "x"] for r in _ABC[1:]]]     # 머리글이 달라 위치로 견준다
+
+
+def _held(monkeypatch, name, v, act, start):
+    """워커(name)가 도는 동안 act 를 한다."""
+    gate, cls = threading.Event(), getattr(workers, name)
+    run = cls.run
+
+    def slow(self):
+        gate.wait(20)
+        run(self)
+    monkeypatch.setattr(cls, "run", slow)
+    start()
+    act()
+    text = v.status.currentMessage()
+    gate.set()
+    return text
+
+
+@pytest.mark.parametrize("keys", [(2,), (1, 2), ()])
+def test_keys_do_not_change_while_saving(win, tmp_path, boxes, monkeypatch, keys):  # noqa: F811
+    v = _open(win, tmp_path, _ABC, _ABC2)
+    was = v._key_cols
+    _stage(v, 0, 0, DIR_A2B)
+
+    def act():
+        v._on_key_cols_changed(keys, "a")
+        v._on_key_row_changed(2)
+    text = _held(monkeypatch, "StagedMergeWorker", v, act, lambda: v._save_staged("b"))
+    assert text == "저장 중입니다. 완료된 후 다시 시도하세요."
+    assert _wait(lambda: boxes) and [t for t, _x in boxes] == ["저장 완료"]
+    _settle(v)
+    assert (v._key_cols, v._key_row, _entries(v)) == (was, 0, [None, None])
+
+
+@pytest.mark.parametrize("keys", [(2,), (1, 2)])
+def test_keys_do_not_change_from_the_old_table_while_reading(win, tmp_path, monkeypatch, keys):  # noqa: F811
+    v = _open(win, tmp_path, _ABC, _ABC2)
+    was = v._key_cols
+    text = _held(monkeypatch, "LoadWorker", v, lambda: v._on_key_cols_changed(keys, "a"), v._run_compare)
+    assert text == "비교가 완료된 후 키 열을 변경하세요."
+    assert _settle(v)._key_cols == was and _entries(v) == [None, None]
+    v._on_key_cols_changed(keys, "a")
+    assert _files(_settle(v)) == [(c, c) for c in keys]
+
+
+@pytest.mark.parametrize("change", ["cols", "row"])
+def test_the_screen_is_refreshed_while_asking(win, tmp_path, monkeypatch, change):  # noqa: F811
+    """준비를 취소할지 묻는 동안 다시 비교가 끝나면 앞 표에서 고른 키를 적용하지 않는다."""
+    v = _open(win, tmp_path, _ABC, _ABC2)
+    was = v._key_cols
+    _stage(v, 1, 2, DIR_A2B)
+
+    def ask(*_):
+        v._run_compare()
+        _settle(v)
+        return True
+    monkeypatch.setattr(diff_view.confirm, "ask_discard", ask)
+    v._on_key_cols_changed((1, 2), "a") if change == "cols" else v._on_key_row_changed(2)
+    assert v.status.currentMessage() == "확인하는 동안 화면이 갱신되어 키를 변경하지 않았습니다. 다시 선택하세요."
+    assert (_settle(v)._key_cols, v._key_row, _entries(v)) == (was, 0, [None, None])
+
+
+def test_a_menu_opened_before_the_table_changed_is_ignored(win, tmp_path):  # noqa: F811
+    v = _open(win, tmp_path, [HEAD, *SHOPS], [HEAD, *_edited()])
+    t, got = v.panel_a.table, []
+    t.key_col_changed.connect(got.append)
+    was = t._key_state()
+    _refresh(v)
+    t._request_keys((1,), was)
+    assert got == []
+    t._request_keys((1,), t._key_state())
+    assert got == [1]
+
+
+@pytest.mark.parametrize("keys", [(0, 1), (1,)])
+def test_columns_inserted_after_saving_from_another_sheet(win, tmp_path, keys):  # noqa: F811
+    """다른 시트에서 함께 저장한 뒤 밖에서 열이 끼었으면, 저장 직후의 열 번호로 잇지 않는다 — 키도 남은 준비도."""
+    a, b = _two_sheets(["Date", "Store", "Name", "Qty"], ["Date", "Store", "Name", "Qty"])
+    a["One"][1][3], a["One"][2][2] = "77", "zz"
+    v = _set(_go(_open(win, tmp_path, a, b), "One"), keys)
+    _stage(v, *_values(v, 3)[0], DIR_A2B)
+    _stage(v, *_values(v, 2)[0], DIR_B2A)
+    _go(v, "Two")
+    _stage(v, 2, 1, DIR_B2A)
+    _save(v, "a")
+    paths = _paths(v)
+    for p, sheets in zip(paths, (a, b)):
+        sheets["One"] = [[f"N{i}", *r] for i, r in enumerate(sheets["One"])]
+        _book(p, sheets)
+    v = _go(v, "One")
+    assert _files(v) == [(c + 1, c + 1) for c in keys]
+    assert not v._staged and "병합 준비 1개 해제됨" in v.status.currentMessage()
+    names = ["Date", "Store"] if len(keys) > 1 else "Store"
+    assert [e[2] for e in _entries(v)] == [names] * 2
+
+
+def test_an_empty_file_remembers_no_nameless_key(win, tmp_path):  # noqa: F811
+    """빈 시트와 비교하며 고른 묶은 키를 그 파일에 적지 않는다 — 열 수가 같은 다른 파일의 아무 열이나 키가 됐다."""
+    full = [["Date", "Store", "Name", "Qty"], *[[f"d{i // 2}", f"s{i % 2}", f"n{i}", str(i)] for i in range(6)]]
+    v = _set(_open(win, tmp_path, [], full), (0, 1))
+    a, b = _paths(v)
+    assert prefs.load_sheet_keys2(a, v._current_sheet) is None
+    _close(win, v)
+    c = _book(tmp_path / "c.xlsx", [["ID", "Memo", *r[:2]] if not i else [str(i), "m", *r[:2]] for i, r in enumerate(full)])
+    assert _settle(_compare(win, a, c))._key_cols != (0, 1)
+    _book(a, full)
+    again = _settle(_compare(win, a, b))
+    assert again._key_cols == (0, 1) and "찾을 수 없음" not in again.status.currentMessage()
+
+
+def test_deleting_the_header_row_keeps_the_memory(win, tmp_path, boxes):  # noqa: F811
+    full = [["Date", "Store", "Name", "Qty"], *[[f"d{i // 2}", f"s{i % 2}", f"n{i}", str(i)] for i in range(6)]]
+    v = _set(_open(win, tmp_path, [], full), (0, 1))
+    for r in range(len(v._diff_matrix)):
+        for c in range(4):
+            _stage(v, r, c, DIR_A2B)
+    v._save_staged("b")
+    assert _wait(lambda: boxes) and [t for t, _x in boxes] == ["저장 완료"]
+    b = _paths(v)[1]
+    assert prefs.load_sheet_keys2(b, v._current_sheet) == (0, (0, 1), ("Date", "Store"))
+
+
+@pytest.mark.parametrize("side", [0, 1])
+def test_differently_named_pairs_after_columns_moved(win, tmp_path, side):  # noqa: F811
+    """자리로만 짝지은 열(Store / Shop)은 한 파일의 열 순서가 바뀌면 다른 열과 짝이 된다 — ⚠ 로 알린다."""
+    rows = [[f"i{i % 3}", f"b{i}", f"d{i}", f"s{i}", str(i)] for i in range(9)]
+    tables = [[["ID", "", "Date", name, "Qty"], *rows] for name in ("Store", "Shop")]
+    v = _set(_open(win, tmp_path, *tables), (0, 3))
+    paths = _paths(v)
+    _close(win, v)
+    _book(paths[side], [[r[0], r[1], r[3], r[2], r[4]] for r in tables[side]])
+    again = _settle(_compare(win, *paths))
+    assert again._key_cols != (0, 3) and "⚠ 키 열을 찾을 수 없음" in again.status.currentMessage()
+
+
+def test_leaving_while_comparing_stops_the_progress_bar(win, tmp_path, monkeypatch):  # noqa: F811
+    """키를 바꿔 다시 비교하는 중에 준비를 둔 시트로 돌아가도 진행 막대가 남지 않는다."""
+    v = _go(_open(win, tmp_path, *_two_sheets(["Date", "Store", "Name", "Qty"], ["Date", "Store", "Name", "Qty"])), "Two")
+    _stage(v, 2, 1, DIR_B2A)
+    _go(v, "One")
+    _held(monkeypatch, "DiffWorker", v, lambda: _go(v, "Two"), lambda: v._on_key_cols_changed((1,), "a"))
+    assert len(v._staged) == 1 and v.status.progress is None
+
+
+def test_two_saves_of_one_file_never_share_a_temporary_file(tmp_path):
+    """두 탭이 한 파일을 함께 저장할 때 — 임시 이름이 같으면 서로의 내용이 원본이 됐다."""
+    from excelmerge.file_replace import temp_beside
+    names = {temp_beside(str(tmp_path / "a.xlsx"), ext) for ext in (".tmp_merge", ".em_sheets") for _ in range(20)}
+    assert len(names) == 40 and all(n.endswith((".tmp_merge", ".em_sheets")) for n in names)
 
 
 # ── 두 파일에서 함께 고른 키 ─────────────────────────────────────────────────────

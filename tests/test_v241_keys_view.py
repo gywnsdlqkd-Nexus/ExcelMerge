@@ -211,8 +211,8 @@ def test_a_menu_made_for_an_older_key_is_ignored(win, tmp_path):  # noqa: F811
     t, got = v.panel_a.table, []
     t.key_cols_changed.connect(got.append)
     t.key_col_changed.connect(got.append)
-    t._request_keys((0, 2), (0,))                            # 띠 메뉴가 떠 있는 사이 키가 A → A, B 로 바뀌었다
-    t._request_keys((), (0,))
+    t._request_keys((0, 2), ((0,), t._filled))                            # 띠 메뉴가 떠 있는 사이 키가 A → A, B 로 바뀌었다
+    t._request_keys((), ((0,), t._filled))
     assert got == [] and v._key_cols == (0, 1)
 
 
@@ -369,7 +369,7 @@ def test_the_picked_column_belongs_to_the_pressed_table(win, tmp_path, side, col
     v = _set(_open(win, tmp_path, LANGS, _shifted()), ())
     assert not v._diff_col_meta
     t = v.panels[side].table
-    t._request_keys(cols, t._key_cols)
+    t._request_keys(cols, t._key_state())
     _settle(v)
     assert _key_values(v) == [(n, n) for n in want] and not v._key_pos and v._diff_col_meta
     assert {n for e in _entries(v) for n in (e[2] if isinstance(e[2], list) else [e[2]])} == set(want)

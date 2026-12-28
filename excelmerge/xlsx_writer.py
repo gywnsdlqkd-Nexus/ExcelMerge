@@ -13,7 +13,7 @@ from .colref import get_column_letter, column_index_from_string
 from . import native, ooxml, row_shift
 from .constants import ErrorText
 from .file_errors import explained
-from .file_replace import replace_file
+from .file_replace import replace_file, temp_beside
 from .logutil import log
 
 
@@ -928,7 +928,7 @@ def _write_patches_to_file(
         raise PermissionError(f"파일을 저장할 수 없습니다.\n{target}")
 
     _check_text_lengths(patches, insert_rows)
-    tmp = target + ".tmp_merge"
+    tmp = temp_beside(target, ".tmp_merge")
     try:
         with zipfile.ZipFile(path_base, "r") as zin, \
              zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zout:

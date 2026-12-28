@@ -16,7 +16,7 @@ from .diff_engine import (
 from .folder_compare import compare_folders, pair_differences, refine_modified
 from . import merge_notes, native_read
 from .value_notes import Stopped, taking_turns
-from .file_replace import changed_by, changed_file, copy_over, replace_file
+from .file_replace import changed_by, changed_file, copy_over, replace_file, temp_beside
 from .xlsx_writer import (RefBreaksError, SaveRisks, _is_file_locked, _promote_empty_cols_to_delete,
                           _write_patches_to_file)
 from . import file_errors, native
@@ -588,7 +588,7 @@ class StagedMergeWorker(QThread):
                 continue
             if _is_file_locked(path):
                 raise PermissionError(f"파일을 저장할 수 없습니다.\n{path}")
-            work = path + ".em_sheets"
+            work = temp_beside(path, ".em_sheets")
             try:
                 shutil.copyfile(path, work)     # 내용만 — 원본의 속성은 원본 자리에 남는다
                 n = 0

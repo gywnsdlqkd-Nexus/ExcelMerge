@@ -723,7 +723,7 @@ class FreezeController(QObject):
             for text, icon, cols in host._key_menu_items(col):
                 act = m.addAction(icon, text) if icon is not None else m.addAction(text)
                 act.triggered.connect(
-                    lambda _=False, cs=cols, was=host._key_cols: host._request_keys(cs, was))
+                    lambda _=False, cs=cols, was=host._key_state(): host._request_keys(cs, was))
         elif col == host._key_col:
             m.addAction("🔓  키 열 해제 (행 순서로 비교)").triggered.connect(
                 lambda: host.key_col_changed.emit(-1))
@@ -1408,6 +1408,7 @@ class ExcelTableView(QTableView):
         self._key_row: int = 0
         self._excluded_cols: set[int] = set()   # 변경 검사 제외 열 (display 인덱스)
         # 사용자가 직접 조정한 열/행 크기 — 세션 동안만 유지 (재로드/저장/새로고침 후 복원)
+        self._filled = 0          # 표를 새로 채운 횟수 — 메뉴를 연 뒤 달라졌으면 그 메뉴의 열 번호는 낡았다
         self._user_col_widths: dict[int, int] = {}
         self._user_row_heights: dict[int, int] = {}
         # 외부(다른 패널)에서 크기를 강제 적용 중일 때 sectionResized 재방출 방지
@@ -2167,10 +2168,13 @@ class ExcelTableView(QTableView):
             out.append(("🔓  키 열 해제 (행 순서로 비교)", None, ()))
         return out
 
+    def _key_state(self) -> tuple:
+        return self._key_cols, self._filled
+
     def _request_keys(self, cols: tuple, was: tuple):
-        """고른 항목의 키(cols)로 바꿔 달라고 알린다 — 신호는 하나만. was: 메뉴를 만들 때의 키.
-        띠 메뉴는 비모달이라 떠 있는 사이 키가 바뀔 수 있다. 그때의 '추가 · 제거' 는 옛 키로 만든 것이라 버린다."""
-        if self._key_cols != was:
+        """고른 항목의 키(cols)로 바꿔 달라고 알린다 — 신호는 하나만. was: 메뉴를 만들 때의 _key_state.
+        메뉴가 떠 있는 사이 키가 바뀌거나 표가 새로 채워졌으면 버린다 — 메뉴의 열 번호는 앞 표의 것이다."""
+        if self._key_state() != was:
             return
         if len(cols) > 1:
             self.key_cols_changed.emit(cols)
@@ -2479,7 +2483,7 @@ class ExcelTableView(QTableView):
 
         # ── 키 열 항목 (키가 한 열인 화면은 단일 선택일 때만) ──
         act_key_clear = act_key_set = None
-        key_acts, was = [], self._key_cols
+        key_acts, was = [], self._key_state()
         if self._picks_keys():
             key_acts = [(menu.addAction(icon, text) if icon is not None else menu.addAction(text), cols)
                         for text, icon, cols in self._key_menu_items(col)]
@@ -2509,8 +2513,9 @@ class ExcelTableView(QTableView):
             act_unexcl = menu.addAction(
                 reset_header_icon(), f"비교 제외 해제  [{lbl}열]")
 
+        filled = self._filled
         act = menu.exec_(header.mapToGlobal(pos))
-        if act is None:
+        if act is None or self._filled != filled:
             return
 
         stage_dir = next((d for a, d in stage_acts if act == a), None)
@@ -3167,6 +3172,7 @@ class ExcelTableView(QTableView):
                  merged_set: set = None, staged: dict = None,
                  row_meta: list = None, excluded_cols: set = None,
                  col_meta: list = None):
+        self._filled += 1
         if not diff_matrix:
             self._safe_clear()
             return
