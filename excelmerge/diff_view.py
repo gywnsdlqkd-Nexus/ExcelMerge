@@ -210,16 +210,16 @@ def _carry_from_snap(name, snap, keep: int, saved: dict) -> dict:
     }
 
 
-def _key_after_write(mem: tuple, raw: list, matrix, row_meta, col_meta, saved: dict, side: int) -> tuple:
-    """묶은 키의 기억 mem(load_sheet_keys2)을 saved 를 side 파일에 쓴 뒤의 머리글로 다시 적은 것 — 열은 그대로이고 이름만 바뀐다.
-    raw 는 쓰기 전의 그 파일이다. 머리글을 쓰지 않아도 열이 늘면 빈 이름의 개수가 달라진다."""
-    row, cols, _names = mem
+def _key_after_write(row: int, cols: tuple, raw: list, matrix, row_meta, col_meta, saved: dict, side: int) -> tuple:
+    """묶은 키(row 행 · side 파일의 cols 열)를 saved 를 그 파일에 쓴 뒤의 머리글로 적은 기억(load_sheet_keys2). raw 는 쓰기 전의
+    그 파일이다. 머리글을 쓰지 않아도 열이 늘면 빈 이름의 개수가 달라진다."""
     at = {c: _col_name(col_meta, c)[side] for _r, c in saved}
     head = [name_text(v) for v in (raw[row] if row < len(raw) else [])]
     width = max([*map(len, raw), *(f + 1 for f in at.values() if f is not None)], default=0)
     head += [""] * (width - len(head))
     for r, c in saved:
-        if row_meta[r][side] == row and at[c] is not None:
+        # 그 파일이 짧아 머리글 행이 없었으면 상대 파일의 머리글 행이 그 자리에 들어간다
+        if at[c] is not None and row in (row_meta[r][side], row_meta[r][1 - side] if row >= len(raw) else None):
             head[at[c]] = name_text(matrix[r][c][2 - side])
     ids = _header_ids(head)
     return row, cols, tuple(ids[c] for c in cols)
@@ -1314,8 +1314,8 @@ class DiffView(QWidget, ChangeNav):
     def _key_owners(self) -> dict:
         """기억이 **지금 키**를 가리키는 파일들 {0 A · 1 B: 그 기억} — 저장으로 머리글이 바뀌면 이 파일의 기억만 고쳐 적는다."""
         cm = self._diff_col_meta
-        if not self._key_cols or self._key_pos or (self._raw_col_match and not cm):
-            return {}                        # 열 이름이 아니라 자리로 견주는 화면이다
+        if not self._key_cols or self._key_pos or (self._raw_col_match and not cm) or self._shown_token != self._diff_token:
+            return {}                        # 열 이름이 아니라 자리로 견주는 화면이거나, 화면의 표가 아직 옛 키의 것이다
         files, out = file_keys(cm, one_key(self._key_cols)), {}
         for side, p in enumerate((self.panel_a, self.panel_b)):
             mem = load_sheet_keys2(p.get_path(), self._current_sheet)
@@ -2616,15 +2616,7 @@ class DiffView(QWidget, ChangeNav):
         # 표의 Alt+→/우클릭은 그대로 살아 있어서, 그 사이에 건 준비까지 옮기면 파일에 없는
         # 칸이 파랑으로 보이고 다시 저장할 수도 없었다(검토 실측 — 3파일과 같은 결함).
         self._saving_staged = dict(staged_for_side)
-        # 함께 쓰는 머리글로 이름이 바뀌는 묶은 키의 기억 [(시트, 지금 기억, 저장 뒤의 기억)] — 저장이 끝나면 바로 고쳐 적는다
-        now = (self._current_sheet, self._raw_data[side], self._diff_matrix, self._diff_row_meta, self._diff_col_meta,
-               staged_for_side, self._key_owners())
-        self._saving_keys = [
-            (name, own[i_side], _key_after_write(own[i_side], raw, matrix, rm, cm, st, i_side))
-            for name, raw, matrix, rm, cm, st, own in [now, *(
-                (name, snap["raw"][i_side], snap["matrix"], snap["row_meta"], snap["col_meta"], st, snap["own"])
-                for name, snap, st in jobs)]
-            if i_side in own and len(own[i_side][1]) > 1]
+        self._saving_keys = self._key_renames(jobs, staged_for_side, i_side)
         self._saving_ctx = self._carry_ctx()
         self._saving_gen = getattr(self, "_compare_gen", 0)
         # 저장 완료 창에 적을 숫자 — 끝난 뒤에는 화면 값이 이미 바뀌어 셀 수 없다
@@ -2750,18 +2742,18 @@ class DiffView(QWidget, ChangeNav):
         # 저장으로 대상 파일이 바뀌었으니 값 캐시를 무효화(다음 로드가 새 내용을 읽도록).
         # mtime 키만으로도 자동 무효화되지만, 정확성을 위한 명시적 방어.
         clear_values_cache()
-        self._rename_saved_keys()
+        renamed = self._rename_saved_keys()
         if self._closing:
             QMessageBox.information(self, "저장 완료", done_msg)
             return
         self.refresh_read_only()
         written = getattr(self, "_saving_path", "")
+        ctx, self._saving_ctx = getattr(self, "_saving_ctx", None), None
+        gen, self._saving_gen = getattr(self, "_saving_gen", None), None
         sheets_note = self._finish_sheet_jobs(written)
         if written:
             self.file_saved.emit(written)   # 그 파일이 든 폴더 비교 탭이 목록을 다시 판정한다(gaps-04)
         side = getattr(self, "_saving_side", None)
-        ctx, self._saving_ctx = getattr(self, "_saving_ctx", None), None
-        gen, self._saving_gen = getattr(self, "_saving_gen", None), None
         if gen is not None and gen != getattr(self, "_compare_gen", 0):
             # 저장 중에 새 비교가 시작됐다(파일을 새로 넣음 등) — 그 비교는 저장이 끝난 뒤 파일을
             # 읽는다(_run_compare 가 기다린다). 옛 좌표를 지금 화면에 옮기지 않는다.
@@ -2820,7 +2812,7 @@ class DiffView(QWidget, ChangeNav):
         #   엉뚱한 행에 값이 들어갔다(실측: B 의 2행을 지운 뒤 ID=3 저장 → 사라진 4행 자리에
         #   ['', 'a3-new'] 가 새로 생김). 저장 검증은 '계획대로 썼나' 만 봐서 통과했다.
         #   병합 표시와 다른 쪽 병합 준비는 키·열로 다시 찾아 되살린다.
-        self._reload_after_save()
+        self._reload_after_save(renamed.get(self._current_sheet))
         QMessageBox.information(self, "저장 완료", done_msg)
 
     # ── 저장 뒤 다시 비교 ─────────────────────────────────────────────────────
@@ -2830,14 +2822,37 @@ class DiffView(QWidget, ChangeNav):
         return _RowNames(self._diff_matrix, self._diff_row_meta, self._key_row, self._key_cols,
                          self._by_content, keep)
 
-    def _rename_saved_keys(self):
-        """저장한 시트들의 묶은 키 기억을 새 머리글로 고쳐 적는다 — 그 시트를 다시 읽을 때까지 미루면, 탭을 닫거나 새로고침한
-        경우 앱이 스스로 바꾼 이름 때문에 키를 잃는다. 그사이 다른 탭에서 새로 고른 키는 덮지 않는다."""
-        path, keys = getattr(self, "_saving_path", ""), getattr(self, "_saving_keys", [])
-        self._saving_keys = []
-        for name, was, now in keys:
-            if now != was and load_sheet_keys2(path, name) == was:
+    def _key_renames(self, jobs: list, staged: dict, side: int) -> list:
+        """이번 저장으로 머리글이 바뀌는 묶은 키의 기억 [(시트, _key_owners, 저장 뒤의 기억)] — 저장이 끝나면 고쳐 적는다."""
+        out = []
+        for name, key, own, raw, *cells in [
+                (self._current_sheet, (self._key_row, one_key(self._key_cols)), self._key_owners() if staged else {},
+                 self._raw_data["ab"[side]], self._diff_matrix, self._diff_row_meta, self._diff_col_meta, staged),
+                *((name, snap["key"], snap["own"], snap["raw"][side], snap["matrix"], snap["row_meta"], snap["col_meta"], st)
+                  for name, snap, st in jobs)]:
+            if side not in own or len(own[side][1]) < 2:
+                continue
+            try:
+                # 기억에 적힌 열 번호는 낡았을 수 있다(밖에서 열이 끼거나 빠짐) — 지금 화면의 열로 적는다
+                cols = key_cols(file_keys(cells[2], key[1])[side])
+                out.append((name, own, _key_after_write(key[0], cols, raw, *cells, side)))
+            except Exception:       # noqa: BLE001  기억을 고쳐 적지 못한다고 저장까지 막지 않는다 — 다음에 열 때 ⚠ 로 알린다
+                continue
+        return out
+
+    def _rename_saved_keys(self) -> dict:
+        """저장한 시트들의 묶은 키 기억을 새 머리글로 고쳐 적는다 → {시트: {파일: 새 기억}}. 그 시트를 다시 읽을 때까지 미루면, 탭을
+        닫거나 새로고침한 경우 앱이 스스로 바꾼 이름 때문에 키를 잃는다. 그사이 다른 탭에서 새로 고른 키는 덮지 않는다.
+        다시 읽으면 실제 머리글로 한 번 더 적는다(_on_loaded — own 이 새 기억을 가리켜야 한다)."""
+        path, side = getattr(self, "_saving_path", ""), 0 if getattr(self, "_saving_side", "a") == "a" else 1
+        keys, self._saving_keys = getattr(self, "_saving_keys", []), []
+        done = {}
+        for name, own, now in keys:
+            if load_sheet_keys2(path, name) == own[side]:
                 save_sheet_keys2(path, name, *now)
+                own[side] = now
+                done[name] = {side: now}
+        return done
 
     def _finish_sheet_jobs(self, path: str) -> str:
         """함께 쓴 다른 시트를 '저장 뒤 다시 찾을 것'으로 바꾼다 → 상태바에 덧붙일 말.
@@ -2875,8 +2890,8 @@ class DiffView(QWidget, ChangeNav):
                   or (self.panel_a.get_path(), self.panel_b.get_path()))
         return (pa, pb, self._current_sheet, one_key(self._key_cols), self._key_row)
 
-    def _reload_after_save(self) -> bool:
-        """저장한 파일을 다시 읽어 다시 비교한다 → 시작했으면 True.
+    def _reload_after_save(self, renamed=None) -> bool:
+        """저장한 파일을 다시 읽어 다시 비교한다 → 시작했으면 True. renamed: 방금 고쳐 적은 이 시트의 기억(_rename_saved_keys).
 
         못 하면(경로칸 글자가 비교한 파일과 다르거나, 비교한 파일이 없어짐) 조용히 넘어가지 않는다 —
         좌표가 낡은 채로 남아 다음 저장이 엉뚱한 행을 덮거나 지웠다(검토 실측). 남은 준비를 풀고,
@@ -2901,7 +2916,11 @@ class DiffView(QWidget, ChangeNav):
                 "남은 병합 준비가 해제되었습니다. 경로를 확인한 후 새로고침(F5)하세요.")
             return False
         keep = 1 if getattr(self, "_saving_side", "a") == "a" else 0     # 이번에 쓰지 않은 파일
-        self._post_save_carry = _carry_from_snap(self._current_sheet, self._snapshot(), keep, {})
+        # 키를 바꾸고 다시 비교하는 중에 다른 시트의 저장이 끝났으면 화면의 표는 옛 키의 것이다 — 이을 것이 없고, 새 키는 기억에 있다
+        self._post_save_carry = None
+        if self._shown_token == self._diff_token:
+            carry = self._post_save_carry = _carry_from_snap(self._current_sheet, self._snapshot(), keep, {})
+            carry["own"] = {**carry["own"], **(renamed or {})}
         clear_values_cache()
         self._run_compare()
         return True

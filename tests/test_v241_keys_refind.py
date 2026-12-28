@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
 """묶은 키를 되찾는 규칙(v241) — 기억은 그 파일 자신의 것이고, 고른 그 열임이 확실할 때만 쓴다. 합성 데이터만 쓴다."""
 import json
+import time
 
 import pytest
 
-from excelmerge import diff_view, prefs
+from excelmerge import diff_view, prefs, workers
 from excelmerge.constants import DIR_A2B, DIR_B2A
 from test_v240_nav import _book, _wait, win  # noqa: F401  win 은 fixture
 from test_v241_keys_view import (HEAD, SHOPS, _changed, _edited, _entries, _go, _key_values, _open, _parts,  # noqa: F401
@@ -326,6 +327,73 @@ def test_closing_while_saving_keeps_the_key(win, tmp_path, boxes, from_two):  # 
     assert prefs.load_sheet_keys2(paths[0], "One") == (0, (0, 1), ("Date", "Shop"))
     again = _go(_compare(win, *paths), "One")
     assert _files(again) == [(0, 0), (1, 1)] and "찾을 수 없음" not in again.status.currentMessage()
+
+
+@pytest.mark.parametrize("from_two", [False, True])
+@pytest.mark.parametrize("moved", ["inserted", "deleted"])
+def test_saving_after_columns_moved_outside(win, tmp_path, boxes, moved, from_two):  # noqa: F811
+    """밖에서 앞쪽 열이 끼거나 빠져 기억의 열 번호가 낡았어도, 저장이 되고 기억은 지금 열로 적힌다."""
+    head = ["X", "Y", "Date", "Store", "Qty"]
+    a, b = _two_sheets(["Date", "Store", "Name", "Qty"], ["Date", "Store", "Name", "Qty"])
+    rows = [["x", "y", r[0], r[1], r[3]] for r in a["One"][1:]]
+    a["One"], b["One"] = [head, *rows], [head, *[[*r[:4], r[4] + "0"] for r in rows]]
+    v = _set(_go(_open(win, tmp_path, a, b), "One"), (2, 3))
+    paths = _paths(v)
+    win._new_tab()
+    win._close_tab(win.tabs.indexOf(v))
+    for p, sheets in zip(paths, (a, b)):
+        sheets["One"] = [[f"N{i}", *r] if moved == "inserted" else r[2:] for i, r in enumerate(sheets["One"])]
+        _book(p, sheets)
+    at = 3 if moved == "inserted" else 0
+    v = _go(_compare(win, *paths), "One")
+    assert _files(v) == [(at, at), (at + 1, at + 1)]
+    _stage(v, 2, at + 2, DIR_B2A)
+    if from_two:
+        _go(v, "Two")
+        _stage(v, 2, 1, DIR_B2A)
+    _save(v, "a")
+    assert [t for t, _x in boxes] == ["저장 완료"] and not v.pending_cells()
+    assert prefs.load_sheet_keys2(paths[0], "One") == (0, (at, at + 1), ("Date", "Store"))
+    assert _files(_refresh(_go(v, "One") if from_two else v)) == [(at, at), (at + 1, at + 1)]
+    assert "찾을 수 없음" not in v.status.currentMessage()
+
+
+def test_an_empty_sheet_filled_from_another_sheet(win, tmp_path):  # noqa: F811
+    """빈 시트에 표를 머리글째 저장하고 돌아가지 않아도, 다시 열면 고른 열이 키다."""
+    a, b = _two_sheets(["Date", "Store", "Name", "Qty"], ["Date", "Store", "Name", "Qty"])
+    a["One"] = []
+    v = _set(_go(_open(win, tmp_path, a, b), "One"), (0, 1))
+    for r in range(len(v._diff_matrix)):
+        for c in range(4):
+            _stage(v, r, c, DIR_B2A)
+    _go(v, "Two")
+    _stage(v, 2, 1, DIR_B2A)
+    _save(v, "a")
+    again = _go(_compare(win, *_paths(v)), "One")
+    assert again._key_cols == (0, 1) and "찾을 수 없음" not in again.status.currentMessage() and not _changed(again)
+
+
+@pytest.mark.parametrize("late", [0, 1.0])
+def test_saving_another_sheet_while_the_key_row_changes(win, tmp_path, boxes, monkeypatch, late):  # noqa: F811
+    """키 행을 바꿔 다시 비교하는 동안 다른 시트의 준비를 저장한다. late: 저장이 비교보다 먼저 끝난다."""
+    a = [["ID", "Name", "Code"], ["key", "nm", "cd"], *[[f"k{i}", f"n{i}", f"c{i}"] for i in range(9)]]
+    b = [["ID", "Code", "Name"], ["x1", "cd", "x2"], *[[f"k{i}", f"c{i}", f"n{i}"] for i in range(9)]]
+    v = _open(win, tmp_path, {"One": a, "Two": [["ID", "V"], ["1", "a"]]}, {"One": b, "Two": [["ID", "V"], ["1", "b"]]})
+    _go(v, "Two")
+    _stage(v, 1, 1, DIR_B2A)
+    _go(v, "One")
+    _set(v, (next(c for c, t in enumerate(v._diff_col_meta) if t == (2, 1)),))
+    run = workers.DiffWorker.run
+
+    def slow(self):
+        time.sleep(late)
+        run(self)
+    monkeypatch.setattr(workers.DiffWorker, "run", slow)
+    v._on_key_row_changed(1)
+    v._save_staged("a")
+    assert _wait(lambda: boxes and v._shown_token == v._diff_token and "비교 완료" in v.status.currentMessage())
+    assert [t for t, _x in boxes] == ["저장 완료"] and not _settle(v).pending_cells()
+    assert v._key_row == 1 and _files(v) == [(2, 1)]
 
 
 # ── 두 파일에서 함께 고른 키 ─────────────────────────────────────────────────────
