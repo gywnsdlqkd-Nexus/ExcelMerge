@@ -892,6 +892,8 @@ class FreezeController(QObject):
             if fc is not self and not (fc._alive() and fc._active):
                 continue
             host = fc.host
+            if not host.width():
+                continue           # 분할선으로 접은 표 — 보이지 않아 스크롤이 어긋날 일이 없다. 다시 펴면 함께 센다
             head = host.verticalHeader()
             size = head.natural_size() if isinstance(head, _BandHeaderView) else head.sizeHint()
             room = host.width() - 2 * host.frameWidth() - size.width() - self._MIN_BODY_W
@@ -2148,7 +2150,7 @@ class ExcelTableView(QTableView):
         width = self._model.data_cols            # 데이터 오른쪽의 빈 열까지 끌어 선택해도 그 열은 묶지 않는다
         full = [c for c in AX_COL.full_selected(self) if c < width]
         picked = set(full) if len(full) > 1 and col in full else {col}
-        now = set(self._key_cols)
+        now = {c for c in self._key_cols if c < width}   # 키 행을 바꾸면 키가 화면 밖 번호로 남기도 한다 — 묶지 않는다
 
         def names(cols):
             return ", ".join(self._col_letter(c) for c in sorted(cols))

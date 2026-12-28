@@ -225,6 +225,53 @@ def test_both_tables_unfreeze_when_the_splitter_leaves_one_too_narrow(two, qapp)
         _assert_drawn(two)
 
 
+def _split_all(view, qapp, sizes):
+    from PyQt5.QtWidgets import QSplitter
+    tables = [fc.host for fc in _fcs(view)]
+    split = next(s for s in view.findChildren(QSplitter) if all(s.isAncestorOf(t) for t in tables))
+    split.setSizes(sizes); _settle(qapp)
+    return [t.width() for t in tables]
+
+
+def _assert_folded(view, qapp, sizes, n):
+    """접힌 표(폭 0)를 뺀 나머지는 고정이 그대로이고, 다시 펴면 모든 표의 고정 · 첫 열 · 스크롤 값이 같다."""
+    widths = _split_all(view, qapp, sizes)
+    assert [w == 0 for w in widths] == [s == 0 for s in sizes], "전제: 그 표만 접혔다"
+    shown = [fc for fc, w in zip(_fcs(view), widths) if w]
+    assert [fc._n_cols for fc in shown] == [n] * len(shown)
+    for fc in shown:
+        fc.host.horizontalScrollBar().setValue(7); _settle(qapp)
+        assert not fc.host.viewport().isHidden() and fc.host.viewport().width() >= 80
+    _split_all(view, qapp, [700] * len(sizes))
+    assert _state(view)[0] == n
+    _assert_drawn(view)
+
+
+@pytest.mark.parametrize("sizes", [[1400, 0], [0, 1400]])
+def test_folding_a_table_with_the_splitter_keeps_the_freeze(two, qapp, sizes):
+    _set_key(two, 0); _settle(qapp)
+    assert _state(two)[0] == 1
+    _assert_folded(two, qapp, sizes, 1)
+
+
+@pytest.mark.parametrize("sizes", [[1800, 1800, 0], [0, 1800, 1800], [0, 0, 1800]])
+def test_folding_one_of_three_tables_keeps_the_freeze(three, qapp, sizes):
+    _set_key(three, 0); _settle(qapp)
+    assert _state(three)[0] == 1
+    _assert_folded(three, qapp, sizes, 1)
+
+
+def test_unfolding_lets_the_narrow_table_count_again(two, qapp):
+    """접었을 때 넓어서 고정한 열이, 다시 펴면 들어가지 않는 폭 — 두 표가 함께 고정을 푼다."""
+    _set_key(two, 7); _settle(qapp)
+    assert _state(two)[0] == 0
+    _split_all(two, qapp, [1400, 0])
+    assert _fcs(two)[0]._n_cols == 8
+    _split_all(two, qapp, [700, 700])
+    assert _state(two)[0] == 0
+    _assert_drawn(two)
+
+
 # ── 열 폭을 끌 때 ──────────────────────────────────────────────────────────
 def test_widening_a_frozen_column_until_nothing_is_left(two, qapp):
     _set_key(two, 1); _settle(qapp)

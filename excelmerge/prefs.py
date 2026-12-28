@@ -388,6 +388,15 @@ def save_sheet_key2(path: str, sheet, key_row: int, key_col: int, key_name: str 
                                      _SHEET_MEMORY_MAX))
 
 
+_COL_MAX = 18278          # 열 문자로 적을 수 있는 마지막 열(ZZZ) — 이보다 큰 번호는 손상된 기억이다
+
+
+def _is_key_name(n) -> bool:
+    """묶은 키의 열 이름 하나 — 글자, 또는 같은 이름이 여럿인 열의 [이름, 몇 번째, 모두 몇 개]."""
+    return isinstance(n, str) or (isinstance(n, list) and len(n) == 3 and isinstance(n[0], str)
+                                  and type(n[1]) is int and type(n[2]) is int)
+
+
 def load_sheet_keys2(path: str, sheet):
     """2파일이 그 파일의 그 시트에서 고른 (key_row, 키 열 튜플, 헤더이름 튜플 | None). 없으면 None.
     행 순서로 비교한 시트면 (key_row, (), ()), 이름이 None 이면 자리로 고른 키다(열 번호로 되찾는다).
@@ -395,6 +404,7 @@ def load_sheet_keys2(path: str, sheet):
     묶은 키와 자리로 고른 키는 같은 항목에 열을 **목록으로** 적는다(save_sheet_keys2). 열이 하나이고 이름이 있으면
     예전 모양 그대로다. 목록을 모르는 이전 버전과 load_sheet_key2 는 '기억 없음' 으로 읽어, 묶은 키의 한 열만
     키로 쓰는 일이 없다. 모양이 어긋난 항목은 일부만 쓰지 않고 통째로 버린다.
+    묶은 키의 이름은 글자이고, 그 파일에 같은 이름이 여럿인 열만 (이름, 몇 번째, 모두 몇 개) 다.
     """
     one = load_sheet_key2(path, sheet)
     if one is not None:
@@ -407,14 +417,14 @@ def load_sheet_keys2(path: str, sheet):
     if not (isinstance(v, list) and len(v) == 3 and type(v[0]) is int and v[0] >= 0):
         return None
     row, cols, names = v
-    if not (isinstance(cols, list) and cols and all(type(c) is int and c >= 0 for c in cols)
+    if not (isinstance(cols, list) and cols and all(type(c) is int and 0 <= c < _COL_MAX for c in cols)
             and len(set(cols)) == len(cols)):
         return None
     if names is None:
         return row, tuple(cols), None
     if (len(cols) > 1 and isinstance(names, list) and len(names) == len(cols)
-            and all(isinstance(n, str) for n in names)):
-        return row, tuple(cols), tuple(names)
+            and all(_is_key_name(n) for n in names)):
+        return row, tuple(cols), tuple(n if isinstance(n, str) else tuple(n) for n in names)
     return None
 
 
@@ -426,7 +436,9 @@ def save_sheet_keys2(path: str, sheet, key_row: int, cols, names) -> None:
         return
     if not path:
         return
-    entry = [int(key_row), [int(c) for c in cols], None if names is None else [str(n or "") for n in names]]
+    if names is not None:
+        names = [list(n) if isinstance(n, tuple) else str(n or "") for n in names]
+    entry = [int(key_row), [int(c) for c in cols], names]
     _update_prefs(lambda c: _lru_put(c, "last_sheet_keys", _sheet_key_id(path, sheet), entry,
                                      _SHEET_MEMORY_MAX))
 

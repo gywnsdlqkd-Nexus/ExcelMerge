@@ -332,6 +332,7 @@ def _entry(path, sheet="S"):
     ((0, (2,), ("Qty",)), [0, 2, "Qty"], (0, 2, "Qty")),
     ((0, (), ()), [0, -1, ""], (0, -1, "")),
     ((0, (0, 1), ("Date", "Store")), [0, [0, 1], ["Date", "Store"]], None),
+    ((0, (0, 2), ("Id", ("#", 1, 2))), [0, [0, 2], ["Id", ["#", 1, 2]]], None),       # 같은 이름이 둘인 열의 둘째
     ((3, (0, 1), None), [3, [0, 1], None], None),
     ((0, (2,), None), [0, [2], None], None)])
 def test_sheet_memory_round_trip(tmp_path, saved, entry, one):
@@ -355,6 +356,8 @@ def test_row_order_is_remembered_even_without_names(tmp_path):
 @pytest.mark.parametrize("bad", [
     [0, [0, 1], ["Date"]], [0, [0, -1], ["Date", "Store"]], [0, [1, 1], ["Date", "Date"]], [0, [], []], [0, [], None],
     [0, [2], ["Qty"]], [0, [0, 1], ["Date", 3]], [0, [0, "1"], None], [0, [0, True], None], [0, [0, 1], "Date"],
+    [0, [0, 1], ["Id", ["#", 1]]], [0, [0, 1], ["Id", ["#", "1", 2]]], [0, [0, 1], ["Id", [1, 1, 2]]],
+    [0, [20000, 1], None], [0, [1, 20000], ["", ""]], [0, [1, 18278], ["Id", "Lang"]],     # 열 문자로 적을 수 없는 번호
     [-1, [0, 1], None], [None, [0, 1], None], [0, [0, 1]], "x", None])
 def test_malformed_sheet_memory_is_no_memory(tmp_path, bad):
     p = str(tmp_path / "a.xlsx")
