@@ -1325,13 +1325,14 @@ class DiffView(QWidget, ChangeNav):
         files = file_keys(cm, one_key(self._key_cols))
         single = len(self._sheet_names) <= 1
         if len(self._key_cols) > 1 and not self._key_pos:
+            # 새로 고른 키는 두 파일에 같은 차례로 적는다(적힌 순서가 짝이다). 고쳐 적을 때는 파일마다 제 순서를 지킨다 —
+            # 두 기억이 서로 다른 비교에서 왔을 수 있다
             mems, own = self._key_memories()
-            for side in (own, 1 - own):
-                m = mems[side]
-                order = m and m[0] == self._key_row and m[2] and _keep_order(files[side], self._cols_in_file(side, *m))
-                if order:
-                    files = tuple(tuple(f[i] for i in order) for f in files)
-                    break
+            orders = [_keep_order(files[side], self._cols_in_file(side, *m))
+                      if m and m[0] == self._key_row and m[2] else None for side, m in enumerate(mems)]
+            if sides is None:
+                orders = [orders[own] or orders[1 - own]] * 2
+            files = tuple(tuple(f[i] for i in order or range(len(f))) for f, order in zip(files, orders))
         self._key_auto = False
         self._key_chosen = (*self._memory_paths(), self._current_sheet)
         for side, path in enumerate((self.panel_a.get_path(), self.panel_b.get_path())):
@@ -1469,7 +1470,7 @@ class DiffView(QWidget, ChangeNav):
         mate = mems[1 - own]
         if hit and mate and mate[0] == row and mate[2] and len(mate[1]) > 1 and self._has_row(1 - own, row):
             # 기억한 이름이 같으면 함께 고른 키다 — 그 파일의 기억이 다른 열을 가리키면 짝이 된 열은 고른 열이 아니다. 머리글이
-            # 서로 다른 짝(Store / Shop)은 자리로만 이어진 것이라, 그 파일의 기억이 찾아지면 그것과도 맞아야 한다
+            # 서로 다른 짝(Store / Shop)은 자리로만 이어진 것이라, 그 파일의 기억과도 맞아야 한다
             real, ids = self._both_sided(self._key_pairs), [self._file_ids(side, row) for side in (0, 1)]
             by_place = any(_plain(ids[0][real[c][0]]) != _plain(ids[1][real[c][1]]) for c in hit)
             # 짝은 적힌 순서로 견준다. 다른 비교에서 온 기억은 순서가 다를 수 있어, 이름이 같은 열끼리 먼저 맞춘 짝도 본다
@@ -1483,7 +1484,7 @@ class DiffView(QWidget, ChangeNav):
                     order.append((i, k))
             same, mine, theirs = not rest and not left, found[own], found[1 - own]
             chosen = [set(zip(mine, theirs)), {(mine[i], theirs[k]) for i, k in (*order, *zip(rest, left))}]
-            if (same or by_place and None not in theirs) and {(real[c][own], real[c][1 - own]) for c in hit} not in chosen:
+            if (same or by_place) and {(real[c][own], real[c][1 - own]) for c in hit} not in chosen:
                 hit = None
         return hit, () if hit else self._missing_names(row, own, cols, names)
 

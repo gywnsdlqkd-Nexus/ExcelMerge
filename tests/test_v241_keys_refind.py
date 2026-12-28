@@ -692,6 +692,45 @@ def test_a_file_saved_in_another_comparison_keeps_its_key(win, tmp_path, boxes, 
         assert _files(v) == [(1, 1), (2, 2)] and LOST not in v.status.currentMessage()
 
 
+@pytest.mark.parametrize("saved", ["a", "b"])
+def test_a_save_keeps_the_order_each_file_remembered(win, tmp_path, boxes, saved):  # noqa: F811
+    """셋째 파일도 다른 비교에서 고른 키를 기억하고 있을 때 — 저장이 한 파일의 순서를 다른 파일에 옮겨 적지 않는다."""
+    vals = [[f"i{i}", f"s{i % 2}", f"l{i // 2}", f"q{i}"] for i in range(8)]
+    turned = [["Sprache", "ID", "Laden", "Qty"], *[[r[2], r[0], r[1], r[3] + "c"] for r in vals]]
+    a = _book(tmp_path / "a.xlsx", [["ID", "Store", "Lang", "Qty"], *vals])
+    b = _book(tmp_path / "b.xlsx", [["ID", "Laden", "Sprache", "Qty"], *vals])
+    c, d = [_book(tmp_path / f"{n}.xlsx", turned) for n in "cd"]
+    _close(win, _set(_compare(win, c, d), (0, 2)))
+    _close(win, _set(_compare(win, a, b), (1, 2)))
+    v = _compare(win, c, b)
+    _stage(v, 1, next(k for k, t in enumerate(v._diff_col_meta) if t == (3, 3)), DIR_B2A if saved == "a" else DIR_A2B)
+    _save(v, saved)
+    _close(win, v)
+    for pair, want in (((a, b), [(1, 1), (2, 2)]), ((c, d), [(0, 0), (2, 2)]), ((c, b), [(0, 2), (2, 1)])):
+        v = _compare(win, *pair)
+        assert sorted(_files(v)) == want and LOST not in v.status.currentMessage()
+        _close(win, v)
+
+
+@pytest.mark.parametrize("turned", [False, True])
+@pytest.mark.parametrize("names", [("Laden", ""), ("", "")])
+@pytest.mark.parametrize("change", ["added", "removed"])
+def test_a_shifted_file_without_common_names_is_reported(win, tmp_path, names, change, turned):  # noqa: F811
+    """같은 이름이 하나도 없고 키 머리글이 빈 표 — 열이 끼거나 빠지면 자리만 맞는 옆 열을 키로 쓰지 않는다."""
+    vals = [[f"i{i}", f"s{i % 2}", f"l{i // 2}", f"q{i}"] for i in range(8)]
+    a = _book(tmp_path / "a.xlsx", [["ID", "Store", "Lang", "Qty"], *vals])
+    b = _book(tmp_path / "b.xlsx", [["Nr", *names, "Menge"], *vals])
+    v = _set(_compare(win, a, b), (1, 2))
+    _close(win, v)
+    pair = (b, a) if turned else (a, b)
+    v = _compare(win, *pair)
+    assert v._key_cols == (1, 2) and LOST not in v.status.currentMessage()
+    _close(win, v)
+    rows = [["Nr", *names, "Menge"], *vals]
+    _book(tmp_path / "b.xlsx", [["Neu", *r] for r in rows] if change == "added" else [r[1:] for r in rows])
+    assert LOST in _compare(win, *pair).status.currentMessage()
+
+
 def test_names_of_one_file_are_one_lock(tmp_path):
     """표기만 다른 경로로 연 두 탭이 함께 저장해도 하나씩 바꾼다."""
     from excelmerge.file_replace import _same_file_key as key
