@@ -210,6 +210,20 @@ def _carry_from_snap(name, snap, keep: int, saved: dict) -> dict:
     }
 
 
+def _saved_ids(snap, saved: dict, side: int) -> list | None:
+    """저장한 시트(snap · saved — _carry_from_snap)의 side 파일 열마다의 이름(_header_ids). 머리글을 저장하지 않았으면 None."""
+    kr, raw = snap["key"][0], snap["raw"][side]
+    new = {_col_name(snap["col_meta"], c)[side]: snap["matrix"][r][c][2 - side]
+           for r, c in saved if snap["row_meta"][r][side] == kr}
+    if not new:
+        return None
+    head = [name_text(v) for v in raw[kr]]
+    head += [""] * (max(map(len, raw)) - len(head))
+    for c, v in new.items():
+        head[c] = name_text(v)
+    return _header_ids(head)
+
+
 class DiffView(QWidget, ChangeNav):
     # 패널에 폴더가 드롭/선택됨 → MainWindow가 이 탭을 폴더 비교로 전환 (side, path)
     folder_requested = pyqtSignal(str, str)
@@ -1319,13 +1333,18 @@ class DiffView(QWidget, ChangeNav):
         files, keep = [key_cols(k) for k in carry["files"]], carry["keep"]
         if by_pos or not (carry["own"] or len(files[keep]) > 1):
             return False                     # 자리로 고른 키 · 기억하지 않은 한 열은 번호 그대로다
-        cols = self._find_key_cols(row, files, keep)
+        cols, split = self._find_key_cols(row, files, keep), set()
         if cols:
+            # 저장으로 열 짝이 달라져 키이던 두 열이 갈라졌으면, 쓰지 않은 파일의 열만 따라가 다른 열이 키가 된다
+            real, was = self._both_sided(self._key_pairs), set(zip(*files))
+            split = {real[c][keep] for c in cols if real[c] not in was}
+        if cols and not split:
             self._set_key(row, cols)
-        elif len(files[keep]) > 1:
-            ids = dict(enumerate(self._file_ids(keep, row)))
-            self._lose_key(self._missing_names(row, keep, files[keep], [ids.get(c, "") for c in files[keep]]))
-        return bool(cols)
+            return True
+        if len(files[keep]) > 1:
+            ids, lost = dict(enumerate(self._file_ids(keep, row))), sorted(split) or files[keep]
+            self._lose_key(self._missing_names(row, keep, lost, [ids.get(c, "") for c in lost]))
+        return False
 
     def _apply_remembered_key(self):
         """이 시트에 기억된 키를 적용한다 — 없으면 전역 기본 키.
@@ -1364,10 +1383,10 @@ class DiffView(QWidget, ChangeNav):
         a, b = (max((len(r) for r in self._raw_data[s]), default=0) for s in "ab")
         return a or b, b or a
 
-    def _both_sided(self, pairs, keyable: bool = False) -> dict:
+    def _both_sided(self, pairs) -> dict:
         """열 짝에서 두 파일에 **실제로** 있는 열 {화면 열: (A 열, B 열)} — match_columns 는 이름 없는 꼬리 열을 파일에 없는
-        열과도 짝짓는다. pairs 가 없으면 자리끼리 짝이다. keyable: JSON 의 표 밖 값 열을 뺀다(키가 될 수 없다)."""
-        wa, wb = (w - bool(keyable and getattr(self._raw_data[s], "extra_rows", 0)) for w, s in zip(self._widths(), "ab"))
+        열과도 짝짓는다. pairs 가 없으면 자리끼리 짝이다."""
+        wa, wb = self._widths()
         return {c: (a, b) for c, (a, b) in enumerate(pairs or [(c, c) for c in range(min(wa, wb))])
                 if a is not None and b is not None and a < wa and b < wb}
 
@@ -1385,7 +1404,8 @@ class DiffView(QWidget, ChangeNav):
     def _find_remembered(self, row: int, cols: tuple, names: tuple | None) -> tuple:
         """기억한 묶은 키나 자리로 고른 키 → (화면 열, 못 찾은 열 이름들). 하나라도 못 찾으면 키를 쓰지 않는다.
         기억의 주인은 A, A 에 기억이 없으면 B 다. 주인의 것을 못 찾았다고 다른 파일의 기억으로 넘어가지 않는다 — 다른
-        비교에서 고른 키일 수 있다. 두 파일의 기억이 같은 열을 가리키면 그 짝이 먼저다."""
+        비교에서 고른 키일 수 있다. 두 파일의 기억이 같은 열을 가리키면 그 짝이 먼저다. 이름이 같은 두 기억이 서로 다른
+        열을 가리키면 찾지 못한 것으로 본다."""
         if names is None:
             width = min(self._widths())
             return cols, tuple(f"{get_column_letter(c + 1)}열" for c in cols if c >= width)
@@ -1394,6 +1414,12 @@ class DiffView(QWidget, ChangeNav):
         found = [self._cols_in_file(side, *m) if m and m[0] == row and m[2] and len(m[1]) > 1 else (None,)
                  for side, m in enumerate(mems)]
         hit = self._find_key_cols(row, [None if None in f else f for f in found], own)
+        mate = mems[1 - own]
+        if hit and mate and mate[0] == row and mate[2] and sorted(map(_plain, mate[2])) == sorted(map(_plain, names)):
+            # 이름이 같으면 함께 고른 키다 — 그 파일의 기억이 다른 열을 가리키면 짝이 된 열은 고른 열이 아니다
+            real = self._both_sided(self._key_pairs)
+            if {real[c][1 - own] for c in hit} != set(found[1 - own]):
+                hit = None
         return hit, () if hit else self._missing_names(row, own, cols, names)
 
     def _find_key_cols(self, row: int, files: list, own: int) -> tuple | None:
@@ -1403,9 +1429,10 @@ class DiffView(QWidget, ChangeNav):
             return None
         for want in (files, [f if side == own else None for side, f in enumerate(files)]):
             for pairs in self._key_layouts(row):
-                real = self._both_sided(pairs, keyable=True)
-                hits = [{c for c, t in real.items() if t[side] in f} for side, f in enumerate(want) if f]
-                if hits[0] == hits[-1] and len(hits[0]) == len(files[own]):
+                real = self._both_sided(pairs)
+                # 고른 순서대로 견준다 — 열의 모임만 보면 서로의 짝이 엇갈린 것도 같아 보인다
+                hits = [[{t[side]: c for c, t in real.items()}.get(k) for k in f] for side, f in enumerate(want) if f]
+                if hits[0] == hits[-1] and None not in hits[0]:
                     self._key_pairs = pairs
                     return tuple(sorted(hits[0]))
         return None
@@ -1421,7 +1448,7 @@ class DiffView(QWidget, ChangeNav):
     def _missing_names(self, row: int, side: int, cols, names) -> tuple:
         """기억한 묶은 키(cols · names)에서 side 파일에 없거나 한쪽 파일에만 있는 열의 이름 — 안내에 쓴다. 이름이 비었으면 열 문자."""
         pairs = match_columns(self._raw_data["a"], self._raw_data["b"], row)
-        real = {t[side] for t in self._both_sided(pairs, keyable=True).values()}
+        real = {t[side] for t in self._both_sided(pairs).values()}
         labels = [_plain(n) or f"{get_column_letter(c + 1)}열" for c, n in zip(cols, names)]
         found = self._cols_in_file(side, row, cols, names)
         return tuple(x for x, f in zip(labels, found) if f not in real) or tuple(labels)
@@ -2813,6 +2840,11 @@ class DiffView(QWidget, ChangeNav):
             if self._sheet_cache.get(name) is snap:
                 del self._sheet_cache[name]
                 self._sheet_carry[name] = _carry_from_snap(name, snap, 1 - i_side, saved)
+                kr, kc, _pos = snap["key"]
+                cols = key_cols(file_keys(snap["col_meta"], kc)[i_side])
+                ids = _saved_ids(snap, saved, i_side) if len(cols) > 1 and i_side in snap["own"] else None
+                if ids:          # 돌아오지 않고 닫아도 되찾게 지금 적는다(_remember_key 는 그 시트를 다시 읽을 때 적는다)
+                    save_sheet_keys2(path, name, kr, cols, tuple(ids[c] for c in cols))
         self._sync_sheet_tips()
         note = f" (다른 시트 {len(names)}개 포함: {', '.join(names)})" if names else ""
         carried, self._saving_carried = getattr(self, "_saving_carried", []), []

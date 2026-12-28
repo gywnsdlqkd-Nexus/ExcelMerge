@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 """묶은 키를 되찾는 규칙(v241) — 기억은 그 파일 자신의 것이고, 고른 그 열임이 확실할 때만 쓴다. 합성 데이터만 쓴다."""
+import json
+
 import pytest
 
 from excelmerge import diff_view, prefs
@@ -220,6 +222,96 @@ def test_a_key_split_by_the_save_is_reported(win, tmp_path):  # noqa: F811
     _stage(v, 0, 1, DIR_B2A)
     _save_from_two(v)
     assert v._key_cols == (0,) and LOST + "Shop(" in v.status.currentMessage() and _entries(v) == was
+
+
+@pytest.mark.parametrize("keys", [(0, 2), (2,)])
+def test_a_split_pair_does_not_move_the_key_of_the_saved_file(win, tmp_path, keys):  # noqa: F811
+    """빈 머리글을 채워 저장하자 자리 짝이 이름 짝으로 바뀐다 — 저장한 파일의 키가 옆 열로 옮겨 가지 않고 기억도 그대로다."""
+    rows = [[f"i{i}", "x", f"d{i % 3}", f"s{i // 3}", str(i)] for i in range(12)]
+    a = [["ID", "", "Start", "End", "Qty"], *rows]
+    b = [["ID", "Note", "End", "Start", "Qty"], *[[r[0], r[1], r[3], r[2], r[4]] for r in rows]]
+    v = _set(_open(win, tmp_path, a, b), keys)
+    was = _entries(v)
+    assert _files(v) == [(c, c) for c in keys]
+    _stage(v, 0, 1, DIR_B2A)
+    v._save_staged("a")
+    assert _wait(lambda: "비교 완료" in v.status.currentMessage() and v._raw_data["a"][0][1] == "Note") and _settle(v)
+    assert _entries(v) == was
+    if len(keys) > 1:
+        assert v._key_cols == (0,) and LOST + "End(" in v.status.currentMessage()
+    else:
+        assert v._key_cols == keys                # 한 열은 예전 버전처럼 화면 번호 그대로다
+
+
+@pytest.mark.parametrize("side", ["a", "b"])
+@pytest.mark.parametrize("swap", [False, True])
+def test_closing_without_coming_back_keeps_the_key(win, tmp_path, side, swap):  # noqa: F811
+    """다른 시트에서 머리글까지 저장하고 돌아가지 않은 채 다시 열어도 고른 열이 키다."""
+    rows = [[f"c{i % 5}", f"n{i // 2}", f"k{i % 2}", str(i)] for i in range(12)]
+    two = [["ID", "V"], ["1", "a"]]
+    a = {"One": [["Code", "Name", "Kind", "Qty"], *rows], "Two": two}
+    b = {"One": [["Name", "Label", "Kind", "Qty"], *rows], "Two": [two[0], ["1", "b"]]}
+    v = _set(_open(win, tmp_path, a, b), (1, 2))
+    want = _files(v)
+    assert want == [(1, 1), (2, 2)]
+    for c in (0, 1):
+        _stage(v, 0, c, DIR_B2A if side == "a" else DIR_A2B)
+    _go(v, "Two")
+    v._save_staged(side)
+    assert _wait(lambda: "One" in v._sheet_carry) and _settle(v)
+    names = ["Label", "Kind"] if side == "a" else ["Name", "Kind"]
+    for p in _paths(v):
+        assert prefs.load_sheet_keys2(p, "One") == (0, (1, 2), tuple(names))
+    again = _compare(win, *(_paths(v)[::-1] if swap else _paths(v)))
+    assert _files(_go(again, "One") if again._current_sheet != "One" else again) == want
+    assert "찾을 수 없음" not in again.status.currentMessage()
+
+
+# ── 두 파일에서 함께 고른 키 ─────────────────────────────────────────────────────
+
+def test_a_new_column_of_the_same_name_in_b(win, tmp_path):  # noqa: F811
+    """B 의 키 열 앞에 같은 이름의 열이 끼어들면 고르지 않은 열이 키가 되지 않는다 — 여는 순서와 상관없이 알린다."""
+    b = [["Date", "Store", "Store", "Qty"], *[[r[0], f"old{i}", *r[1:]] for i, r in enumerate(_edited())]]
+    v = _set(_open(win, tmp_path, [HEAD, *SHOPS], [HEAD, *_edited()]), (0, 1))
+    v = _rewrite(v, [HEAD, *SHOPS], b)
+    assert v._key_cols == (0,) and LOST in v.status.currentMessage()
+    back = _compare(win, *_paths(v)[::-1])
+    assert back._key_cols == (0,) and LOST in back.status.currentMessage()
+    assert _rewrite(v, [HEAD, *SHOPS], [HEAD, *_edited()])._key_cols == (0, 1)
+
+
+def test_columns_reordered_beside_a_blank_header(win, tmp_path):  # noqa: F811
+    """빈 머리글이 있어 자리끼리 맞춘 표에서 B 의 열 순서가 바뀌면, 이름이 다른 두 열을 키로 묶지 않는다."""
+    rows = [[f"i{i % 3}", "x", f"d{i}", f"s{i // 2}", str(i)] for i in range(12)]
+    a = [["ID", "", "Date", "Store", "Qty"], *rows]
+    v = _set(_open(win, tmp_path, a, [r[:] for r in a]), (0, 2))
+    v = _rewrite(v, a, [[r[0], r[1], r[3], r[2], r[4]] for r in a])
+    assert v._key_cols == (0,) and LOST in v.status.currentMessage()
+
+
+def test_refresh_does_not_cross_the_key_columns(win, tmp_path):  # noqa: F811
+    """저절로 찾은 머리글 화면 — 키 열의 이름이 두 파일에서 돌아가 있어도 F5 뒤에 서로의 짝이 엇갈리지 않는다."""
+    rows = [[f"v{i % 3}", f"l{i // 3}", f"q{i}", str(i)] for i in range(12)]
+    a = [["Report"], [], ["Val", "Lang", "Qty", "ID"], *rows]
+    b = [["Report"], [], ["Qty", "Val", "Lang", "Qty", ""], *[[*r, str(i)] for i, r in enumerate(rows)]]
+    v = _set(_open(win, tmp_path, a, b), (0, 1, 2))
+    want, was = _files(v), _changed(v)
+    assert want == [(0, 0), (1, 1), (2, 2)]
+    assert _files(_refresh(v)) == want and _changed(v) == was
+
+
+def test_json_values_outside_the_table_stay_in_the_key(win, tmp_path):  # noqa: F811
+    def book(name, ver, qty):
+        p = tmp_path / name
+        p.write_text(json.dumps({"ver": ver, "rows": [
+            {"Date": f"d{i // 3}", "Store": f"s{i % 3}", "Qty": qty if i == 4 else i} for i in range(9)]}), encoding="utf-8")
+        return str(p)
+    v = _compare(win, book("a.json", "1", 4), book("b.json", "2", 77))
+    last = len(v._diff_matrix[0]) - 1
+    assert v._raw_data["a"].extra_rows and last == 3
+    _set(v, (0, 1, last))
+    assert v._key_cols == (0, 1, last)
+    assert _refresh(v)._key_cols == (0, 1, last) and "찾을 수 없음" not in v.status.currentMessage()
 
 
 # ── 실제로 있는 열만 키가 된다 ───────────────────────────────────────────────────
