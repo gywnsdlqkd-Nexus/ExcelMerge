@@ -6,7 +6,7 @@ import time
 
 import pytest
 from PyQt5.QtCore import Qt
-from PyQt5.QtGui import QFontDatabase
+from PyQt5.QtGui import QFont, QFontDatabase
 from PyQt5.QtWidgets import QApplication, QLabel
 
 from excelmerge import value_notes as vn
@@ -345,6 +345,10 @@ def screen_fonts():
     yield
     for i in ids:
         QFontDatabase.removeApplicationFont(i)
+    # 앱 글꼴은 지운 글꼴로 만든 크기를 계속 들고 있다 — 새로 만들어 주지 않으면 뒤 시험의 표마다 행 높이가 22 → 28 이 된다
+    font = QFont()
+    font.fromString(QApplication.font().toString())
+    QApplication.setFont(font)
 
 
 def test_windows_fit_a_1280_wide_screen(screen_fonts, win, tmp_path):  # noqa: F811

@@ -29,7 +29,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import pytest
-from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt
+from PyQt5.QtCore import QEvent, QPoint, QPointF, Qt, QTimer
 from PyQt5.QtGui import QMouseEvent
 from PyQt5.QtTest import QTest
 from PyQt5.QtWidgets import QApplication
@@ -336,6 +336,21 @@ def test_right_click(tall):
     _report()
 
 
+def _wait_ticks(n):
+    """50ms 타이머가 n 번 울릴 때까지 이벤트를 돌린다.
+
+    qWait(600) 처럼 벽시계로 기다리면 그동안 타이머가 돌았다는 보장이 없다 — qWait 의 첫 바퀴가 앞
+    시험들이 남긴 창(deleteLater)을 한꺼번에 지우느라 600ms 를 넘기면, 타이머는 한 번도 못 돌고 끝난다.
+    """
+    seen = []
+    timer = QTimer()
+    timer.timeout.connect(lambda: seen.append(1))
+    timer.start(50)
+    while len(seen) < n:
+        QTest.qWait(10)
+    timer.stop()
+
+
 def test_dragging_below_the_table_keeps_scrolling(tall):
     """선택 엔진이 드래그를 직접 처리하므로 Qt 기본 드래그의 자동 스크롤을 대신해야 한다 —
     표 아래로 끌어 놓고 마우스를 멈춰도 계속 내려가며 선택이 따라온다. 떼면 멈춘다."""
@@ -349,13 +364,12 @@ def test_dragging_below_the_table_keeps_scrolling(tall):
     tall.send(vp, QEvent.MouseButtonPress, vp.mapFromGlobal(g0), NO)
     tall.send(vp, QEvent.MouseMove, vp.mapFromGlobal(below), NO, button=Qt.NoButton)
     bar0, row0 = t.verticalScrollBar().value(), tall.cur()[0]
-    QTest.qWait(600)                                   # 마우스는 그대로 — 타이머만 돈다
+    _wait_ticks(8)                                     # 마우스는 그대로 — 타이머만 돈다
     bar1, row1 = t.verticalScrollBar().value(), tall.cur()[0]
     tall.send(vp, QEvent.MouseButtonRelease, vp.mapFromGlobal(below), NO, buttons=Qt.NoButton)
-    QTest.qWait(200)
     bar2 = t.verticalScrollBar().value()
-    assert bar1 > bar0 and row1 > row0, f"멈춘 채로 스크롤이 안 된다: {bar0}->{bar1}, 행 {row0}->{row1}"
-    QTest.qWait(300)
+    assert bar1 >= bar0 + 3 and row1 >= row0 + 3, f"멈춘 채로 스크롤이 이어지지 않는다: {bar0}->{bar1}, 행 {row0}->{row1}"
+    _wait_ticks(8)
     assert t.verticalScrollBar().value() == bar2, "뗀 뒤에도 스크롤이 계속된다"
     rows = {r for r, _ in tall.cells()}
     assert min(rows) == 5 and max(rows) == row1, f"선택이 커서를 따라오지 않았다: {min(rows)}~{max(rows)}"
