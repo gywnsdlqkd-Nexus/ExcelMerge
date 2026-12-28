@@ -613,16 +613,26 @@ class FreezeController(QObject):
       left  :(fr+hdrW, fr+hdrH+fh, fw, 본체높이)  헤더 숨김, 세로 동기 → 고정 열 데이터
     본체 여백은 ExcelTableView.updateGeometries() 오버라이드가 reposition()과 함께 적용한다
     (여백 예약은 _BandHeaderView 의 sizeHint — 이유는 그 오버라이드 주석 참고).
+
+    고정 열이 본체 폭을 _MIN_BODY_W 도 남기지 않으면 열을 고정하지 않고 본체에 그대로 둔다
+    (가로 스크롤로 본다). 스크롤 값이 곧 열 번호라, 고정 열 수가 표마다 다르면 같은 값이 다른
+    열을 가리킨다 — 그래서 함께 스크롤하는 표들(peers)이 모두 남길 수 있을 때만 고정한다.
     """
-    _MIN_BODY_W = 80    # 고정 영역이 본체를 다 먹으면 freeze 중단(잔여 본체 최소치)
+    _MIN_BODY_W = 80    # 본체에 남겨야 하는 최소 폭 — 모자라면 열을 고정하지 않는다(_cols_fit)
     _MIN_BODY_H = 44
 
     def __init__(self, host):
         super().__init__(host)
         self.host = host
         host._freeze = self
+        self.peers = (self,)      # 가로 스크롤을 함께 쓰는 표들의 컨트롤러(자기 포함) — 화면이 채운다
         self._n_rows = 1          # 고정 행 수 = key_row + 1
-        self._n_cols = 1          # 고정 열 수 = key_col + 1 (key_col<0 → 0)
+        self._want_cols = 1       # 고정하려는 열 수(frozen_span)
+        self._n_cols = 1          # 지금 고정한 열 수 = _want_cols, 폭이 모자라면 0
+        self._narrowing = False   # 고정을 푼 본체에서 키 열 쪽의 폭을 끌고 있을 수 있다(_refit_now)
+        self._refit = QTimer(self)
+        self._refit.setSingleShot(True)
+        self._refit.timeout.connect(self._refit_now)
         self._fw = 0              # 고정 열 폭합(refresh에서 캡처 — 본체 숨김과 무관하게 안정)
         self._fh = 0              # 고정 행 높이합
         self._first_row = 0       # 띠에 보이는 첫 고정 행(낮은 창에서는 위쪽 행을 접는다 — frozen_px)
@@ -862,10 +872,68 @@ class FreezeController(QObject):
     @staticmethod
     def frozen_span(key_row: int, key_col: int, rows: int, cols: int) -> tuple:
         """앵커(key_row/key_col)와 데이터 크기로 고정 (행수, 열수) 계산.
-        key_col<0(ROW 순서)면 열 고정 없음(0)."""
+        key_col 은 열 하나(정수) 또는 묶은 키(열 튜플). 첫 키 열까지 고정하고, 바로 이어지는
+        키 열이 있으면 거기까지 넓힌다 — 떨어져 있는 키 열까지 고정하면 사이의 본문 열이 모두
+        고정되어 스크롤할 자리가 없다. 키가 없으면(ROW 순서: 음수 · None · 빈 튜플) 0."""
         n_rows = min((key_row if key_row and key_row > 0 else 0) + 1, max(rows, 0))
-        n_cols = 0 if key_col is None or key_col < 0 else min(key_col + 1, max(cols, 0))
-        return n_rows, n_cols
+        given = key_col if isinstance(key_col, (tuple, list)) else (key_col,)
+        keys = {c for c in given if c is not None and c >= 0}
+        n_cols = min(keys) + 1 if keys else 0
+        while n_cols in keys:
+            n_cols += 1
+        return n_rows, min(n_cols, max(cols, 0))
+
+    # ── 고정 열이 들어가는지 ─────────────────────────────────────────────────
+    def _cols_fit(self) -> bool:
+        """_want_cols 만큼 고정해도 함께 스크롤하는 표마다 본체가 _MIN_BODY_W 이상 남는가.
+        지금 고정되어 있는지와 무관하게 같은 답을 낸다(폭은 그 열을 지금 그리는 쪽에서 읽는다) —
+        그래야 고정과 해제가 서로를 다시 부르지 않는다. 폭을 저장해 두고 쓰면 열 폭을 끌어
+        바꾼 뒤나 다른 표가 아직 갱신되기 전에 어긋난다."""
+        for fc in self.peers:
+            if fc is not self and not (fc._alive() and fc._active):
+                continue
+            host = fc.host
+            head = host.verticalHeader()
+            size = head.natural_size() if isinstance(head, _BandHeaderView) else head.sizeHint()
+            room = host.width() - 2 * host.frameWidth() - size.width() - self._MIN_BODY_W
+            for c in range(self._want_cols):
+                # 고정한 열은 본체에서 숨겨져 폭이 0 이다 — corner 가 그 열을 그린다
+                room -= (fc.corner if host.isColumnHidden(c) else host).columnWidth(c)
+                if room < 0:
+                    return False
+        return True
+
+    def _fit_changed(self) -> bool:
+        return (self._alive() and self._active and self._want_cols > 0
+                and self._cols_fit() != (self._n_cols > 0))
+
+    def _check_fit(self):
+        """폭이 바뀌어 고정 여부가 달라져야 하면 갱신을 예약한다. 크기를 다시 재는 중에 열을
+        숨기거나 펼 수 없고, 창을 끌 때는 다른 표의 폭이 아직 옛값이라 이벤트가 끝난 뒤로 미룬다."""
+        if not self._refit.isActive() and self._fit_changed():
+            self._refit.start(0)
+
+    def _refit_now(self):
+        fcs = [fc for fc in self.peers if fc._alive() and fc._active]
+        if not any(fc._fit_changed() for fc in fcs):
+            for fc in fcs:
+                fc._narrowing = False
+            return   # 그사이 다른 갱신이 이미 맞췄다
+        if any(fc._narrowing for fc in fcs) and QApplication.mouseButtons() & Qt.LeftButton:
+            # 끌고 있는 열을 숨기면 Qt 가 남은 이동을 숨은 열의 폭으로만 적어, 다음 갱신에서
+            # 이 표만 폭이 달라진다 — 놓을 때까지 기다린다.
+            self._refit.start(50)
+            return
+        # 고정 여부가 바뀌면 스크롤 값이 뜻하는 열도 바뀐다. 보던 열을 지킨다(맨 왼쪽은 맨 왼쪽으로).
+        seen = [(fc, fc.host.horizontalScrollBar().value(), fc._n_cols) for fc in fcs]
+        for fc in fcs:
+            fc._narrowing = False
+            fc.refresh(())
+        for fc, value, n in seen:
+            if value and n != fc._n_cols:
+                fc.host.horizontalScrollBar().setValue(max(0, value + n - fc._n_cols))
+        for fc in fcs:
+            fc._refit.stop()   # 앞 표가 갱신될 때 아직 옛 상태이던 표가 건 예약
 
     def frozen_px(self) -> tuple:
         # 본체가 고정 행/열을 숨기면 폭·높이가 0이 되므로, refresh에서 캡처한 값을 쓴다.
@@ -917,8 +985,10 @@ class FreezeController(QObject):
         if not rows or getattr(model, "_mode", None) != "diff":
             self.clear()
             return
-        self._n_rows, self._n_cols = self.frozen_span(
-            getattr(host, "_key_row", 0), getattr(host, "_key_col", 0),
+        keys = getattr(host, "_key_cols", None)   # 묶은 키 — 없는 표는 한 열(_key_col)
+        self._n_rows, self._want_cols = self.frozen_span(
+            getattr(host, "_key_row", 0),
+            getattr(host, "_key_col", 0) if keys is None else keys,
             rows, getattr(model, "data_cols", 0))
         self._active = True
         ncols = model.columnCount()
@@ -937,6 +1007,7 @@ class FreezeController(QObject):
                 if host.isColumnHidden(c):
                     host.setColumnHidden(c, False)
             colw = [host.columnWidth(c) for c in range(ncols)]
+            self._n_cols = self._want_cols if self._cols_fit() else 0
             self._fw = sum(colw[c] for c in range(self._n_cols))
             dh = host.verticalHeader().defaultSectionSize()
             urh = getattr(host, "_user_row_heights", {})
@@ -960,6 +1031,8 @@ class FreezeController(QObject):
             for v, pv in zip(self._views, prev_v):
                 v.setUpdatesEnabled(pv)
         host.updateGeometries()   # 벌크 종료(_applying_sizes 복원) 후 1회 여백 재적용 + reposition()
+        for fc in self.peers:
+            fc._check_fit()       # 이 표의 폭 · 키가 바뀌어 다른 표의 고정 여부가 달라졌을 수 있다
         self._sync_scroll()
 
     # ── 숨김/크기/스크롤 미러 ────────────────────────────────────────────────
@@ -1187,6 +1260,8 @@ class FreezeController(QObject):
         # 그러지 않으면 숨김 해제되는 행마다 sectionResized→여기서 O(C)+reposition이 돌아 O(R×C) 폭주.
         if not self._alive() or not self._active or getattr(self.host, "_applying_sizes", False):
             return
+        if idx < self._want_cols and not self._n_cols:
+            self._narrowing = True
         self._sync_sizes()
         self.host.updateGeometries()
 
@@ -2164,6 +2239,7 @@ class ExcelTableView(QTableView):
                 # 헤더를 뷰포트 크기로 맞춘 **뒤에** — '끝에 붙는 자리'는 헤더 폭으로 계산된다.
                 self._resnap_scroll_offsets()
                 fc.reposition()
+                fc._check_fit()
         finally:
             self._in_update_geoms = False
 

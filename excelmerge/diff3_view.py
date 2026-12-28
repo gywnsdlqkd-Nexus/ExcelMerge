@@ -514,6 +514,8 @@ class Diff3View(QWidget, ChangeNav):
             p.table.setVerticalScrollBar(MinimapScrollBar(Qt.Vertical, p.table))
             p.table.setHorizontalScrollBar(MinimapScrollBar(Qt.Horizontal, p.table))
         self._freeze = {role: FreezeController(p.table) for role, p in self.panels.items()}
+        for _fc in self._freeze.values():
+            _fc.peers = tuple(self._freeze.values())   # 고정 열 수를 표끼리 같게 정한다
 
         for src in self.panels.values():
             t = src.table

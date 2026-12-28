@@ -433,6 +433,8 @@ class DiffView(QWidget, ChangeNav):
             "a": FreezeController(self.panel_a.table),
             "b": FreezeController(self.panel_b.table),
         }
+        for _fc in self._freeze.values():
+            _fc.peers = tuple(self._freeze.values())   # 고정 열 수를 표끼리 같게 정한다
 
         # ── 상태바 — 초기 안내 ──
         self.status.showMessage(
