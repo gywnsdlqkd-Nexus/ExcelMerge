@@ -164,7 +164,7 @@ def test_saving_does_not_flash_noted_rows(win, tmp_path, monkeypatch):  # noqa: 
     """마지막 변경을 저장한 순간 옛 결과로 값 외 차이 행을 보였다가 다시 읽으며 숨기지 않는다."""
     v = _open2(win, tmp_path, _rooms(), _mixed((3, 9), Z6=5))
     seen = []
-    monkeypatch.setattr(v, "_reload_after_save", lambda: seen.append((_shown(v), v._value_note)))
+    monkeypatch.setattr(v, "_reload_after_save", lambda *_: seen.append((_shown(v), v._value_note)))
     _stage(v, [(6, 1)])
     v._save_staged("b")
     assert _wait(lambda: seen, 60) and seen == [([6], "")]
