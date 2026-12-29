@@ -4,6 +4,7 @@
 경로칸에 새 파일을 넣고 뜬 질문 창이 열려 있거나 Enter 를 누르기 전일 때 저장 · 읽기가 끝나면, 경로칸에 적힌 새 경로와
 다르다는 이유로 결과를 버렸다 — 화면이 비거나 남은 병합 준비가 풀렸다. 새 경로는 받아들인 뒤에만 쓴다. 합성 데이터만 쓴다."""
 import os
+import time
 
 import pytest
 from PyQt5.QtWidgets import QApplication, QMessageBox
@@ -371,6 +372,104 @@ def test_the_cursor_in_the_find_box_does_not_move_to_a_path(win, tmp_path, act):
         QApplication.instance().focusChanged.disconnect(note)
     assert QApplication.focusWidget() is v.panel_a.table
     assert not {v.panel_a.path_edit, v.panel_b.path_edit} & set(seen)
+
+
+@pytest.fixture
+def slow(win, monkeypatch):
+    """파일 읽기를 늦춘다 — 읽는 동안 하는 일을 시험한다. 창이 활성이 되는 이벤트도 먼저 처리한다."""
+    win.activateWindow()
+    assert _wait(win.isActiveWindow, 5)
+    import excelmerge.diff3_view as d3
+    import excelmerge.diff_view as d2
+    for mod, name in ((d2, "LoadWorker"), (d3, "Load3Worker")):
+        cls = getattr(mod, name)
+
+        def run(self, _r=cls.run):
+            time.sleep(0.4)
+            _r(self)
+        monkeypatch.setattr(cls, "run", run)
+
+
+def _another(win, files, three):
+    a, b, other = files
+    return win.open_merge3(a, b, other) if three else win.open_file_compare(a, b)
+
+
+def _ended(v, three):
+    return (_compared3(v) and v._matrix) if three else _compared(v)
+
+
+@pytest.mark.parametrize("three", [False, True])
+def test_a_compare_that_ends_behind_does_not_take_the_cursor(win, files, slow, three):
+    v = _another(win, files, three)
+    front = win._new_tab()
+    _wait(lambda: False, 0.05)
+    box = front.panel_a.path_edit
+    box.setFocus()
+    assert QApplication.focusWidget() is box and not _ended(v, three)
+    assert _wait(lambda: _ended(v, three), 8)
+    assert QApplication.focusWidget() is box
+    win.tabs.setCurrentWidget(v)
+    assert QApplication.focusWidget() is (v.panel_b if three else v.panel_a).table
+
+
+@pytest.mark.parametrize("three", [False, True])
+def test_a_path_being_typed_keeps_the_cursor_behind_another_program(win, files, slow, three):
+    v = _another(win, files, three)
+    box = v.panel_a.path_edit if not three else v.panel_b.path_edit
+    box.setFocus()
+    box.setText("C:/half")
+    QApplication.setActiveWindow(None)
+    assert QApplication.focusWidget() is None
+    assert _wait(lambda: _ended(v, three), 8)
+    QApplication.setActiveWindow(win)
+    assert QApplication.focusWidget() is box
+
+
+@pytest.mark.parametrize("three", [False, True])
+def test_a_drop_from_another_program_does_not_move_the_find_cursor_to_a_path(win, files, slow, tmp_path, three):
+    v = _another(win, files, three)
+    assert _wait(lambda: _ended(v, three), 8)
+    v.find_edit.setFocus()
+    QApplication.setActiveWindow(None)
+    v.panel_b._on_file_dropped(_xlsx(tmp_path / "new.xlsx", {"S": B}))
+    QApplication.setActiveWindow(win)
+    assert QApplication.focusWidget() is (v.panel_b if three else v.panel_a).table
+
+
+@pytest.mark.parametrize("fail", [False, True])
+@pytest.mark.parametrize("left", ["a", "b"])
+def test_the_find_box_works_when_one_file_is_left_after_a_save(win, files, monkeypatch, left, fail):
+    a, b, _other = files
+    v = _open(win, a, b)
+    v._staged[(1, 1)] = DIR_A2B
+    if fail:
+        monkeypatch.setattr(v, "_on_staged_saved", lambda *_a, **_k: v._on_save_error("저장하지 못했습니다."))
+    v._save_staged("b")
+    _type(v, **{"ab".replace(left, ""): ""})
+    v.refresh_btn.click()
+    assert _wait(lambda: not v._save_in_flight and v._preview_data[left], 5)
+    _wait(lambda: False, 0.3)
+    assert v.find_edit.isEnabled() and not v.diff_only_btn.isEnabled()
+
+
+def test_the_bar_ends_when_the_file_being_read_is_removed(win, files, monkeypatch):
+    import excelmerge.diff_view as d2
+    a, b, _other = files
+    run = d2.PreviewWorker.run
+
+    def late(self):
+        if self.path == a:
+            time.sleep(0.5)
+            self.progress_n.emit(1, 1)
+        run(self)
+    monkeypatch.setattr(d2.PreviewWorker, "run", late)
+    v = win.open_file_compare(a, "")
+    v.panel_a.path_edit.setText("")
+    _enter(v, "b", b)
+    assert _wait(lambda: v._preview_data["b"], 5)
+    _wait(lambda: False, 1.0)
+    assert v.status.progress is None and "A 파일" not in v.status.currentMessage()
 
 
 def test_f5_with_one_file_keeps_the_place_and_the_find_box(win, tmp_path):

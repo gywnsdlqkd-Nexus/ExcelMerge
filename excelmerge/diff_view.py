@@ -959,6 +959,9 @@ class DiffView(QWidget, ChangeNav):
             if other_path:
                 self._run_preview(other_side, other_path)
 
+        other_side = "b" if side == "a" else "a"
+        if not self.panels[other_side].get_path():
+            self._preview_workers[other_side] = None     # 비운 칸의 파일을 읽던 중이면 그만둔다 — 진행 막대가 남는다
         worker = PreviewWorker(side, path, self._current_sheet)
         self._load_worker = None
         ctx = (path, self._current_sheet)
@@ -2131,9 +2134,12 @@ class DiffView(QWidget, ChangeNav):
         전에는 스크롤조차 되지 않는다**(실측: 비교 직후 포커스=경로칸, PageDown 을 눌러도
         스크롤값 0 그대로).
         단, 사용자가 방금 글자를 치거나 고르고 있을 수 있는 칸(찾기 입력란·셀값란, 새 경로를 적는 경로칸)에서는
-        포커스를 뺏지 않는다 — 비교는 비동기라 그 사이 사용자가 옮겨 갔을 수 있다.
+        포커스를 뺏지 않는다 — 비교는 비동기라 그 사이 사용자가 옮겨 갔을 수 있다. 다른 프로그램이 앞에 있으면
+        QApplication.focusWidget() 이 None 이므로 이 탭이 기억하는 칸으로 가른다.
+        뒤에 있는 탭이면 앞으로 올 때까지 미룬다 — 숨은 표도 setFocus 를 받아, 앞 탭에서 치던 글자가 사라진다.
         """
-        fw = QApplication.focusWidget()
+        self._focus_when_shown = False
+        fw = self.focusWidget()
         if fw is not None:
             protected = (self.find_edit, self.panel_a.cell_edit, self.panel_b.cell_edit)
             if any(w is fw or w.isAncestorOf(fw) for w in protected):
@@ -2141,7 +2147,9 @@ class DiffView(QWidget, ChangeNav):
             for p in self.panels.values():
                 if fw is p.path_edit and p.typed_path() != p.get_path():
                     return
-        self.panel_a.table.setFocus()
+        self._focus_when_shown = self.isHidden()
+        if not self._focus_when_shown:
+            self.panel_a.table.setFocus()
 
     # ── 찾기 ──
     def _focus_find(self):
@@ -2814,6 +2822,9 @@ class DiffView(QWidget, ChangeNav):
 
     def on_tab_shown(self):
         """MainWindow 가 이 탭을 앞에 놓을 때 — 미뤄 둔 다시 비교를 하거나 안내를 다시 띄운다."""
+        if getattr(self, "_focus_when_shown", False):
+            self._focus_when_shown = False
+            self.panel_a.table.setFocus()    # 지금 포커스는 Qt 가 고른 칸이라 다시 가리지 않는다
         if getattr(self, "_refresh_when_shown", False):
             self._refresh_when_shown = False
             if not self.pending_cells():
@@ -3394,11 +3405,13 @@ class DiffView(QWidget, ChangeNav):
         self.diff_only_btn.setEnabled(has_diff)
         self.prev_diff_btn.setEnabled(has_diff)
         self.next_diff_btn.setEnabled(has_diff)
-        self._set_find_enabled(has_diff)
+        # 저장하는 동안 한 칸을 비우면 저장이 끝날 때 파일 하나만 보고 있다 — 그 표에서도 찾는다
+        alone = enabled and not self._compared_paths and any(self._preview_data.values())
+        self._set_find_enabled(bool(has_diff or alone))
         self._set_save_btn_state(enabled)
 
     def _set_find_enabled(self, enabled: bool):
-        if not enabled and self.find_edit.hasFocus():
+        if not enabled and self.window().focusWidget() is self.find_edit:     # hasFocus 는 다른 프로그램이 앞이면 False
             self.panel_a.table.setFocus()    # 끄면 Qt 가 다음 칸(경로칸)으로 옮기고 경로를 모두 선택한다 — 이어 친 글자가 덮는다
         for w in (self.find_edit, self.find_case_btn, self.find_word_btn,
                   self.find_prev_btn, self.find_next_btn):

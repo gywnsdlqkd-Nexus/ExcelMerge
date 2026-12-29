@@ -30,7 +30,7 @@ import tempfile
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, pyqtSlot
 from PyQt5.QtGui import QIcon, QKeySequence
 from PyQt5.QtWidgets import (
-    QAbstractItemView, QApplication, QHBoxLayout, QMessageBox, QPushButton,
+    QAbstractItemView, QHBoxLayout, QMessageBox, QPushButton,
     QShortcut, QSplitter, QVBoxLayout, QWidget,
 )
 
@@ -1769,8 +1769,15 @@ class Diff3View(QWidget, ChangeNav):
             p.cell_edit.clear()
             p.cell_edit.setEnabled(False)
 
+    def on_tab_shown(self):
+        """MainWindow 가 이 탭을 앞에 놓을 때 — 뒤에 있는 동안 비교가 끝나 미뤄 둔 포커스를 옮긴다."""
+        if getattr(self, "_focus_when_shown", False):
+            self._focus_when_shown = False
+            self.panel_b.table.setFocus()
+
     def _focus_grid(self):
-        fw = QApplication.focusWidget()
+        self._focus_when_shown = False
+        fw = self.focusWidget()
         if fw is not None:
             if fw is self.find_edit:
                 return                   # 찾을 내용을 치는 중 — 포커스를 뺏지 않는다(2파일과 같음)
@@ -1778,7 +1785,9 @@ class Diff3View(QWidget, ChangeNav):
                 for w in (p.cell_edit, p.path_edit):
                     if w is fw or w.isAncestorOf(fw):
                         return
-        self.panel_b.table.setFocus()
+        self._focus_when_shown = self.isHidden()      # 뒤에 있는 탭이면 미룬다(2파일과 같음)
+        if not self._focus_when_shown:
+            self.panel_b.table.setFocus()
 
     # ── 찾기(2파일과 같은 동작) ────────────────────────────────────────────
     def _focus_find(self):
@@ -2481,7 +2490,7 @@ class Diff3View(QWidget, ChangeNav):
 
     def _set_buttons_enabled(self, enabled: bool):
         has = enabled and bool(self._matrix)
-        if not has and self.find_edit.hasFocus():
+        if not has and self.window().focusWidget() is self.find_edit:
             self.panel_b.table.setFocus()        # 끄면 경로칸으로 옮겨 가 이어 친 글자가 경로를 덮는다(2파일과 같음)
         for b in (self.diff_only_btn, self.prev_diff_btn, self.next_diff_btn,
                   self.find_edit, self.find_case_btn, self.find_word_btn,
