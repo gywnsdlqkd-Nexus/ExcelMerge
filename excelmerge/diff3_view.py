@@ -27,7 +27,7 @@ import shutil
 import stat
 import tempfile
 
-from PyQt5.QtCore import Qt, QThread, pyqtSlot
+from PyQt5.QtCore import Qt, QThread, pyqtSignal, pyqtSlot
 from PyQt5.QtGui import QIcon, QKeySequence
 from PyQt5.QtWidgets import (
     QAbstractItemView, QApplication, QHBoxLayout, QMessageBox, QPushButton,
@@ -274,6 +274,8 @@ def _rm_readonly(func, path, _exc):
 
 
 class Diff3View(QWidget, ChangeNav):
+    title_changed = pyqtSignal()         # 연 파일이 바뀌었을 수 있다 — MainWindow 가 탭 제목을 다시 적는다
+
     def __init__(self, status_bar, parent=None):
         super().__init__(parent)
         self.status = status_bar
@@ -540,8 +542,7 @@ class Diff3View(QWidget, ChangeNav):
             p.table.key_row_changed.connect(self._on_key_row_changed)
             p.table.columns_exclude_set.connect(self._on_columns_exclude_set)
             p.file_loaded.connect(lambda path, r=role: self._on_file_loaded(r, path))
-            p.folder_loaded.connect(lambda _p: self.status.showMessage(
-                "3파일 비교에서는 폴더를 열 수 없습니다. 폴더는 [＋ 새 비교] 탭에서 비교하세요."))
+            p.folder_loaded.connect(lambda _p, p=p: self._refuse_folder(p))
             p.status_message.connect(self.status.showMessage)
             p.load_guard = self._confirm_new_files
 
@@ -652,7 +653,13 @@ class Diff3View(QWidget, ChangeNav):
     # ── 세션(세 파일) ──────────────────────────────────────────────────────
     def _on_file_loaded(self, role: str, path: str):
         add_path_history(_HISTORY_SIDE[role], path)
+        for p in self.panels.values():
+            p.accept_typed()                 # 세 칸에 경로를 적고 한 칸에서만 Enter 를 눌러도 모두 연다
         self._start_session()
+
+    def _refuse_folder(self, panel):
+        panel.path_edit.setText(panel.get_path())        # 폴더 경로가 남으면 저장이 경로가 다르다며 멈춘다
+        self.status.showMessage("3파일 비교에서는 폴더를 열 수 없습니다. 폴더는 [＋ 새 비교] 탭에서 비교하세요.")
 
     def _on_refresh_shortcut(self):
         if self.refresh_btn.isEnabled():
@@ -834,6 +841,7 @@ class Diff3View(QWidget, ChangeNav):
             return
         self._session_after_save = False
         self._reset_session()
+        self.title_changed.emit()            # 세션이 없는 동안 paths() 는 방금 받아들인 경로다
         self.refresh_read_only()
         l, b, r = self._panel_paths()
         self.refresh_btn.setEnabled(bool(l or b or r))

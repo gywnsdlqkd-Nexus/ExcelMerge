@@ -253,6 +253,88 @@ def test_an_automatic_refresh_does_not_open_a_half_typed_path(win, files, hidden
     assert v._compared_paths == (a, b) and v.panel_b.path_edit.text() == "C:/typ" and not win.seen
 
 
+def _type(v, **paths):
+    for side, p in paths.items():
+        v.panels[side].path_edit.setText(p)
+
+
+# ── 여러 칸에 적고 한 번에 열기 ─────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("quote", ["", '"'])
+@pytest.mark.parametrize("side", ["a", "b"])
+def test_two_typed_paths_open_with_one_enter_in_a_new_tab(win, files, side, quote):
+    a, b, _other = files
+    v = win.tabs.currentWidget()
+    _type(v, a=quote + a + quote, b=quote + b + quote)
+    v.panels[side]._on_path_entered()
+    assert _wait(lambda: _compared(v), 5)
+    _shown(v, a, b)
+    assert not win.seen
+
+
+@pytest.mark.parametrize("how", ["enter", "history", "drop"])
+def test_a_typed_path_opens_when_the_other_side_gets_a_file(win, files, tmp_path, how):
+    a, b, other = files
+    new = _xlsx(tmp_path / "new.xlsx", {"S": B})
+    v = _open(win, a, b)
+    _type(v, a=other)
+    _enter(v, "b", new, how)
+    assert _wait(lambda: v._compared_paths == (other, new) and _compared(v), 5)
+    _shown(v, other, new)
+    assert win.tabs.tabText(win.tabs.indexOf(v)) == "other.xlsx"
+
+
+def test_a_cleared_side_stays_empty_when_the_other_side_gets_a_file(win, files):
+    a, b, other = files
+    v = _open(win, a, b)
+    _type(v, b="")
+    _enter(v, "a", other)
+    assert _wait(lambda: v._preview_data["a"], 5)
+    assert v.panel_b.get_path() == "" and not v._diff_matrix
+
+
+def test_the_box_returns_to_the_last_file_that_was_there(win, files, tmp_path):
+    a, b, _other = files
+    v = _open(win, a, b)
+    _type(v, b=str(tmp_path / "typo.xlsx"))
+    v.refresh_btn.click()                                  # 없는 파일이라고 알리고 표를 비운다
+    assert _wait(lambda: "critical" in [s[0] for s in win.seen], 5)
+    _enter(v, "b", str(tmp_path / "typo2.xlsx"))
+    assert v.panel_b.path_edit.text() == b
+    v.refresh_btn.click()
+    assert _wait(lambda: _compared(v), 5)
+    _shown(v, a, b)
+
+
+def test_f5_takes_a_quoted_path_and_renames_the_tab(win, files):
+    a, b, other = files
+    v = _open(win, a, b)
+    _type(v, a=f'"{other}"')
+    v.refresh_btn.click()
+    assert _wait(lambda: v._compared_paths == (other, b) and _compared(v), 5)
+    _shown(v, other, b)
+    i = win.tabs.indexOf(v)
+    assert win.tabs.tabText(i) == "other.xlsx" and other in win.tabs.tabToolTip(i)
+    v._staged[(1, 1)] = DIR_A2B
+    v._save_staged("b")                                    # 적힌 경로와 비교한 파일이 같다
+    assert _wait(lambda: _vals(b, "S")[1][1] == "a1" and not v._save_in_flight, 5)
+
+
+@pytest.mark.parametrize("reading", [True, False])
+def test_f5_with_both_boxes_empty(win, files, reading):
+    a, b, _other = files
+    v = win.open_file_compare(a, b) if reading else _open(win, a, b)
+    _type(v, a="", b="")
+    v.refresh_btn.click()
+    _wait(lambda: False, 1.0)                              # 읽던 것이 늦게 끝나도 화면을 바꾸지 않는다
+    assert not v._diff_matrix and v.status.currentMessage() == "비교할 파일을 선택하세요."
+    assert v.status.progress is None
+    _enter(v, "a", a)
+    assert _wait(lambda: v._preview_data["a"], 5)
+    _enter(v, "b", b)
+    assert _wait(lambda: _compared(v), 5)
+
+
 # ── 3파일 ───────────────────────────────────────────────────────────────────────
 
 def _three(win, files):
@@ -292,3 +374,56 @@ def test_three_way_f5_opens_the_typed_path(win, files, tmp_path):
     v.panel_b.path_edit.setText(new)
     v.refresh_btn.click()
     assert _wait(lambda: v.paths()[1] == new and _compared3(v))
+
+
+def test_three_way_typed_paths_open_with_one_enter(win, files):
+    v = win.open_merge3("", "", "")
+    for p, path in zip(v.panels.values(), files):
+        p.path_edit.setText(path)
+    v.panel_b._on_path_entered()
+    assert _wait(lambda: _compared3(v), 5)
+    assert sorted(v.paths()) == sorted(files) and not win.seen
+
+
+def test_three_way_a_typed_path_opens_with_another_box(win, files, tmp_path):
+    v = _three(win, files)
+    new, mid = _xlsx(tmp_path / "new.xlsx", {"S": B}), _xlsx(tmp_path / "mid.xlsx", {"S": A})
+    v.panels[_left(v)].path_edit.setText(new)
+    v.panel_b.path_edit.setText(mid)
+    v.panel_b._on_path_entered()
+    assert _wait(lambda: v.paths() == (new, mid, files[2]) and _compared3(v), 5)
+
+
+def _left(v):
+    from excelmerge.diff3_view import ROLE_LEFT
+    return ROLE_LEFT
+
+
+@pytest.mark.parametrize("saving", [True, False])
+def test_three_way_tab_title_follows_the_middle_file(win, files, ask, tmp_path, saving):
+    from excelmerge.diff3_engine import SRC_LEFT
+    v = _three(win, files)
+    mid = _xlsx(tmp_path / "mid.xlsx", {"S": A})
+    ask.answer = True
+    if saving:
+        v._staged[(1, 1)] = SRC_LEFT
+        v._save()
+        v.panel_b._on_file_dropped(mid)
+    else:
+        v.panel_b.path_edit.setText(mid)
+        v.refresh_btn.click()
+    assert _wait(lambda: v.paths()[1] == mid and _compared3(v), 5)
+    assert win.tabs.tabText(win.tabs.indexOf(v)).startswith("mid.xlsx")
+
+
+def test_three_way_a_refused_folder_does_not_block_saving(win, files, tmp_path):
+    from excelmerge.diff3_engine import SRC_LEFT
+    v = _three(win, files)
+    p = v.panels[_left(v)]
+    p.path_edit.setText(str(tmp_path))
+    p._on_path_entered()
+    assert p.path_edit.text() == files[0] and "폴더를 열 수 없습니다" in v.status.currentMessage()
+    v._staged[(1, 1)] = SRC_LEFT
+    v._save()
+    assert v._save_in_flight and _wait(lambda: not v._save_in_flight)
+    assert "저장 중단" not in [s[1] for s in win.seen]

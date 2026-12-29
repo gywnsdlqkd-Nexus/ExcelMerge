@@ -246,6 +246,8 @@ class DiffView(QWidget, ChangeNav):
     folder_requested = pyqtSignal(str, str)
     # 저장을 마쳤다(쓴 파일 경로) — MainWindow 가 그 파일이 든 폴더 비교 탭에 알린다
     file_saved = pyqtSignal(str)
+    # 새로고침이 경로칸에 적힌 새 경로를 열었을 수 있다 — MainWindow 가 탭 제목을 다시 적는다
+    title_changed = pyqtSignal()
 
     def __init__(self, status_bar, parent=None):
         super().__init__(parent)
@@ -1047,6 +1049,7 @@ class DiffView(QWidget, ChangeNav):
         for p in self.panels.values():
             p.accept_typed()
         self._reread()
+        self.title_changed.emit()
 
     def _reread(self):
         """받아들인 두 파일을 다시 읽는다 — 파일이 바뀌어 저절로 다시 비교할 때는 적다 만 경로를 열지 않는다."""
@@ -1069,6 +1072,16 @@ class DiffView(QWidget, ChangeNav):
             self._run_preview("a", path_a)
         elif path_b:
             self._run_preview("b", path_b)
+        else:
+            # 두 칸을 비우고 새로고침 — 읽던 것도 그만둔다(두면 진행 막대가 끝나지 않는다)
+            self._diff_token += 1
+            self._compare_after_save = False
+            self._load_worker = None
+            self._preview_workers = {"a": None, "b": None}
+            self.status.end_progress(owner=self._read_owner)
+            self._reset_compare_state()
+            self.refresh_read_only()
+            self.status.showMessage("비교할 파일을 선택하세요.")
 
     def _run_compare(self):
         # 저장이 도는 중이면 **끝난 뒤에** 비교한다 — 저장 전 파일을 읽은 비교가 저장 결과와 섞이면,
@@ -3344,6 +3357,8 @@ class DiffView(QWidget, ChangeNav):
 
     def _on_file_loaded(self, side: str, path: str):
         add_path_history(side, path)
+        for p in self.panels.values():
+            p.accept_typed()                 # 두 칸에 경로를 적고 한 칸에서만 Enter 를 눌러도 둘 다 연다
         either = bool(self.panel_a.get_path()) or bool(self.panel_b.get_path())
         self.refresh_btn.setEnabled(either)
         # 시트 탭을 먼저 재구성해 self._current_sheet를 확정한 뒤 비교/미리보기 실행.

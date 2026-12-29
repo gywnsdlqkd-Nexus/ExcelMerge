@@ -77,7 +77,8 @@ class FilePanel(QWidget):
         # 이 탭에 새 파일·폴더를 넣기 전에 묻는 함수(뷰가 단다) — False 면 넣지 않고 경로칸을 되돌린다.
         # 저장하지 않은 병합 준비가 경로칸 Enter·끌어 놓기 한 번에 조용히 사라졌다(검수 tabs_loading-01).
         self.load_guard = None
-        self._accepted_path = ""     # 마지막으로 받아들인 경로(get_path) — 거절하면 경로칸을 이것으로 되돌린다
+        self._path = ""              # 받아들인 경로(get_path)
+        self._accepted_path = ""     # 그 가운데 마지막으로 있던 파일 — 거절하면 경로칸을 이것으로 되돌린다
         self.path_edit.setPlaceholderText("파일 또는 폴더 경로를 입력하거나 끌어다 놓으세요")
         # 편집 가능 — 파일/폴더 경로를 직접 입력·붙여넣기(Enter로 로드). 표준 편집
         # 컨텍스트 메뉴(붙여넣기)를 쓰도록 CustomContextMenu는 지정하지 않는다.
@@ -226,7 +227,7 @@ class FilePanel(QWidget):
     def _guard_ok(self, kind: str = "file") -> bool:
         """새 파일·폴더(kind)를 받아도 되나(load_guard). 거절하면 경로칸을 받아들였던 경로로 되돌린다."""
         if self.load_guard is not None and not self.load_guard(kind):
-            self.path_edit.setText(self._accepted_path)
+            self.set_path(self._accepted_path)
             return False
         return True
 
@@ -237,8 +238,7 @@ class FilePanel(QWidget):
     def _on_file_dropped(self, path: str):
         if not self._guard_ok():
             return
-        self._accepted_path = path
-        self.path_edit.setText(path)
+        self.set_path(path)
         self.file_loaded.emit(path)
 
     def _copy_path(self):
@@ -318,7 +318,7 @@ class FilePanel(QWidget):
         else:
             QMessageBox.warning(self, "알림", file_errors.path_failure(p))
             if self._accepted_path:              # 그대로 두면 새로고침이 이 경로를 읽어 지금 비교가 사라진다
-                self.path_edit.setText(self._accepted_path)
+                self.set_path(self._accepted_path)
 
     def _browse(self):
         """찾아보기 — 네이티브 윈도우 파일 대화상자.
@@ -355,18 +355,24 @@ class FilePanel(QWidget):
     def get_path(self) -> str:
         """받아들인 파일. 경로칸의 글자가 아니다 — 새 경로를 적고 Enter 를 누르기 전이거나 질문 창이 떠 있는 동안 읽기 ·
         저장이 끝나면, 글자로 견주던 때는 다른 파일의 결과로 보고 버렸다(표가 비고 병합 준비가 풀렸다)."""
-        return self._accepted_path.strip()
+        return self._path.strip()
 
     def typed_path(self) -> str:
-        """경로칸에 적힌 글자 — 아직 받아들이지 않았을 수 있다."""
-        return self.path_edit.text().strip()
+        """경로칸에 적힌 경로 — 아직 받아들이지 않았을 수 있다. 탐색기의 '경로로 복사' 가 붙이는 따옴표는 뺀다."""
+        return self.path_edit.text().strip().strip('"').strip()
 
     def accept_typed(self):
-        """적힌 경로를 받아들인다 — 새로고침은 Enter 를 누르지 않은 경로도 연다."""
-        self._accepted_path = self.typed_path()
+        """적힌 경로를 받아들인다 — 새로고침하거나 다른 칸에 파일을 넣으면 Enter 를 누르지 않은 경로도 연다.
+        없는 파일이어도 받아들여 이유를 알리지만, 되돌릴 경로로 삼지는 않는다."""
+        path = self.typed_path()
+        if path != self.path_edit.text().strip():
+            self.path_edit.setText(path)
+        self._path = path
+        if not path or os.path.isfile(path):
+            self._accepted_path = path
 
     def set_path(self, path: str):
-        self._accepted_path = path
+        self._path = self._accepted_path = path
         self.path_edit.setText(path)
 
     def populate(self, diff_matrix: list[list], merged_set: set = None,

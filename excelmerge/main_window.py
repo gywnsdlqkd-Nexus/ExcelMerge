@@ -270,6 +270,7 @@ class MainWindow(QMainWindow):
         view.panel_b.file_loaded.connect(lambda _p, v=view: self._update_tab_title(v))
         view.folder_requested.connect(
             lambda side, p, v=view: self._convert_to_folder(v, side, p))
+        view.title_changed.connect(lambda v=view: self._update_tab_title(v))
         view.file_saved.connect(lambda path, v=view: self._on_file_saved(path, v))
 
     def open_file_compare(self, path_a: str = "", path_b: str = "",
@@ -286,7 +287,7 @@ class MainWindow(QMainWindow):
         if path_a or path_b:
             cur = self.tabs.currentWidget()
             if (isinstance(cur, DiffView)
-                    and not cur.panel_a.get_path() and not cur.panel_b.get_path()):
+                    and not cur.panel_a.typed_path() and not cur.panel_b.typed_path()):
                 cur.load_pair(path_a, path_b, record=record)
                 self._update_tab_title(cur)
                 return cur
@@ -312,9 +313,10 @@ class MainWindow(QMainWindow):
         view = Diff3View(TabStatus(self.status))
         for p in view.panels.values():
             p.file_loaded.connect(lambda _p, v=view: self._update_tab_title(v))
+        view.title_changed.connect(lambda v=view: self._update_tab_title(v))
         cur = self.tabs.currentWidget()
         if ((left or base or right) and isinstance(cur, DiffView)
-                and not cur.panel_a.get_path() and not cur.panel_b.get_path()):
+                and not cur.panel_a.typed_path() and not cur.panel_b.typed_path()):
             idx = self.tabs.indexOf(cur)
             self.tabs.removeTab(idx)
             if hasattr(cur, "shutdown"):
