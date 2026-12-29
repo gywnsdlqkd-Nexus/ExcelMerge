@@ -1782,9 +1782,10 @@ class Diff3View(QWidget, ChangeNav):
             if fw is self.find_edit:
                 return                   # 찾을 내용을 치는 중 — 포커스를 뺏지 않는다(2파일과 같음)
             for p in self.panels.values():
-                for w in (p.cell_edit, p.path_edit):
-                    if w is fw or w.isAncestorOf(fw):
-                        return
+                if p.cell_edit is fw or p.cell_edit.isAncestorOf(fw):
+                    return
+                if fw is p.path_edit and p.typed_path() != p.get_path():
+                    return               # 새 경로를 적는 중 — 이미 연 경로면 표로 옮긴다(2파일과 같음)
         self._focus_when_shown = self.isHidden()      # 뒤에 있는 탭이면 미룬다(2파일과 같음)
         if not self._focus_when_shown:
             self.panel_b.table.setFocus()

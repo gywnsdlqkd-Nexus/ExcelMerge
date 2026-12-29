@@ -413,6 +413,30 @@ def test_a_compare_that_ends_behind_does_not_take_the_cursor(win, files, slow, t
     assert QApplication.focusWidget() is (v.panel_b if three else v.panel_a).table
 
 
+@pytest.mark.parametrize("away", ["stay", "program", "tab"])
+@pytest.mark.parametrize("three", [False, True])
+def test_the_cursor_leaves_the_box_of_an_opened_path(win, files, slow, three, away):
+    front = win.tabs.currentWidget()
+    v = _another(win, ("", "", ""), three)
+    if v is front:
+        front = win._new_tab()
+        win.tabs.setCurrentWidget(v)
+    _wait(lambda: False, 0.05)
+    boxes = [p.path_edit for p in v.panels.values()]
+    for box, path in zip(boxes, files):
+        box.setText(path)
+    boxes[-1].setFocus()
+    list(v.panels.values())[-1]._on_path_entered()
+    if away == "program":
+        QApplication.setActiveWindow(None)
+    elif away == "tab":
+        win.tabs.setCurrentWidget(front)
+    assert _wait(lambda: _ended(v, three), 8)
+    QApplication.setActiveWindow(win)
+    win.tabs.setCurrentWidget(v)
+    assert QApplication.focusWidget() is (v.panel_b if three else v.panel_a).table
+
+
 @pytest.mark.parametrize("three", [False, True])
 def test_a_path_being_typed_keeps_the_cursor_behind_another_program(win, files, slow, three):
     v = _another(win, files, three)
