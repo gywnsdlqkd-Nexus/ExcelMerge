@@ -1,0 +1,294 @@
+# -*- coding: utf-8 -*-
+"""경로칸의 글자는 지금 비교하는 파일이 아니다(v242).
+
+경로칸에 새 파일을 넣고 뜬 질문 창이 열려 있거나 Enter 를 누르기 전일 때 저장 · 읽기가 끝나면, 경로칸에 적힌 새 경로와
+다르다는 이유로 결과를 버렸다 — 화면이 비거나 남은 병합 준비가 풀렸다. 새 경로는 받아들인 뒤에만 쓴다. 합성 데이터만 쓴다."""
+import os
+
+import pytest
+from PyQt5.QtWidgets import QMessageBox
+
+from excelmerge import confirm
+from excelmerge import prefs
+from excelmerge.constants import DIR_A2B, DIR_B2A
+from test_pending_staged import _compared, _compared3, _vals, _wait, _xlsx
+
+A = [["ID", "V", "W"], ["1", "a1", "x"], ["2", "a2", "y"], ["3", "a3", "z"]]
+B = [["ID", "V", "W"], ["1", "b1", "x"], ["2", "b2", "y"], ["3", "a3", "z"]]
+
+
+@pytest.fixture
+def win(qapp, monkeypatch):
+    from excelmerge.main_window import MainWindow
+    seen = []
+    for name in ("information", "warning", "critical"):
+        monkeypatch.setattr(QMessageBox, name, staticmethod(lambda *a, _n=name, **k: seen.append((_n, *a[1:3]))))
+    w = MainWindow()
+    w.seen = seen
+    w.show()
+    yield w
+    monkeypatch.setattr(confirm, "ask_discard", lambda *a, **k: True)
+    w.close()
+    w.deleteLater()
+    qapp.processEvents()
+
+
+@pytest.fixture
+def files(tmp_path):
+    return [_xlsx(tmp_path / f"{n}.xlsx", {"S": rows}) for n, rows in (("a", A), ("b", B), ("other", A))]
+
+
+@pytest.fixture
+def ask(monkeypatch):
+    """질문 창이 떠 있는 동안 until() 이 참이 될 때까지 앱이 계속 돈다."""
+    class Ask:
+        answer, until, calls = False, staticmethod(lambda: True), 0
+
+    def question(*_a, **_k):
+        Ask.calls += 1
+        assert _wait(Ask.until, 6), "질문 창이 떠 있는 동안 끝나야 할 일이 끝나지 않았다"
+        return Ask.answer
+    monkeypatch.setattr(confirm, "ask_discard", question)
+    return Ask
+
+
+def _open(win, a, b):
+    v = win.open_file_compare(a, b)
+    assert _wait(lambda: _compared(v))
+    return v
+
+
+def _both_ways(v):
+    """1 은 B 로, 2 는 A 로."""
+    v._staged[(1, 1)], v._staged[(2, 1)] = DIR_A2B, DIR_B2A
+    v._set_save_btn_state()
+
+
+def _enter(v, side, path, how="enter"):
+    p = v.panels[side]
+    if how == "history":
+        p._on_history_pick(path)
+    elif how == "drop":
+        p._on_file_dropped(path)
+    else:
+        p.path_edit.setText(path)
+        p._on_path_entered()
+
+
+def _reloaded(v):
+    return not v._save_in_flight and v._load_worker is not None and _compared(v) \
+        and "저장 후 다시 비교함" in v.status.currentMessage()
+
+
+def _shown(v, a, b):
+    """두 파일이 그대로 열려 있고 표가 있다."""
+    assert [v.panels[s].path_edit.text() for s in "ab"] == [a, b]
+    assert v._diff_matrix and [v.panels[s].table.model().display_text(2, 0) for s in "ab"] == ["2", "2"]
+    assert v.diff_only_btn.isEnabled() and v._compared_paths == (a, b)
+
+
+# ── 질문 창이 떠 있는 동안 ─────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("how", ["enter", "history", "drop"])
+@pytest.mark.parametrize("side", ["a", "b"])
+def test_no_while_saving_keeps_the_rest_of_the_staged_cells(win, files, ask, how, side):
+    a, b, other = files
+    v = _open(win, a, b)
+    _both_ways(v)
+    v._save_staged("b")
+    ask.until = lambda: _reloaded(v)
+    _enter(v, side, other, how)
+    assert ask.calls == 1
+    _shown(v, a, b)
+    assert list(v._staged.values()) == [DIR_B2A] and not v._stale_after_save
+    v._save_staged("a")
+    assert _wait(lambda: _vals(a, "S")[2][1] == "b2" and not v._save_in_flight)
+    assert _vals(b, "S")[1][1] == "a1" and not [s for s in win.seen if s[0] != "information"]
+
+
+@pytest.mark.parametrize("how", ["enter", "history", "drop"])
+def test_no_while_reading_after_a_save_does_not_blank_the_table(win, files, ask, how):
+    a, b, other = files
+    v = _open(win, a, b)
+    _both_ways(v)
+    v._save_staged("b")
+    assert _wait(lambda: not v._save_in_flight)
+    assert not v._diff_matrix and v.pending_cells() == 1, "전제: 다시 읽는 중이고 준비가 남아 있다"
+    ask.until = lambda: _reloaded(v)
+    _enter(v, "b", other, how)
+    assert ask.calls == 1
+    _shown(v, a, b)
+    assert list(v._staged.values()) == [DIR_B2A]
+
+
+def test_no_to_a_folder_while_saving(win, files, ask, tmp_path):
+    a, b, _other = files
+    v = _open(win, a, b)
+    _both_ways(v)
+    v._save_staged("b")
+    ask.until = lambda: _reloaded(v)
+    _enter(v, "a", str(tmp_path))
+    _shown(v, a, b)
+    assert list(v._staged.values()) == [DIR_B2A] and win.tabs.indexOf(v) >= 0
+
+
+def test_yes_while_saving_opens_the_new_file(win, files, ask):
+    a, b, other = files
+    v = _open(win, a, b)
+    _both_ways(v)
+    v._save_staged("b")
+    ask.answer, ask.until = True, lambda: _reloaded(v)
+    _enter(v, "b", other)
+    assert _wait(lambda: v._compared_paths == (a, other) and _compared(v))
+    assert not v.pending_cells() and _vals(b, "S")[1][1] == "a1" and _vals(a, "S") == A
+
+
+def test_the_notice_about_a_missing_path_does_not_drop_the_table(win, files, monkeypatch, tmp_path):
+    a, b, _other = files
+    v = win.open_file_compare(a, b)
+    monkeypatch.setattr(QMessageBox, "warning", staticmethod(lambda *_a, **_k: _wait(lambda: v._load_worker and _compared(v), 5)))
+    _enter(v, "b", str(tmp_path / "none.xlsx"))
+    _shown(v, a, b)
+
+
+def test_no_says_only_what_is_true(win, files, ask):
+    """떠 있는 동안 저장이 끝나 남은 준비가 없으면 '유지됩니다' 라고 하지 않는다."""
+    a, b, other = files
+    v = _open(win, a, b)
+    v._staged[(1, 1)] = DIR_A2B
+    v._save_staged("b")
+    ask.until = lambda: _reloaded(v)
+    _enter(v, "b", other)
+    assert not v.pending_cells() and v.status.currentMessage() == "파일 변경이 취소되었습니다."
+
+
+# ── Enter 를 누르기 전 ────────────────────────────────────────────────────────────
+
+def test_typing_while_the_files_are_read(win, files):
+    a, b, _other = files
+    v = win.open_file_compare(a, b)
+    v.panel_b.path_edit.setText("C:/typ")
+    assert _wait(lambda: _compared(v), 5)
+    assert v.panel_b.path_edit.text() == "C:/typ" and v._compared_paths == (a, b)
+
+
+def test_typing_while_one_file_is_read(win, files):
+    v = win.open_file_compare(files[0], "")
+    v.panel_a.path_edit.setText("C:/typ")
+    assert _wait(lambda: v._preview_data["a"], 5)
+
+
+def test_typing_while_saving_keeps_the_staged_cells_but_not_the_save(win, files):
+    a, b, _other = files
+    v = _open(win, a, b)
+    _both_ways(v)
+    v._save_staged("b")
+    v.panel_a.path_edit.setText("C:/typ")
+    assert _wait(lambda: _reloaded(v), 5)
+    assert list(v._staged.values()) == [DIR_B2A] and v.panel_a.path_edit.text() == "C:/typ"
+    v._save_staged("a")                       # 적힌 경로가 비교한 파일과 다르면 저장하지 않는다
+    assert ("warning", "저장 중단") in [s[:2] for s in win.seen] and _vals(a, "S") == A
+    v.panel_a.path_edit.setText(a)
+    v._save_staged("a")
+    assert _wait(lambda: _vals(a, "S")[2][1] == "b2" and not v._save_in_flight)
+
+
+def test_typing_after_a_new_file_is_taken_while_saving(win, files, ask):
+    a, b, other = files
+    v = _open(win, a, b)
+    v._staged[(1, 1)] = DIR_A2B
+    v._save_staged("b")
+    ask.answer = True
+    _enter(v, "b", other)
+    v.panel_b.path_edit.setText("C:/typ")
+    assert _wait(lambda: v._compared_paths == (a, other) and _compared(v), 5)
+
+
+def test_the_key_is_remembered_for_the_compared_file(win, files):
+    a, b, _other = files
+    v = _open(win, a, b)
+    v.panel_b.path_edit.setText("C:/typ")
+    v._on_key_col_changed(2)
+    assert _wait(lambda: v._shown_token == v._diff_token)
+    assert [prefs.load_sheet_key2(p, "S") for p in (a, b)] == [prefs.load_sheet_key2(a, "S")] * 2 != [None] * 2
+    assert prefs.load_sheet_key2("C:/typ", "S") is None
+
+
+def test_another_sheet_opens_from_the_compared_files(win, tmp_path):
+    two = {"S": A, "T": A}
+    a, b = _xlsx(tmp_path / "a.xlsx", two), _xlsx(tmp_path / "b.xlsx", {"S": A, "T": B})
+    v = _open(win, a, b)
+    v.panel_b.path_edit.setText("C:/typ")
+    v.sheet_tabs.setCurrentIndex(1)
+    assert _wait(lambda: v._current_sheet == "T" and _compared(v), 5)
+    assert v._compared_paths == (a, b) and not win.seen
+
+
+# ── 새로고침 ─────────────────────────────────────────────────────────────────────
+
+def test_f5_opens_the_typed_path_and_takes_it(win, files, ask):
+    a, b, other = files
+    v = _open(win, a, b)
+    v.panel_b.path_edit.setText(other)
+    v.refresh_btn.click()
+    assert _wait(lambda: v._compared_paths == (a, other) and _compared(v))
+    v._staged[(1, 1)] = DIR_A2B
+    _enter(v, "b", b)                         # 거절하면 새로고침으로 연 파일로 되돌아온다
+    assert ask.calls == 1 and v.panel_b.path_edit.text() == other
+
+
+@pytest.mark.parametrize("hidden", [False, True])
+def test_an_automatic_refresh_does_not_open_a_half_typed_path(win, files, hidden):
+    a, b, _other = files
+    v = _open(win, a, b)
+    v.panel_b.path_edit.setText("C:/typ")
+    if hidden:
+        win._new_tab()
+    gen = v._compare_gen
+    v.on_files_changed_outside([os.path.normcase(os.path.abspath(b))])
+    if hidden:
+        win.tabs.setCurrentWidget(v)
+    assert v._compare_gen == gen + 1
+    assert _wait(lambda: v._load_worker and _compared(v), 5)
+    assert v._compared_paths == (a, b) and v.panel_b.path_edit.text() == "C:/typ" and not win.seen
+
+
+# ── 3파일 ───────────────────────────────────────────────────────────────────────
+
+def _three(win, files):
+    v = win.open_merge3(files[0], files[1], files[2])
+    assert _wait(lambda: _compared3(v))
+    return v
+
+
+def test_three_way_no_while_saving(win, files, ask, tmp_path):
+    from excelmerge.diff3_engine import SRC_LEFT
+    v = _three(win, files)
+    new = _xlsx(tmp_path / "new.xlsx", {"S": A})
+    v._staged[(1, 1)] = SRC_LEFT
+    v._save()
+    ask.until = lambda: not v._save_in_flight
+    _enter(v, "b", new)
+    assert v.panel_b.path_edit.text() == files[1] and v._matrix and v._merged
+
+
+def test_three_way_typing_after_a_new_file_is_taken_while_saving(win, files, ask, tmp_path):
+    from excelmerge.diff3_engine import SRC_LEFT
+    v = _three(win, files)
+    new = _xlsx(tmp_path / "new.xlsx", {"S": A})
+    v._staged[(1, 1)] = SRC_LEFT
+    v._save()
+    ask.answer = True
+    role = next(r for r, p in v.panels.items() if p is v.panel_b)
+    _enter(v, role, new)
+    v.panel_b.path_edit.setText("C:/typ")
+    assert _wait(lambda: not v._save_in_flight and _compared3(v), 5)
+    assert v.paths() == (files[0], new, files[2])
+
+
+def test_three_way_f5_opens_the_typed_path(win, files, tmp_path):
+    v = _three(win, files)
+    new = _xlsx(tmp_path / "new.xlsx", {"S": A})
+    v.panel_b.path_edit.setText(new)
+    v.refresh_btn.click()
+    assert _wait(lambda: v.paths()[1] == new and _compared3(v))

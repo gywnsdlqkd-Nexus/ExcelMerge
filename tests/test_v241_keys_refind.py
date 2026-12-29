@@ -846,6 +846,6 @@ def test_the_key_row_of_a_grouped_key_needs_two_files(win, tmp_path):  # noqa: F
     assert _wait(lambda: v._preview_data["a"] and v.panel_a.table._model._mode == "preview")
     v._on_key_row_changed(1)
     assert v._key_row == 0 and "두 파일을 비교할 때 키 행을 변경할 수 있습니다." in v.status.currentMessage()
-    v.panel_b.path_edit.setText(path_b)
+    v.panel_b.set_path(path_b)
     assert _entries(v) == was
     assert _refresh(v)._key_cols == (0, 1) and v._key_row == 0

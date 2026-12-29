@@ -922,7 +922,7 @@ class DiffView(QWidget, ChangeNav):
         """경로칸 Enter·끌어 놓기·찾아보기로 이 탭에 새 파일·폴더를 넣기 전(FilePanel.load_guard).
         폴더면 이 탭이 폴더 비교로 바뀌므로 파일과 똑같이 묻는다."""
         if not self._confirm_discard():
-            self.status.showMessage("파일 변경이 취소되었습니다. 병합 준비가 유지됩니다.")
+            self.status.showMessage(confirm.kept_text("파일 변경이", self.pending_cells()))
             return False
         self._drop_sheet_state()
         return True
@@ -1039,10 +1039,17 @@ class DiffView(QWidget, ChangeNav):
             self._run_refresh()
 
     def _run_refresh(self):
+        """새로고침 버튼 · F5 — 경로칸에 적어 둔 경로로 다시 읽는다."""
         # 다시 읽으면 준비는 사라진다(좌표가 새 파일 것) — 있으면 먼저 묻는다(검수 merge_save-05).
         if not self._confirm_discard():
-            self.status.showMessage("새로고침이 취소되었습니다. 병합 준비가 유지됩니다.")
+            self.status.showMessage(confirm.kept_text("새로고침이", self.pending_cells()))
             return
+        for p in self.panels.values():
+            p.accept_typed()
+        self._reread()
+
+    def _reread(self):
+        """받아들인 두 파일을 다시 읽는다 — 파일이 바뀌어 저절로 다시 비교할 때는 적다 만 경로를 열지 않는다."""
         self._drop_sheet_state()
         # 새로고침은 디폴트(자동너비+MAX_AUTO_COL_WIDTH_PX 상한) 상태로 복귀시킨다.
         # 세션 중 사용자가 헤더를 드래그해 늘려놓은 열/행 크기도 함께 리셋되어야
@@ -1119,8 +1126,7 @@ class DiffView(QWidget, ChangeNav):
             return
         self._raw_data["a"] = a_data
         self._raw_data["b"] = b_data
-        # 실제로 비교한 두 파일 — 저장·저장 뒤 다시 읽기는 경로칸 글자가 아니라 이것을 기준으로 한다
-        # (경로칸을 고쳐 두기만 하고 Enter 를 안 누르면 글자와 화면이 다른 파일을 가리킨다).
+        # 실제로 비교한 두 파일 — 저장·저장 뒤 다시 읽기의 기준이다.
         self._compared_paths = (ctx[0], ctx[1]) if ctx is not None else None
         # 그 두 파일을 읽을 때의 (수정 시각, 크기) — 저장 전에 다르면 화면 밖에서 바뀐 것이다.
         # 바뀐 파일에 옛 행 번호로 쓰면 다른 행을 덮는다(검수 formats-02 · folder-04).
@@ -2576,7 +2582,7 @@ class DiffView(QWidget, ChangeNav):
             return
         path = self.panels[side].get_path()
         compared = getattr(self, "_compared_paths", None)
-        if compared is not None and (self.panel_a.get_path(), self.panel_b.get_path()) != compared:
+        if compared is not None and (self.panel_a.typed_path(), self.panel_b.typed_path()) != compared:
             QMessageBox.warning(
                 self, "저장 중단",
                 "입력한 경로가 현재 비교 중인 파일과 달라 저장을 중단했습니다.\n"
@@ -2770,7 +2776,7 @@ class DiffView(QWidget, ChangeNav):
                 self.status.showMessage(self._external_note)
         elif self.isVisible():
             self._external_note = ""
-            self._run_refresh()
+            self._reread()
         else:
             # 보이지 않는 탭은 다시 볼 때 비교한다(on_tab_shown).
             # 그 전에 저장하려 해도 위의 가드가 막는다.
@@ -2782,7 +2788,7 @@ class DiffView(QWidget, ChangeNav):
         if getattr(self, "_refresh_when_shown", False):
             self._refresh_when_shown = False
             if not self.pending_cells():
-                self._run_refresh()
+                self._reread()
                 return
         note = getattr(self, "_external_note", "")
         if note:
@@ -2979,15 +2985,15 @@ class DiffView(QWidget, ChangeNav):
     def _reload_after_save(self, renamed=None) -> bool:
         """저장한 파일을 다시 읽어 다시 비교한다 → 시작했으면 True. renamed: 방금 고쳐 적은 이 시트의 기억(_rename_saved_keys).
 
-        못 하면(경로칸 글자가 비교한 파일과 다르거나, 비교한 파일이 없어짐) 조용히 넘어가지 않는다 —
+        못 하면(비교한 파일이 없어짐) 조용히 넘어가지 않는다 —
         좌표가 낡은 채로 남아 다음 저장이 엉뚱한 행을 덮거나 지웠다(검토 실측). 남은 준비를 풀고,
         다시 비교할 때까지 저장을 막는다."""
         compared = getattr(self, "_compared_paths", None)
         if compared is None:
             # 실제 비교 없이 저장 완료 처리만 흉내 내는 테스트(가짜 경로) — 예전 동작 그대로
             return False
-        texts = (self.panel_a.get_path(), self.panel_b.get_path())
-        if texts != compared or not all(os.path.isfile(p) for p in compared):
+        if ((self.panel_a.get_path(), self.panel_b.get_path()) != compared
+                or not all(os.path.isfile(p) for p in compared)):
             self._staged.clear()
             for p in (self.panel_a, self.panel_b):
                 p._staged_display.clear()

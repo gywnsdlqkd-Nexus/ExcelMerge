@@ -565,13 +565,12 @@ class Diff3View(QWidget, ChangeNav):
         self._update_result_label()
         self._start_session()
 
-    def _text_paths(self) -> tuple:
+    def _panel_paths(self) -> tuple:
         return tuple(self.panels[r].get_path() for r in (ROLE_LEFT, ROLE_BASE, ROLE_RIGHT))
 
     def paths(self) -> tuple:
-        """지금 비교 중인 세 파일. 경로칸 글자를 고쳐 두기만(Enter 없이) 해도 저장이 다른 파일을
-        쓰거나 읽지 않도록, 비교를 시작할 때의 경로를 쓴다."""
-        return self._session_paths or self._text_paths()
+        """지금 비교 중인 세 파일 — 저장이 끝난 뒤 열 새 파일을 이미 받아들였으면 패널의 경로와 다르다."""
+        return self._session_paths or self._panel_paths()
 
     def result_path(self) -> str:
         return self._result_path
@@ -699,15 +698,16 @@ class Diff3View(QWidget, ChangeNav):
         폴더는 이 화면이 받지 않으므로(안내만) 묻지 않는다."""
         if kind == "folder" or self._confirm_discard():
             return True
-        self.status.showMessage("파일 변경이 취소되었습니다. 병합 준비가 유지됩니다.")
+        self.status.showMessage(confirm.kept_text("파일 변경이", self.pending_cells()))
         return False
 
     def _run_refresh(self):
         # 다시 읽으면 결정이 사라진다 — 있으면 먼저 묻는다(검수 merge_save-05).
         if not self._confirm_discard():
-            self.status.showMessage("새로고침이 취소되었습니다. 병합 준비가 유지됩니다.")
+            self.status.showMessage(confirm.kept_text("새로고침이", self.pending_cells()))
             return
         for p in self.panels.values():
+            p.accept_typed()                 # Enter 를 누르지 않은 경로도 새로고침이 연다
             p.table._user_col_widths.clear()
             p.table._user_row_heights.clear()
         self._start_session()
@@ -835,7 +835,7 @@ class Diff3View(QWidget, ChangeNav):
         self._session_after_save = False
         self._reset_session()
         self.refresh_read_only()
-        l, b, r = self._text_paths()
+        l, b, r = self._panel_paths()
         self.refresh_btn.setEnabled(bool(l or b or r))
         if not (l and b and r):
             self.status.showMessage("왼쪽, 가운데(기준), 오른쪽 파일을 모두 선택하면 비교합니다.")
@@ -2301,7 +2301,8 @@ class Diff3View(QWidget, ChangeNav):
         if why:
             QMessageBox.information(self, "저장할 수 없는 형식", why)
             return
-        if self._session_paths and self._text_paths() != self._session_paths:
+        if self._session_paths and tuple(
+                self.panels[r].typed_path() for r in (ROLE_LEFT, ROLE_BASE, ROLE_RIGHT)) != self._session_paths:
             QMessageBox.warning(
                 self, "저장 중단",
                 "입력한 경로가 현재 비교 중인 파일과 달라 저장을 중단했습니다.\n"

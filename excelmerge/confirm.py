@@ -21,6 +21,11 @@ def unmerged_text(cells: int, closing: bool = False) -> str:
             + tail)
 
 
+def kept_text(what: str, cells: int) -> str:
+    """'아니요' 를 고른 뒤의 상태바 안내. 묻는 동안 저장이 끝나 남은 준비가 없을 수 있다."""
+    return f"{what} 취소되었습니다." + (" 병합 준비가 유지됩니다." if cells else "")
+
+
 P4V_UNSAVED = "병합 결과 파일이 저장되지 않았습니다. 지금 닫으면 병합이 완료되지 않습니다."
 
 

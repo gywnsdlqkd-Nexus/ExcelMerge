@@ -248,10 +248,12 @@ def test_two_way_unreloadable_save_drops_staged_and_blocks_saving(win2, tmp_path
     view._staged[(1, 1)] = DIR_A2B
     view._staged[(2, 1)] = DIR_B2A
     view._set_save_btn_state()
+    kept = (tmp_path / "a.xlsx").read_bytes()
+    view.file_saved.connect(lambda _p: (tmp_path / "a.xlsx").unlink())     # 저장이 끝났을 때 상대 파일이 없다
     view._save_staged("b")
-    view.panel_a.path_edit.setText(str(tmp_path / "typing"))      # 저장 중에 경로칸을 고침
     assert _wait(lambda: not view._saving_now() and view._stale_after_save)
     assert view._staged == {}
+    (tmp_path / "a.xlsx").write_bytes(kept)
     view._staged[(2, 1)] = DIR_B2A
     view._save_staged("a")
     assert _vals(a, "S")[2] == ["2", "a2"], "다시 비교하지 못한 낡은 좌표로 저장했다"
