@@ -930,6 +930,20 @@ class DiffView(QWidget, ChangeNav):
         self._drop_sheet_state()
         return True
 
+    def _preview_only(self, side: str, path: str):
+        """파일이 하나만 남았다 — 비교했거나 비교하던 것과, 비운 칸의 표를 지우고 그 파일만 보인다. 이미 이 파일만 보던
+        화면이면 그대로 두고 다시 읽는다(지우면 보던 자리와 찾기 입력란의 포커스를 잃는다)."""
+        self._compare_after_save = False     # 저장 중에 미뤄 둔 비교는 그만둔다 — 빈 경로와 비교하게 된다
+        if self._load_worker is not None or self._diff_matrix or self._preview_data["b" if side == "a" else "a"]:
+            self._reset_compare_state()
+        self._run_preview(side, path)
+
+    def _preview_saved(self, path: str):
+        """저장하는 동안 한 칸을 비워 저장한 파일만 남았다 — 저장하기 전에 읽은 표를 보이고 있으므로 다시 읽는다."""
+        paths = {s: p.get_path() for s, p in self.panels.items() if p.get_path()}
+        if len(paths) == 1 and path in paths.values():
+            self._run_preview(*paths.popitem())
+
     def _run_preview(self, side: str, path: str):
         """파일 선택 즉시 해당 패널에 원본 데이터를 색상 없이 표시한다."""
         self.refresh_read_only()
@@ -1070,8 +1084,7 @@ class DiffView(QWidget, ChangeNav):
         if path_a and path_b:
             self._run_compare()
         elif path_a or path_b:
-            self._reset_compare_state()      # 읽는 중이면 표만 남아 있다 — 비운 칸 아래에 앞 파일이 보이지 않게
-            self._run_preview(*(("a", path_a) if path_a else ("b", path_b)))
+            self._preview_only(*(("a", path_a) if path_a else ("b", path_b)))
         else:
             # 두 칸을 비우고 새로고침 — 읽던 것도 그만둔다(두면 진행 막대가 끝나지 않는다)
             self._diff_token += 1
@@ -2126,7 +2139,7 @@ class DiffView(QWidget, ChangeNav):
             if any(w is fw or w.isAncestorOf(fw) for w in protected):
                 return
             for p in self.panels.values():
-                if fw is p.path_edit and (p.typed_path() != p.get_path() or fw.hasSelectedText()):
+                if fw is p.path_edit and p.typed_path() != p.get_path():
                     return
         self.panel_a.table.setFocus()
 
@@ -2857,9 +2870,12 @@ class DiffView(QWidget, ChangeNav):
             # 저장 중에 새 비교가 시작됐다(파일을 새로 넣음 등) — 그 비교는 저장이 끝난 뒤 파일을
             # 읽는다(_run_compare 가 기다린다). 옛 좌표를 지금 화면에 옮기지 않는다.
             self._saving_staged = None
-            self.status.showMessage(f"저장 완료: 셀 {count}개  | 새 비교를 시작합니다.")
             if getattr(self, "_compare_after_save", False):
+                self.status.showMessage(f"저장 완료: 셀 {count}개  | 새 비교를 시작합니다.")
                 self._run_compare()          # 저장 중에 미뤄 둔 비교 — 이제 저장된 파일을 읽는다
+            else:
+                self.status.showMessage(f"저장 완료: 셀 {count}개")
+                self._preview_saved(written)
             QMessageBox.information(self, "저장 완료", done_msg)
             return
         if ctx is not None and ctx != self._carry_ctx():
@@ -3006,7 +3022,8 @@ class DiffView(QWidget, ChangeNav):
         다시 비교할 때까지 저장을 막는다."""
         compared = getattr(self, "_compared_paths", None)
         if compared is None:
-            # 실제 비교 없이 저장 완료 처리만 흉내 내는 테스트(가짜 경로) — 예전 동작 그대로
+            # 저장하는 동안 칸을 비워 비교가 없다(또는 실제 비교 없이 저장 완료 처리만 흉내 내는 시험)
+            self._preview_saved(getattr(self, "_saving_path", ""))
             return False
         if ((self.panel_a.get_path(), self.panel_b.get_path()) != compared
                 or not all(os.path.isfile(p) for p in compared)):
@@ -3370,8 +3387,7 @@ class DiffView(QWidget, ChangeNav):
         if both:
             self._run_compare()
         else:
-            self._reset_compare_state()
-            self._run_preview(side, path)
+            self._preview_only(side, path)
 
     def _set_buttons_enabled(self, enabled: bool):
         has_diff = enabled and bool(self._diff_matrix)
@@ -3382,6 +3398,8 @@ class DiffView(QWidget, ChangeNav):
         self._set_save_btn_state(enabled)
 
     def _set_find_enabled(self, enabled: bool):
+        if not enabled and self.find_edit.hasFocus():
+            self.panel_a.table.setFocus()    # 끄면 Qt 가 다음 칸(경로칸)으로 옮기고 경로를 모두 선택한다 — 이어 친 글자가 덮는다
         for w in (self.find_edit, self.find_case_btn, self.find_word_btn,
                   self.find_prev_btn, self.find_next_btn):
             w.setEnabled(enabled)

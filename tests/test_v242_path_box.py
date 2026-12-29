@@ -330,7 +330,7 @@ def test_clearing_one_box_and_f5_while_reading(win, files, side):
     assert not v.panels[side].table.model().display_text(1, 0) and v.panels[left].table.model().display_text(1, 0) == "1"
 
 
-@pytest.mark.parametrize("how", ["typing", "selected", "enter"])
+@pytest.mark.parametrize("how", ["typing", "enter"])
 def test_the_cursor_stays_in_the_box_while_a_path_is_typed(win, files, how):
     a, b, other = files
     v = _open(win, a, b)
@@ -340,12 +340,76 @@ def test_the_cursor_stays_in_the_box_while_a_path_is_typed(win, files, how):
     assert QApplication.focusWidget() is box
     if how == "typing":
         box.setText("C:/typ")
-    elif how == "selected":
-        box.selectAll()
     else:
         _enter(v, "a", other)
     assert _wait(lambda: v._load_worker and _compared(v), 5)
     assert QApplication.focusWidget() is (v.panel_a.table if how == "enter" else box)
+
+
+@pytest.mark.parametrize("act", ["f5", "sheet", "save", "drop", "outside"])
+def test_the_cursor_in_the_find_box_does_not_move_to_a_path(win, tmp_path, act):
+    """비교를 다시 시작하면 찾기 칸이 꺼진다 — 포커스가 경로칸으로 옮겨 가면 이어 친 글자가 경로를 덮는다."""
+    a, b, other = (_xlsx(tmp_path / f"{n}.xlsx", {"S": rows, "T": A}) for n, rows in (("a", A), ("b", B), ("other", A)))
+    v = _open(win, a, b)
+    if act == "save":
+        v._staged[(1, 1)] = DIR_A2B
+    v.find_edit.setFocus()
+    assert QApplication.focusWidget() is v.find_edit
+    gen = v._compare_gen
+    seen = []
+
+    def note(_old, new):
+        seen.append(new)
+    QApplication.instance().focusChanged.connect(note)
+    try:
+        {"f5": v.refresh_btn.click, "sheet": lambda: v.sheet_tabs.setCurrentIndex(1), "save": lambda: v._save_staged("b"),
+         "drop": lambda: v.panel_b._on_file_dropped(other),
+         "outside": lambda: v.on_files_changed_outside([os.path.normcase(os.path.abspath(b))])}[act]()
+        assert _wait(lambda: v._compare_gen > gen and v._load_worker and _compared(v)
+                     and not getattr(v, "_save_in_flight", False), 8)
+    finally:
+        QApplication.instance().focusChanged.disconnect(note)
+    assert QApplication.focusWidget() is v.panel_a.table
+    assert not {v.panel_a.path_edit, v.panel_b.path_edit} & set(seen)
+
+
+def test_f5_with_one_file_keeps_the_place_and_the_find_box(win, tmp_path):
+    a = _xlsx(tmp_path / "a.xlsx", {"S": [["ID"], *[[f"a{i}"] for i in range(400)]]})
+    v = win.open_file_compare(a, "")
+    assert _wait(lambda: v._preview_data["a"], 5)
+    bar = v.panel_a.table.verticalScrollBar()
+    bar.setValue(150)
+    v.find_edit.setFocus()
+    v._preview_data["a"] = []
+    v.refresh_btn.click()
+    assert _wait(lambda: v._preview_data["a"], 5)
+    assert bar.value() == 150 and QApplication.focusWidget() is v.find_edit
+
+
+def test_one_file_left_after_a_compare_was_put_off_by_a_save(win, files, ask):
+    """저장 중에 새 파일을 받아들인 뒤 다른 칸을 비우면, 저장이 끝난 뒤 빈 파일과 비교해 모든 행이 삭제된 것으로 보였다."""
+    a, b, other = files
+    v = _open(win, a, b)
+    v._staged[(1, 1)] = DIR_A2B
+    v._save_staged("b")
+    ask.answer = True
+    v.panel_a._on_file_dropped(other)
+    _type(v, b="")
+    v.refresh_btn.click()
+    assert _wait(lambda: not v._save_in_flight and v._preview_data["a"], 5)
+    _wait(lambda: False, 0.5)
+    assert not v._diff_matrix and not v.diff_only_btn.isEnabled() and _vals(b, "S")[1][1] == "a1"
+
+
+def test_the_saved_file_left_alone_shows_what_was_saved(win, files):
+    a, b, _other = files
+    v = _open(win, a, b)
+    v._staged[(1, 1)] = DIR_A2B
+    v._save_staged("b")
+    _type(v, a="")
+    v.refresh_btn.click()
+    assert _wait(lambda: not v._save_in_flight and v.panel_b.table.model().display_text(1, 1) == "a1", 5)
+    assert not v._diff_matrix and not v.panel_a.table.model().display_text(1, 0)
 
 
 @pytest.mark.parametrize("side", ["a", "b"])
@@ -494,3 +558,12 @@ def test_three_way_clearing_a_box_and_f5_while_comparing(win, files):
     v.refresh_btn.click()
     _wait(lambda: False, 1.0)
     assert v.status.progress is None and "모두 선택하면" in v.status.currentMessage()
+
+
+def test_three_way_the_cursor_in_the_find_box_does_not_move_to_a_path(win, files):
+    v = _three(win, files)
+    v.find_edit.setFocus()
+    assert QApplication.focusWidget() is v.find_edit
+    v.refresh_btn.click()
+    assert _wait(lambda: _compared3(v) and v._matrix, 5)
+    assert QApplication.focusWidget() is v.panel_b.table

@@ -2481,6 +2481,8 @@ class Diff3View(QWidget, ChangeNav):
 
     def _set_buttons_enabled(self, enabled: bool):
         has = enabled and bool(self._matrix)
+        if not has and self.find_edit.hasFocus():
+            self.panel_b.table.setFocus()        # 끄면 경로칸으로 옮겨 가 이어 친 글자가 경로를 덮는다(2파일과 같음)
         for b in (self.diff_only_btn, self.prev_diff_btn, self.next_diff_btn,
                   self.find_edit, self.find_case_btn, self.find_word_btn,
                   self.find_prev_btn, self.find_next_btn):
