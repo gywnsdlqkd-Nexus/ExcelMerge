@@ -249,7 +249,16 @@ def test_two_way_unreloadable_save_drops_staged_and_blocks_saving(win2, tmp_path
     view._staged[(2, 1)] = DIR_B2A
     view._set_save_btn_state()
     kept = (tmp_path / "a.xlsx").read_bytes()
-    view.file_saved.connect(lambda _p: (tmp_path / "a.xlsx").unlink())     # 저장이 끝났을 때 상대 파일이 없다
+
+    def gone(_p):                                          # 저장이 끝났을 때 상대 파일이 없다
+        end = time.monotonic() + 10
+        while (tmp_path / "a.xlsx").exists():
+            try:
+                (tmp_path / "a.xlsx").unlink()
+            except PermissionError:                        # '값 외 차이' 를 읽는 스레드가 잠깐 열고 있다
+                assert time.monotonic() < end
+                time.sleep(0.01)
+    view.file_saved.connect(gone)
     view._save_staged("b")
     assert _wait(lambda: not view._saving_now() and view._stale_after_save)
     assert view._staged == {}
