@@ -351,6 +351,8 @@ class MainWindow(QMainWindow):
         idx = self.tabs.indexOf(view)
         if idx < 0:
             return
+        other = view.panels["b" if side == "a" else "a"].typed_path()
+        other = other if os.path.isdir(other) else ""      # 두 칸에 폴더를 적고 한 칸에서만 Enter 를 눌러도 둘 다 연다
         fv = FolderCompareView(TabStatus(self.status))
         fv.open_file_pair.connect(lambda a, b, _t: self.open_file_compare(a, b, record=False))
         fv.title_changed.connect(lambda v=fv: self._update_tab_title(v))
@@ -362,7 +364,7 @@ class MainWindow(QMainWindow):
         self.tabs.setCurrentIndex(idx)
         view.shutdown()
         view.deleteLater()
-        fv.set_folders(path if side == "a" else "", path if side == "b" else "")
+        fv.set_folders(*((path, other) if side == "a" else (other, path)))
         self._update_tab_title(fv)
 
     def open_folder_compare(self, path_a: str = "", path_b: str = ""):

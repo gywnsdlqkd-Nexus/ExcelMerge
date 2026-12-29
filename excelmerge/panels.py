@@ -31,6 +31,7 @@ def _tsv_cell(text: str) -> str:
 class FilePanel(QWidget):
     file_loaded = pyqtSignal(str)
     status_message = pyqtSignal(str)   # 복사 결과 등 → 상위(DiffView) 상태바
+    path_restored = pyqtSignal()      # 경로를 앞서 받아들인 파일로 되돌렸다
     folder_loaded = pyqtSignal(str)   # 폴더가 드롭/선택됨 → 상위(탭)가 폴더 모드로 전환
 
     def __init__(self, label: str, side: str, parent=None, model=None,
@@ -227,7 +228,7 @@ class FilePanel(QWidget):
     def _guard_ok(self, kind: str = "file") -> bool:
         """새 파일·폴더(kind)를 받아도 되나(load_guard). 거절하면 경로칸을 받아들였던 경로로 되돌린다."""
         if self.load_guard is not None and not self.load_guard(kind):
-            self.set_path(self._accepted_path)
+            self._restore_path()
             return False
         return True
 
@@ -318,7 +319,11 @@ class FilePanel(QWidget):
         else:
             QMessageBox.warning(self, "알림", file_errors.path_failure(p))
             if self._accepted_path:              # 그대로 두면 새로고침이 이 경로를 읽어 지금 비교가 사라진다
-                self.set_path(self._accepted_path)
+                self._restore_path()
+
+    def _restore_path(self):
+        self.set_path(self._accepted_path)
+        self.path_restored.emit()
 
     def _browse(self):
         """찾아보기 — 네이티브 윈도우 파일 대화상자.

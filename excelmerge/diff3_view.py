@@ -542,6 +542,7 @@ class Diff3View(QWidget, ChangeNav):
             p.table.key_row_changed.connect(self._on_key_row_changed)
             p.table.columns_exclude_set.connect(self._on_columns_exclude_set)
             p.file_loaded.connect(lambda path, r=role: self._on_file_loaded(r, path))
+            p.path_restored.connect(self.title_changed)
             p.folder_loaded.connect(lambda _p, p=p: self._refuse_folder(p))
             p.status_message.connect(self.status.showMessage)
             p.load_guard = self._confirm_new_files
@@ -846,6 +847,7 @@ class Diff3View(QWidget, ChangeNav):
         l, b, r = self._panel_paths()
         self.refresh_btn.setEnabled(bool(l or b or r))
         if not (l and b and r):
+            self.status.end_progress(owner=self._read_owner)     # 비교하던 중이었으면 그 진행 막대가 남는다
             self.status.showMessage("왼쪽, 가운데(기준), 오른쪽 파일을 모두 선택하면 비교합니다.")
             return
         for role, path in zip((ROLE_LEFT, ROLE_BASE, ROLE_RIGHT), (l, b, r)):

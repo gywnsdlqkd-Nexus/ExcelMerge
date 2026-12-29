@@ -6,7 +6,7 @@
 import os
 
 import pytest
-from PyQt5.QtWidgets import QMessageBox
+from PyQt5.QtWidgets import QApplication, QMessageBox
 
 from excelmerge import confirm
 from excelmerge import prefs
@@ -301,9 +301,65 @@ def test_the_box_returns_to_the_last_file_that_was_there(win, files, tmp_path):
     assert _wait(lambda: "critical" in [s[0] for s in win.seen], 5)
     _enter(v, "b", str(tmp_path / "typo2.xlsx"))
     assert v.panel_b.path_edit.text() == b
+    assert win.tabs.tabText(win.tabs.indexOf(v)) == "a.xlsx"
     v.refresh_btn.click()
     assert _wait(lambda: _compared(v), 5)
     _shown(v, a, b)
+
+
+def test_the_tab_title_returns_with_the_path(win, files, tmp_path):
+    a, b, _other = files
+    v = _open(win, a, b)
+    _type(v, a=str(tmp_path / "typo.xlsx"))
+    v.refresh_btn.click()
+    assert _wait(lambda: "critical" in [s[0] for s in win.seen], 5)
+    assert win.tabs.tabText(win.tabs.indexOf(v)) == "typo.xlsx"
+    _enter(v, "a", str(tmp_path / "typo2.xlsx"))
+    assert v.panel_a.path_edit.text() == a and win.tabs.tabText(win.tabs.indexOf(v)) == "a.xlsx"
+
+
+@pytest.mark.parametrize("side", ["a", "b"])
+def test_clearing_one_box_and_f5_while_reading(win, files, side):
+    a, b, _other = files
+    v = _open(win, a, b)
+    v.refresh_btn.click()
+    _type(v, **{side: ""})
+    v.refresh_btn.click()
+    left = "ab".replace(side, "")
+    assert _wait(lambda: v._preview_data[left], 5)
+    assert not v.panels[side].table.model().display_text(1, 0) and v.panels[left].table.model().display_text(1, 0) == "1"
+
+
+@pytest.mark.parametrize("how", ["typing", "selected", "enter"])
+def test_the_cursor_stays_in_the_box_while_a_path_is_typed(win, files, how):
+    a, b, other = files
+    v = _open(win, a, b)
+    box = v.panel_a.path_edit
+    v.refresh_btn.click()
+    box.setFocus()
+    assert QApplication.focusWidget() is box
+    if how == "typing":
+        box.setText("C:/typ")
+    elif how == "selected":
+        box.selectAll()
+    else:
+        _enter(v, "a", other)
+    assert _wait(lambda: v._load_worker and _compared(v), 5)
+    assert QApplication.focusWidget() is (v.panel_a.table if how == "enter" else box)
+
+
+@pytest.mark.parametrize("side", ["a", "b"])
+def test_two_typed_folders_open_with_one_enter(win, tmp_path, side):
+    dirs = [tmp_path / n for n in "ab"]
+    for d in dirs:
+        d.mkdir()
+        _xlsx(d / "f.xlsx", {"S": A})
+    v = win.tabs.currentWidget()
+    _type(v, a=str(dirs[0]), b=str(dirs[1]))
+    v.panels[side]._on_path_entered()
+    fv = win.tabs.currentWidget()
+    assert [fv._root_a, fv._root_b] == [str(d) for d in dirs]
+    assert _wait(lambda: fv._entries, 5)
 
 
 def test_f5_takes_a_quoted_path_and_renames_the_tab(win, files):
@@ -427,3 +483,14 @@ def test_three_way_a_refused_folder_does_not_block_saving(win, files, tmp_path):
     v._save()
     assert v._save_in_flight and _wait(lambda: not v._save_in_flight)
     assert "저장 중단" not in [s[1] for s in win.seen]
+
+
+def test_three_way_clearing_a_box_and_f5_while_comparing(win, files):
+    v = _three(win, files)
+    v.refresh_btn.click()
+    assert v.status.progress is not None or v._loading
+    assert _wait(lambda: v.status.progress is not None, 5)
+    v.panel_b.path_edit.setText("")
+    v.refresh_btn.click()
+    _wait(lambda: False, 1.0)
+    assert v.status.progress is None and "모두 선택하면" in v.status.currentMessage()

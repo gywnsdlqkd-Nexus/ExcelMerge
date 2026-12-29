@@ -531,6 +531,7 @@ class DiffView(QWidget, ChangeNav):
                 lambda _=False, s=side: self._save_staged(s))
             panel.file_loaded.connect(
                 lambda p, s=side: self._on_file_loaded(s, p))
+            panel.path_restored.connect(self.title_changed)
             panel.folder_loaded.connect(
                 lambda p, s=side: self.folder_requested.emit(s, p))
             panel.status_message.connect(self.status.showMessage)
@@ -1068,10 +1069,9 @@ class DiffView(QWidget, ChangeNav):
         path_b = self.panel_b.get_path()
         if path_a and path_b:
             self._run_compare()
-        elif path_a:
-            self._run_preview("a", path_a)
-        elif path_b:
-            self._run_preview("b", path_b)
+        elif path_a or path_b:
+            self._reset_compare_state()      # 읽는 중이면 표만 남아 있다 — 비운 칸 아래에 앞 파일이 보이지 않게
+            self._run_preview(*(("a", path_a) if path_a else ("b", path_b)))
         else:
             # 두 칸을 비우고 새로고침 — 읽던 것도 그만둔다(두면 진행 막대가 끝나지 않는다)
             self._diff_token += 1
@@ -2117,7 +2117,7 @@ class DiffView(QWidget, ChangeNav):
         남는다. 그러면 PageUp/PageDown·방향키가 표에 닿지 않아 **셀을 한 번 클릭하기
         전에는 스크롤조차 되지 않는다**(실측: 비교 직후 포커스=경로칸, PageDown 을 눌러도
         스크롤값 0 그대로).
-        단, 사용자가 방금 글자를 치거나 고르고 있을 수 있는 칸(찾기 입력란·셀값란)에서는
+        단, 사용자가 방금 글자를 치거나 고르고 있을 수 있는 칸(찾기 입력란·셀값란, 새 경로를 적는 경로칸)에서는
         포커스를 뺏지 않는다 — 비교는 비동기라 그 사이 사용자가 옮겨 갔을 수 있다.
         """
         fw = QApplication.focusWidget()
@@ -2125,6 +2125,9 @@ class DiffView(QWidget, ChangeNav):
             protected = (self.find_edit, self.panel_a.cell_edit, self.panel_b.cell_edit)
             if any(w is fw or w.isAncestorOf(fw) for w in protected):
                 return
+            for p in self.panels.values():
+                if fw is p.path_edit and (p.typed_path() != p.get_path() or fw.hasSelectedText()):
+                    return
         self.panel_a.table.setFocus()
 
     # ── 찾기 ──
@@ -3367,6 +3370,7 @@ class DiffView(QWidget, ChangeNav):
         if both:
             self._run_compare()
         else:
+            self._reset_compare_state()
             self._run_preview(side, path)
 
     def _set_buttons_enabled(self, enabled: bool):
