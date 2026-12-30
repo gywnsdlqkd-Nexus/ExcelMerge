@@ -11,7 +11,7 @@ import time
 from PyQt5.QtCore import QThread, pyqtSignal
 
 from .colref import column_index_from_string
-from .diff3_engine import compute_diff3, conflict_masks, count_dropped3, renumbered_keys
+from .diff3_engine import SRC_LEFT, SRC_RIGHT, compute_diff3, conflict_masks, count_dropped3, renumbered_keys
 from .diff_engine import count_changed_masked, keep_mask, row_change_masks
 from .loaders import (align_tables, array_ranges, load_formula_flags_any, load_values_any,
                       uncached_formulas)
@@ -20,7 +20,7 @@ from .file_replace import changed_by, replace_file
 from .merge_notes import array_effects, cell_name, layout3, merge_effects, misplaced_new_rows
 from .xlsx_writer import (RefBreaksError, SaveRisks, _is_file_locked, _promote_empty_cols_to_delete,
                           _write_patches_to_file)
-from . import file_errors, native, native_read
+from . import file_errors, formula_merge, native, native_read
 from .logutil import log
 
 _PROGRESS_INTERVAL = 0.1
@@ -190,7 +190,7 @@ def _count_filled(letters, matrix, col_meta) -> int:
 
 def write_merge3(template: str, out_path: str, sheets: list, sources: dict, *,
                  allow_ref_breaks: bool = True, info: dict | None = None,
-                 expect: dict | None = None) -> int:
+                 expect: dict | None = None, with_formulas: dict | None = None, settled: dict | None = None) -> int:
     """결과 = 가운데 원본(template) + 모든 시트의 결정. 쓴 칸·행 수를 돌려준다.
 
     sheets  : [(시트 이름, matrix, row_meta3, col_meta3, decisions)] — 결정이 없는 시트도 된다.
@@ -208,11 +208,15 @@ def write_merge3(template: str, out_path: str, sheets: list, sources: dict, *,
     원본과 달라진 것의 합계(모든 시트) — 저장 완료 창이 이 숫자를 그대로 보인다. "saved_stat" 은 바꾼 직후
     결과 파일의 (수정 시각, 크기). expect = {경로: 비교할 때의 상태} 가 바꾸기 직전에 다르면 쓰지 않고
     FileChangedError 를 낸다(replace_file).
+    with_formulas = '수식 포함' 저장이면 {시트 이름: 머리글 행(0부터, 없으면 -1)} — 행 · 열의 연결이 불확실해 수식을 값으로 둘
+    시트는 넣지 않는다. info["formulas"] 에 결과(merge_notes.FormulaResult)가 남는다. 아니면 None 이고 값만 쓴다.
+    settled = {시트 이름: 이미 같은 방법으로 저장한 칸들} — 빈 셀이 되는지 다시 묻지 않는다.
     """
     info = {} if info is None else info
     counts = dict.fromkeys(("cells", "new_rows", "del_rows", "del_cols",
                             "formulas", "blanks", "errors", "tail", "array_lost", "array_rest"), 0)
     risks = SaveRisks()
+    plans, breaks = [], []               # '수식 포함' — 시트마다의 계획, 지금까지 #REF! 가 된 수식
     target = out_path
     if _is_file_locked(target):
         raise PermissionError(f"파일을 저장할 수 없습니다.\n{target}")
@@ -233,21 +237,36 @@ def write_merge3(template: str, out_path: str, sheets: list, sources: dict, *,
                 matrix, row_meta, col_meta,
                 {k: d for k, d in decisions.items() if k[0] not in gone})
             insert_list = list(inserts.values())
-            patches, delete_rows, del_cols = _promote_empty_cols_to_delete(
-                patches, set(gone.values()), stage, name, insert_rows=insert_list,
-                promote_rows=False, native_scope=scope)
+            plan = None
+            if with_formulas is not None:
+                plan = _formula_plan(template, name, matrix, row_meta, col_meta, decisions, gone, inserts, sources,
+                                     with_formulas)
+                plans.append(plan)
+
+            def promote(patches, rows, gone=gone, name=name):
+                return _promote_empty_cols_to_delete(
+                    patches, set(gone.values()), stage, name, insert_rows=rows,
+                    promote_rows=False, native_scope=scope)
+            patches, delete_rows, del_cols = (
+                formula_merge.promote(patches, insert_list, plan, promote) if plan is not None
+                else promote(patches, insert_list))
             style_src = {k: v for k, v in style_src.items() if k in patches}
             if patches or insert_list or delete_rows or del_cols:
                 src = {tag: (p, name) for tag, p in sources.items() if p}
                 _write_patches_to_file(stage, patches, insert_list, delete_rows, del_cols,
                                        name, src, None, style_src, native_scope=scope,
-                                       info=info)
+                                       info=info, **({"formulas": plan.slots} if plan is not None else {}))
+                if plan is not None:
+                    breaks = formula_merge.open_breaks(breaks, name, patches, info["moved"][name][0], plan.slots.keep)
+                    breaks += formula_merge.open_breaks(info.pop("ref_breaks", None) or [], name, {}, info["moved"][name][0])
             total += len(patches) + len(insert_list) + len(delete_rows)
             eff = merge_effects(matrix, row_meta, col_meta, decisions, layout3(),
                                 load_formula_flags_any(template, name) if patches or insert_list else None,
                                 {tag: load_formula_flags_any(p, name) for tag, p in sources.items() if p}
-                                if insert_list else None)
-            arrays = array_effects(matrix, row_meta, col_meta, decisions, layout3(), array_ranges(template, name))
+                                if insert_list or plan is not None else None, plan is not None)
+            boxes = array_ranges(template, name)
+            arrays = array_effects(matrix, row_meta, col_meta, decisions, layout3(),
+                                   boxes if plan is None else plan.kept_arrays(boxes))
             risks.lost += [cell_name(name, r, c) for r, c in arrays.lost]
             risks.heads += arrays.heads
             for key, n in (("cells", len(patches)), ("new_rows", len(insert_list)),
@@ -258,6 +277,15 @@ def write_merge3(template: str, out_path: str, sheets: list, sources: dict, *,
                                row_meta, {k: d for k, d in decisions.items() if k[0] in inserts},
                                layout3()))):
                 counts[key] += n
+        if with_formulas is not None:
+            done = formula_merge.finish(stage, plans, info.get("moved") or {}, native_scope=scope)
+            info["formulas"] = done.result
+            info["ref_breaks"] = formula_merge.left_breaks(breaks, done)
+            info["recalc"] = bool(info.get("recalc") or done.written)
+            info["manual_calc"] = bool(info.get("manual_calc") or done.manual)
+            risks.blank += [cell for sheet, at, cell in done.blank if at not in (settled or {}).get(sheet, ())]
+            counts["cells"] += done.alone     # 값은 같고 수식만 바뀐 셀
+            total += done.alone
         risks.extend(info.get("ref_breaks") or [])
         risks.unmoved |= info.get("unmoved") or set()
         risks.lost += info.get("array_cells") or []
@@ -276,6 +304,23 @@ def write_merge3(template: str, out_path: str, sheets: list, sources: dict, *,
     return total
 
 
+def _formula_plan(template, name, matrix, row_meta, col_meta, decisions, gone, inserts, sources, with_formulas):
+    """한 시트의 '수식 포함' 계획(formula_merge.FormulaPlan) — 수식마다 가져오는 파일이 다를 수 있다."""
+    at = {SRC_LEFT: 0, SRC_RIGHT: 2}
+    cells = []
+    for (r, c), tag in decisions.items():
+        if row_meta[r][1] is not None and r not in gone:
+            value = matrix[r][c][at[tag] + 1]
+            cells.append((r, c, tag, matrix[r][c][2], value))
+    shown = {m[1]: c for c, m in enumerate(col_meta)} if col_meta else {}
+    for r, row in inserts.items():
+        cells += [(r, shown.get(col, col), ref[0], None, value) for col, value, ref in row if ref is not None]
+    return formula_merge.FormulaPlan(
+        name, template, row_meta, col_meta, len(matrix[0]) if matrix else 0, 1,
+        {tag: (i, sources.get(tag), name) for tag, i in at.items()}, sorted(cells, key=lambda x: x[:2]), list(inserts),
+        with_formulas.get(name, -1), name in with_formulas)
+
+
 class Merge3Worker(QThread):
     """write_merge3 를 돌린다. 행 삭제로 새 #REF! 가 생기면 쓰지 않고 ref_breaks 를 낸다
     (StagedMergeWorker 와 같다). 결과 파일이 외부에서 바뀌었으면(expect) 쓰지 않고 changed_path 를 두고
@@ -284,8 +329,11 @@ class Merge3Worker(QThread):
     error = pyqtSignal(object)
     ref_breaks = pyqtSignal(object)
 
-    def __init__(self, template, out_path, sheets, sources, *, allow_ref_breaks=False, expect=None):
+    def __init__(self, template, out_path, sheets, sources, *, allow_ref_breaks=False, expect=None,
+                 with_formulas=None, settled=None):
         super().__init__()
+        self.with_formulas, self.settled = with_formulas, settled      # '수식 포함' 저장(write_merge3)
+        self.formulas = None                     # 그 결과(merge_notes.FormulaResult)
         self.args = (template, out_path, sheets, sources)
         self.allow_ref_breaks = allow_ref_breaks
         self.recalc = False
@@ -300,7 +348,8 @@ class Merge3Worker(QThread):
         try:
             info: dict = {}
             n = write_merge3(*self.args, allow_ref_breaks=self.allow_ref_breaks, info=info,
-                             expect=self.expect)
+                             expect=self.expect, with_formulas=self.with_formulas, settled=self.settled)
+            self.formulas = info.get("formulas")
             self.recalc = bool(info.get("recalc"))
             self.manual_calc = bool(info.get("manual_calc"))
             self.unmoved = info.get("unmoved") or set()

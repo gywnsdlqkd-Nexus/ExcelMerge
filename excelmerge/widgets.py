@@ -1361,6 +1361,7 @@ class _BandHeaderView(_TintHeaderView):
 class ExcelTableView(QTableView):
     stage_requested   = pyqtSignal(str)   # direction: 'a_to_b' | 'b_to_a'
     unstage_requested = pyqtSignal()
+    stage_ignored     = pyqtSignal(str)   # 병합 준비 단축키를 눌렀지만 고른 셀에 변경이 없다(방향)
     key_col_changed   = pyqtSignal(int)   # 키 열 변경 요청 — 고른 뒤의 키가 한 열이거나 없음(-1)
     key_cols_changed  = pyqtSignal(object)   # 〃 — 고른 뒤의 키가 둘 이상(키 열 전체의 튜플). 한 번에 둘 중 하나만 나간다
     key_row_changed   = pyqtSignal(int)   # 키 행(헤더 행) 변경 요청
@@ -3010,13 +3011,9 @@ class ExcelTableView(QTableView):
 
         # ── 병합 단축키 (Alt+Left / Alt+Right / Alt+Backspace) ──
         if alt and not ctrl and not shift:
-            if key == Qt.Key_Right:
-                if self._has_changed_selection():
-                    self.stage_requested.emit(self.stage_choices[0][1])
-                event.accept(); return
-            if key == Qt.Key_Left:
-                if self._has_changed_selection():
-                    self.stage_requested.emit(self.stage_choices[1][1])
+            if key in (Qt.Key_Right, Qt.Key_Left):
+                wanted = self.stage_requested if self._has_changed_selection() else self.stage_ignored
+                wanted.emit(self.stage_choices[key == Qt.Key_Left][1])
                 event.accept(); return
             if key in (Qt.Key_Backspace, Qt.Key_Delete):
                 if self._has_staged_selection():

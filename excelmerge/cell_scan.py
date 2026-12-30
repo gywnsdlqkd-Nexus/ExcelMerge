@@ -5,6 +5,7 @@
 · uncached_formulas : 계산 결과가 저장되지 않은 수식(<f> 만 있고 <v> 가 비어 있음) — 보고서 생성 도구가 쓴 파일에
                       흔하다. 값 읽기로는 빈 셀과 구분되지 않는다. 결과가 빈 글자인 수식(t="str")은 넣지 않는다.
 · formulas_and_texts: 모든 수식과 글자 칸의 자리 — 값은 같은데 수식이나 종류가 다른 셀을 찾을 때 쓴다.
+· hidden_rows       : 숨기거나 필터에 걸러진 행 — SUBTOTAL 은 그 행을 빼고 계산한다.
 · array_ranges      : 여러 칸을 채우는 배열 수식의 범위. 첫 칸에만 <f> 가 있어 나머지는 일반 값처럼 보인다.
 
 큰 시트에서도 싸야 한다(비교마다 돈다). 칸을 모두 풀지 않고 해당 칸의 자리만 찾아 앞뒤를 읽는다. 셀에 좌표(r)가
@@ -26,6 +27,7 @@ _INPUT = re.compile(rb"""\s(r1|r2|dt2D|dtr)\s*=\s*["'](\w+)["']""")
 _SPAN = re.compile(rb"""\sref\s*=\s*["']([A-Za-z]{1,3})(\d+):([A-Za-z]{1,3})(\d+)["']""")
 _V = re.compile(rb"<(?:[A-Za-z_][\w.-]*:)?v(?:\s[^<>]*)?>([^<]*)<")
 _ESCAPED = re.compile(r"_x00([0-9A-Fa-f]{2})_")
+_HIDDEN_ROW = re.compile(rb"""<(?:[A-Za-z_][\w.-]*:)?row(?=\s)(?=[^<>]*?\shidden\s*=\s*["'](?:1|true)["'])[^<>]*?\sr\s*=\s*["'](\d+)["']""")
 _SHEET_DATA = re.compile(rb"<((?:[A-Za-z_][\w.-]*:)?)sheetData[\s>/]")
 
 
@@ -37,7 +39,8 @@ class _Irregular(Exception):
 
 
 def _text(raw: bytes) -> str:
-    return html.unescape(raw.decode("utf-8", errors="replace"))
+    """수식 본문의 글자. 줄 끝은 XML 의 규칙대로 \n 하나로 읽는다 — \r 이 남으면 저장할 때 &#13; 이 되어 Excel 이 열지 못한다."""
+    return html.unescape(raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n"))
 
 
 def _col(letters) -> int:
@@ -244,6 +247,10 @@ def formulas_and_texts(data: bytes, step=lambda _n: None) -> tuple:
             if el.get("t") in ("s", "str", "inlineStr"):
                 texts[r] = texts.get(r, 0) | 1 << c
         return _formulas(data, lambda _el: True, arrays=True), texts
+
+
+def hidden_rows(data: bytes) -> list:
+    return [int(r) - 1 for r in _HIDDEN_ROW.findall(data)] if b"hidden" in data else []
 
 
 def _array_body(attrs: bytes, body: bytes) -> str:

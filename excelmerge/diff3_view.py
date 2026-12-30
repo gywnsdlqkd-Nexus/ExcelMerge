@@ -14,6 +14,8 @@ yours). 병합 결과는 가운데에 쓴다 — 결과 파일(P4V 의 %r)을 �
     쓰면 지운·붙인 행만큼 어긋난다(2파일에서 실측된 사고). 병합을 취소하고 다시 저장하면
     결과에서도 빠진다.
   · 시트를 옮겨 다녀도 결정은 시트별로 남고(_sheet_cache), 저장은 모든 시트를 함께 쓴다.
+  · '수식 포함' 은 저장할 때의 상태가 병합 준비와 이미 병합한 칸 모두에 적용된다. 마지막 저장과 달라지면
+    저장할 것이 있는 것으로 본다(_mode_changed). 닫기 · F5 는 묻지 않는다.
   · 결과 파일이 이 화면 밖에서 바뀌었으면 덮어쓰지 않는다.
 
 여섯 방향 — 결과 파일을 따로 받지 않은 보통의 비교에서는 **어느 파일에서 어느 파일로든** 보낸다
@@ -36,8 +38,8 @@ from PyQt5.QtWidgets import (
 
 from .change_nav import ChangeNav
 from .colref import get_column_letter
-from . import confirm, file_errors
-from .compare_toolbar import DIFF_ONLY_TIP, add_legend, build_find_box, make_find_matcher
+from . import confirm, file_errors, value_notes
+from .compare_toolbar import DIFF_ONLY_TIP, FORMULA_TIP3, add_legend, build_find_box, make_find_matcher
 from .diff3_engine import (S3_BOTH, S3_CONFLICT, S3_LEFT, S3_RIGHT, S3_SAME, SRC_LEFT,
                            SRC_RIGHT, auto_merge_plan, columns_may_shift, match_columns3, perspective,
                            unnamed_tail_differs, usable_col_meta3)
@@ -53,8 +55,9 @@ from .loaders import clear_values_cache, list_sheet_names
 from .merge3_build import plan_stage
 from .merge_notes import (READ_ONLY_HINT, ArrayEffects, Effects, array_effects, array_text,
                           auto_header_note, blocked_reason, effects_text,
+                          formula_cells, formula_result_text, formulas_text,
                           is_read_only, layout3, merge_effects,
-                          misplaced_new_rows, tail_rows_text)
+                          misplaced_new_rows, tail_rows_text, unlike_arrays)
 from .panels import FilePanel
 from .prefs import (add_path_history, load_last_key, load_last_key_name,
                     load_last_sheet, load_sheet_key, save_last_sheet, save_sheet_key)
@@ -96,6 +99,8 @@ _RISK_HELP = {
     _RISK_ORDER: ("행이", _USE_SHARED_KEY),
     _RISK_NUMBERS: ("행이", "행마다 고유한 값이 있는 다른 열을 키 열로 설정하거나, 병합할 셀을 직접 선택하세요."),
 }
+
+_FORMULA_ONLY = "값이 같고 수식만 다른 셀은 3파일 비교에서 병합할 수 없습니다. 일반 수식은 두 파일 비교에서 병합할 수 있습니다."
 
 
 def _choices(directions) -> tuple:
@@ -297,6 +302,7 @@ class Diff3View(QWidget, ChangeNav):
         self._saved = {r: {} for r in _ROLES}
         # 저장한 결정 중 키를 바꿔 새 매트릭스에서 다시 찾지 못한 칸 — 되살릴 수 없으니 저장할 때까지 센다.
         self._lost = {r: set() for r in _ROLES}
+        self._saved_mode: dict = {}        # 역할 → 마지막 저장이 '수식 포함' 이었나
         self._result_synced = False        # P4V — 결과 파일이 '원본 + 마지막 저장 결정' 인 것을 아는가
         self._auto_on_load = False         # P4V 병합(결과 파일 있음) — 처음 여는 시트는 자동 병합 준비
         self._tmpdir = None
@@ -358,6 +364,7 @@ class Diff3View(QWidget, ChangeNav):
         self._session_paths = None         # 지금 비교 중인 (왼쪽, 가운데, 오른쪽) — 경로칸 글자와 별개
         self._sheet_in: dict = {}          # 시트 → (왼쪽, 가운데, 오른쪽 에 있나)
         self._open_conf: dict = {}         # 시트 → (남은 충돌, 고르지 않은 변경, 그중 병합 불가) 칸 수
+        self._formula_only: dict = {}      # 열어 본 시트 → 값은 같고 수식만 다른 셀 수(확인이 끝난 시트만)
         self._syncing_scroll = False
         self._syncing_selection = False
         self._syncing_split = False
@@ -416,8 +423,51 @@ class Diff3View(QWidget, ChangeNav):
     def _savable(self, role: str) -> bool:
         """저장할 것이 있나. P4V 병합은 바꿀 칸이 0 이어도 결과를 한 번은 써야 병합이 끝난다. F5 로 다시 열어도
         결과 파일에 앞서 저장한 값이 남아 있을 수 있어 다시 쓸 수 있게 둔다."""
-        return (self._is_dirty(role)
+        return (self._is_dirty(role) or self._mode_changed(role)
                 or (role == ROLE_BASE and bool(self._result_path) and not self._result_synced))
+
+    # ── 수식 포함 ──────────────────────────────────────────────────────────
+    def _has_workbooks(self) -> bool:
+        """수식을 주고받을 수 있나 — 수식을 읽고 쓰는 형식(.xlsx · .xlsm)이 둘은 있어야 한다."""
+        return sum(os.path.splitext(p)[1].lower() in _WRITABLE for p in self._session_paths or ()) > 1
+
+    def _formulas_on(self) -> bool:
+        """'수식 포함' 이 켜져 있나 — 버튼 대신 언제나 이것을 읽는다(형식이 맞지 않으면 켜져 있어도 거짓)."""
+        return self.formula_btn.isChecked() and self._has_workbooks()
+
+    def _formula_sheets(self) -> dict | None:
+        """'수식 포함' 저장에 넘길 {시트: 머리글 행}(행 순서 비교는 -1), 꺼져 있으면 None.
+        열이나 행의 짝이 불확실한 시트는 뺀다 — 수식은 사용자가 보지 않은 행 · 열의 짝까지 따라가므로 틀린 참조가
+        남을 수 있다. 그 시트의 수식은 값으로 저장된다."""
+        if not self._formulas_on():
+            return None
+        seen = {name: (s["risk"], s["key"]) for name, s in self._sheet_cache.items()}
+        seen[self._current_sheet] = self._auto_risk, self._matrix_key
+        return {name: row if col >= 0 else -1 for name, (risk, (col, row)) in seen.items()
+                if risk in ("", _RISK_ORDER)}
+
+    def _mode_changed(self, role: str) -> bool:
+        """이미 병합한 칸이 다음 저장에서 달라지나 — 저장은 모든 결정을 원본에서 다시 쓰므로, 마지막 저장 뒤에
+        '수식 포함' 을 바꾸면 병합한 칸도 새 상태로 저장된다."""
+        return (self._saved_mode.get(role, self._formulas_on()) != self._formulas_on()
+                and any(mg for _st, mg in self._decided_sheets(role).values()))
+
+    def _on_formula_toggled(self, checked: bool):
+        for p in self.panels.values():
+            p.table.model().ask_formulas = checked
+        if not self.formula_btn.isEnabled():
+            return
+        self._set_buttons_enabled(True)
+        if not any(map(self._mode_changed, _ROLES)):
+            self._redraw_status()
+            return
+        summary = self._summary()
+
+        def compose():
+            n = sum(len(mg) for role in _ROLES if self._mode_changed(role)
+                    for _st, mg in self._decided_sheets(role).values())
+            return (f"다음 저장 시 병합된 셀 {n:,}개에도 적용됩니다.  | " if n else "") + summary
+        self._show_composed(compose)
 
     def _put(self, role: str, cell, src: str):
         """결정 하나를 건다. 마지막 저장에 이미 들어간 것과 같으면 준비가 아니라 병합됨으로 되돌린다."""
@@ -450,25 +500,27 @@ class Diff3View(QWidget, ChangeNav):
         root.setSpacing(6)
 
         # ── 툴바 1행 — 2파일 화면(DiffView)과 같은 버튼·같은 순서·같은 자리 ──
-        # 변경점만 보기 · 새로고침 · 이전/다음 변경 · 찾기 · (범례). 저장도 2파일처럼 패널 경로칸 옆
+        # 변경점만 보기 · 수식 포함 · 새로고침 · 이전/다음 변경 · 찾기 · (범례). 저장도 2파일처럼 패널 경로칸 옆
         # 아이콘이다(아래). 두 화면을 오가도 손이 같은 자리로 가게 한다.
         bar = QHBoxLayout()
         self.diff_only_btn = self._button("변경점만 보기", DIFF_ONLY_TIP,
                                           checkable=True)
         self.diff_only_btn.toggled.connect(self._on_diff_only_toggled)
+        self.formula_btn = self._button("수식 포함", FORMULA_TIP3, checkable=True)
+        self.formula_btn.toggled.connect(self._on_formula_toggled)
         self.refresh_btn = self._button("새로고침", "파일을 다시 불러와 비교합니다 (F5)",
                                         self._run_refresh)
         self.prev_diff_btn = self._button("◀ 이전 변경", "이전 변경 셀로 이동 (Alt+↑)\n이전 미해결 충돌로 이동 (Alt+Shift+↑)",
                                           lambda: self._goto(-1, False))
         self.next_diff_btn = self._button("다음 변경 ▶", "다음 변경 셀로 이동 (Alt+↓)\n다음 미해결 충돌로 이동 (Alt+Shift+↓)",
                                           lambda: self._goto(+1, False))
-        for w in (self.diff_only_btn, self.refresh_btn, self.prev_diff_btn, self.next_diff_btn):
+        for w in (self.diff_only_btn, self.formula_btn, self.refresh_btn, self.prev_diff_btn, self.next_diff_btn):
             bar.addWidget(w)
         bar.addSpacing(16)
         bar.addLayout(build_find_box(
             self, "찾을 내용 (Ctrl+F)", self._goto_find,
             "셀 값 검색 (다음: Enter, 이전: Shift+Enter)",
-            with_word=True))
+            with_word=True), 1)
         bar.addStretch()
         add_legend(bar, [(lbl, DIFF_COLORS[key]) for lbl, key in (
             ("변경", "modified"), ("같게 바뀜", "both"), ("충돌", "conflict"), ("값 외 차이", "noted"),
@@ -788,6 +840,8 @@ class Diff3View(QWidget, ChangeNav):
         for role in _ROLES:
             self._saved[role] = {}
             self._lost[role] = set()
+        self._saved_mode.clear()
+        self._formula_only.clear()
         self._result_synced = False
         self._formulas.clear()
         self._forget_waiting_save()
@@ -1252,6 +1306,7 @@ class Diff3View(QWidget, ChangeNav):
     def _start_diff(self, mode: str):
         self._computing = True
         self._drop_value_notes()
+        self._formula_only.pop(self._current_sheet, None)
         self._read_message("비교하는 중...")
         self.status.begin_busy(owner=self._read_owner)
         self._diff_token += 1
@@ -1881,6 +1936,12 @@ class Diff3View(QWidget, ChangeNav):
     def _notes_files(self) -> tuple:
         return self._read_paths(), self._read_stats
 
+    def _on_value_notes(self, found):
+        super()._on_value_notes(found)
+        if found is not None:
+            # 시트를 떠나면 결과가 없어질 수 있어 수를 적어 둔다 — P4V 저장 질문이 쓴다(_left_out_report)
+            self._formula_only[self._current_sheet] = value_notes.count(found.cells)[0]
+
     def _nav_data(self) -> tuple:
         return (self._matrix, self._row_masks, self._conf_masks, self._row_meta, self._col_meta3,
                 self._raw)
@@ -2006,9 +2067,12 @@ class Diff3View(QWidget, ChangeNav):
         other = SRC_RIGHT if src == SRC_LEFT else SRC_LEFT
         sname, tname, oname = p.name(src), p.name(), p.name(other)
         t_wa = tname + ("와" if target == ROLE_BASE else "과")
-        changed = {k for k in self._selected_cells() if self._matrix[k[0]][k[1]][0] != S3_SAME}
+        picked = self._selected_cells()
+        changed = {k for k in picked if self._matrix[k[0]][k[1]][0] != S3_SAME}
+        only = [k for k, note in self._shown_notes.items()
+                if note.kind == value_notes.FORMULA and k in picked] if self._formulas_on() else ()
         if not changed:
-            QMessageBox.information(self, "알림", "선택한 셀 중 변경된 셀이 없습니다.")
+            QMessageBox.information(self, "알림", _FORMULA_ONLY if only else "선택한 셀 중 변경된 셀이 없습니다.")
             return
         # 걸 칸 · 풀 칸 · 거절할 행을 먼저 모두 정한 뒤 한 번에 적용한다 — 아래의 안내 숫자도 이 계획에서 센다.
         plan = plan_stage(p, src, changed, lambda k: self._crossed(k, target, source),
@@ -2068,6 +2132,8 @@ class Diff3View(QWidget, ChangeNav):
             note += f"  | 추가된 행의 충돌 {len(plan.open)}개는 별도로 선택해야 함"
         if plan.noop:
             note += f"  | 값이 같은 셀 {len(plan.noop)}개 제외됨"
+        if only:
+            note += f"  | 값이 같고 수식만 다른 셀 {len(only)}개 제외됨"
         if plan.bad:
             note += f"  | 열 구성이 다른 셀 {len(plan.bad)}개 제외됨"
         summary = self._summary()
@@ -2089,18 +2155,24 @@ class Diff3View(QWidget, ChangeNav):
         return f"행 {len(rows)}개({', '.join(names)}{more})"
 
     def _effects_note(self, role: str, cells: dict) -> str:
-        """이 결정들이 받는 파일에서 덮는 것 — 수식이 값으로 · 값이 빈칸으로 · 시트 끝에 붙는 새 행.
+        """이 결정들이 받는 파일에서 덮는 것 — 수식이 값으로 · 값이 빈칸으로 · 시트 끝에 붙는 새 행 — 과 수식째 들어갈 칸 수.
         수식 좌표를 아직 읽지 못했으면 수식 수는 뺀다(읽히면 _on_formulas_read 가 안내를 고쳐 쓴다). 배열 수식은
         첫 칸을 앞서 준비했는지에 따라 결과가 달라 이 시트의 결정 전체로 센다."""
         p = self._persp(role)
         flags = self._formulas.get(self._current_sheet) or {}
         perm = TARGET_PERM[role]
-        text = _dot(effects_text(merge_effects(p.matrix, p.row_meta, p.col_meta, cells, layout3(),
-                                               flags.get(role), {SRC_LEFT: flags.get(perm[0]),
-                                                                 SRC_RIGHT: flags.get(perm[2])})),
+        sources = {SRC_LEFT: flags.get(perm[0]), SRC_RIGHT: flags.get(perm[2])}
+        on = self._current_sheet in (self._formula_sheets() or ())
+        decided = {**p.merged, **p.staged}
+        arrays, *theirs = (array_ranges(self._read_path_of(x), self._current_sheet, scan=False) for x in (role, perm[0], perm[2]))
+        if on:
+            arrays = unlike_arrays(p.row_meta, p.col_meta, decided, layout3(), arrays, dict(zip((SRC_LEFT, SRC_RIGHT), theirs)))
+        text = _dot(formulas_text(formula_cells(p.matrix, p.row_meta, p.col_meta, cells, layout3(), sources)
+                                  if on else 0),
+                    effects_text(merge_effects(p.matrix, p.row_meta, p.col_meta, cells, layout3(),
+                                               flags.get(role), sources, on)),
                     array_text(array_effects(
-                        p.matrix, p.row_meta, p.col_meta, {**p.merged, **p.staged}, layout3(),
-                        array_ranges(self._read_path_of(role), self._current_sheet, scan=False))),
+                        p.matrix, p.row_meta, p.col_meta, decided, layout3(), arrays)),
                     tail_rows_text(misplaced_new_rows(p.row_meta, cells, layout3())))
         return f"  | {text}" if text else ""
 
@@ -2125,17 +2197,17 @@ class Diff3View(QWidget, ChangeNav):
 
     def _formula_count(self, role: str):
         """role 파일에 저장하면 값으로 바뀌는 수식 수(모든 시트, 저장 완료 창과 같은 수). 수식 위치를 읽지 못한
-        시트가 있으면 뒤에서 읽기 시작하고 None."""
+        시트가 있으면 뒤에서 읽기 시작하고 None. 수식째 들어가는 칸은 세지 않는다."""
         sheets = [s for s in self._sheets_to_write(role) if s[4]]
         for name, *_rest in sheets:
             self._load_formulas(name)
         if any(self._formulas.get(s[0]) is None for s in sheets):
             return None
-        perm, n = TARGET_PERM[role], 0
+        perm, n, moving = TARGET_PERM[role], 0, self._formula_sheets() or ()
         for name, matrix, row_meta, col_meta, decisions in sheets:
             flags = self._formulas[name]
             n += merge_effects(matrix, row_meta, col_meta, decisions, layout3(), flags[role],
-                               {SRC_LEFT: flags[perm[0]], SRC_RIGHT: flags[perm[2]]}).formulas
+                               {SRC_LEFT: flags[perm[0]], SRC_RIGHT: flags[perm[2]]}, name in moving).formulas
         return n
 
     def _maybe_load_formulas(self):
@@ -2280,6 +2352,16 @@ class Diff3View(QWidget, ChangeNav):
                 lines.append(f"[{name}] 시트 끝에 추가: 행 {misplaced}개(화면 위치와 다름)")
             if moved:
                 lines.append(f"[{name}] 반영되지 않는 행 순서 변경: {moved}개")
+        for name in self._sheet_names if self._formulas_on() else ():
+            n = self._formula_only.get(name)
+            if n:
+                lines.append(f"[{name}] 값은 같고 수식만 다른 셀: {n}개")
+            elif n is None and value_notes.FORMULA in self._sheet_notes.get(name, ()):
+                lines.append(f"[{name}] 값은 같고 수식이 다른 시트")
+            elif n is None and name in self._visited and name in (self._changed_sheets or ()):
+                lines.append(f"[{name}] 값은 같고 수식만 다른 셀: 확인하지 않음")      # 확인이 끝나기 전에 떠났다
+        if self._formulas_on() and self._sheet_notes_worker is not None:
+            lines.append("열지 않은 시트의 값은 같고 수식만 다른 셀: 확인하는 중")
         return lines
 
     def _sheet_structure_changes(self) -> list:
@@ -2309,9 +2391,10 @@ class Diff3View(QWidget, ChangeNav):
         if role is None:
             dirty = [x for x in _ROLES if self._savable(x)]
             if len(dirty) > 1:
+                what = "저장할 내용이" if any(map(self._mode_changed, dirty)) else "병합 준비가"
                 self.status.showMessage(
                     "·".join(_ROLE_NAME[x] for x in dirty)
-                    + " 파일에 병합 준비가 있습니다. 저장할 파일의 [저장]을 클릭하세요.")
+                    + f" 파일에 {what} 있습니다. 저장할 파일의 [저장]을 클릭하세요.")
                 return
             role = dirty[0] if dirty else ROLE_BASE
         if not self._savable(role):
@@ -2365,9 +2448,12 @@ class Diff3View(QWidget, ChangeNav):
         reads = dict(zip(_ROLES, self._read_paths()))
         perm = TARGET_PERM[role]
         sources = {SRC_LEFT: reads[perm[0]], SRC_RIGHT: reads[perm[2]]}
-        # 결과가 없는 수식은 빈 셀로 저장된다 — 쓰기 전에 묻는다(2파일과 같다). 이미 저장한 병합은 다시 묻지 않는다
-        uncached = [] if allow_ref_breaks else save_guard.uncached_sources(
-            self._sheets_to_write(role, staged_only=True), layout3(), sources)
+        # 결과가 없는 수식은 빈 셀로 저장된다 — 쓰기 전에 묻는다(2파일과 같다). 이미 저장한 병합은 다시 묻지 않는다.
+        # '수식 포함' 이면 수식째 들어가므로 옮기지 못한 것만 워커가 묻는다(SaveRisks.blank). 그렇게 저장한 뒤 끄면
+        # 병합한 칸의 수식도 이번에 빈 셀이 된다.
+        formulas = self._formula_sheets()
+        uncached = [] if allow_ref_breaks or formulas is not None else save_guard.uncached_sources(
+            self._sheets_to_write(role, staged_only=not self._mode_changed(role)), layout3(), sources)
         note = ""
         if left_out or uncached:
             # 어차피 묻는 창에 값으로 바뀌는 수식 수를 함께 적는다. 위치를 아직 읽는 중이면 읽힌 뒤 이어서 저장한다.
@@ -2396,7 +2482,10 @@ class Diff3View(QWidget, ChangeNav):
         self.status.showMessage("저장 중...", owner=self._save_owner)
         self.status.begin_busy(owner=self._save_owner)
         w = Merge3Worker(template, out, self._sheets_to_write(role), sources,
-                         allow_ref_breaks=allow_ref_breaks,
+                         allow_ref_breaks=allow_ref_breaks, with_formulas=formulas,
+                         # 앞서 확인하고 저장한 칸은 빈 셀이 되는지 다시 묻지 않는다(모두 새로 쓰므로 워커는 구분하지 못한다)
+                         settled=None if self._mode_changed(role) else
+                         {name: mg for name, (_st, mg) in self._decided_sheets(role).items()},
                          # 비교할 때의 상태 — 질문 창이 떠 있거나 쓰는 동안 바뀌면 워커가 멈춘다
                          expect={out: self._out_stats.get(role)})
         w.ref_breaks.connect(self._on_ref_breaks)
@@ -2434,7 +2523,8 @@ class Diff3View(QWidget, ChangeNav):
     def _on_saved(self, count: int, out: str, session=None, role: str = ROLE_BASE):
         counts = getattr(self._merge_worker, "counts", None)
         made = _counts_text(counts)
-        note = "".join(f"\n{t}" for t in (made, _side_effects_text(counts)) if t)
+        note = "".join(f"\n{t}" for t in (made, _side_effects_text(counts), formula_result_text(
+            getattr(self._merge_worker, "formulas", None))) if t)
         if note:
             note = "\n" + note
         note += save_guard.unmoved_note(self._merge_worker) + save_guard.recalc_note(self._merge_worker)
@@ -2466,6 +2556,8 @@ class Diff3View(QWidget, ChangeNav):
         self._saved[role] = {name: dict(m) for name, (_st, m) in self._decided_sheets(role).items()
                              if m}
         self._lost[role] = set()
+        # 지금 버튼이 아니라 그 저장이 쓴 상태다
+        self._saved_mode[role] = getattr(self._merge_worker, "with_formulas", None) is not None
         if role == ROLE_BASE:
             self._result_synced = True
         # 워커가 파일을 바꾼 직후에 뜬 상태 — 그 뒤에 외부에서 바뀐 것까지 앱이 쓴 것으로 보지 않는다
@@ -2497,6 +2589,8 @@ class Diff3View(QWidget, ChangeNav):
                   self.find_edit, self.find_case_btn, self.find_word_btn,
                   self.find_prev_btn, self.find_next_btn):
             b.setEnabled(has)
+        # 저장에 쓰는 상태라 저장 버튼처럼 빈 시트에서도 켠다 — 저장 · 비교 · 저장 질문을 준비하는 동안은 바꿀 수 없다
+        self.formula_btn.setEnabled(enabled and self._compared and self._has_workbooks())
         # 저장 버튼은 그 패널 파일에 저장할 결정이 있을 때만(2파일과 같음). 떠나 둔 시트의 결정도 함께 쓰므로
         # 지금 시트가 비어 있어도 비교만 끝났으면 켠다.
         for role, p in self.panels.items():

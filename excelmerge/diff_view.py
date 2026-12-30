@@ -41,10 +41,11 @@ from .merge_build import expand_whole_rows, opposite_on_one_side_rows, whole_row
 from . import save_guard
 from . import confirm
 from . import merge_notes
+from . import value_notes
 from .constants import STATUS_SAME, DIR_A2B, DIR_B2A, ErrorText
 from .change_nav import ChangeNav
 from .file_replace import file_stat as _file_stat
-from .compare_toolbar import DIFF_ONLY_TIP, build_find_box, add_legend, make_find_matcher
+from .compare_toolbar import DIFF_ONLY_TIP, FORMULA_TIP2, build_find_box, add_legend, make_find_matcher
 from .widgets import (
     ExcelTableView, MinimapScrollBar, SheetTabBar, FreezeController,
 )
@@ -155,6 +156,28 @@ def _released_note(n: int) -> str:
     return f"  | ⚠ 대상을 찾을 수 없는 병합 준비 {n}개 해제됨" if n else ""
 
 
+def _without_same(matrix, undo: list) -> list:
+    """실행 취소 목록(_undo_stack)에서 값이 같은 셀을 뺀 것 — '수식 포함' 을 끈 뒤 되살아나지 않게."""
+    def left(cells):
+        return [x for x in cells if matrix[x[0]][x[1]][0] != STATUS_SAME]
+    out = []
+    for kind, cells, *rest in undo:
+        if kind == "stage":
+            cells, prev = left(cells), [(rc, d) for rc, d in rest[1] if left([rc])]
+            if cells or prev:
+                out.append((kind, cells, rest[0], prev))
+        else:
+            cells = [(rc, d) for rc, d in cells if left([rc])]
+            if cells:
+                out.append((kind, cells))
+    return out
+
+
+def _formula_head(key_row: int, key_col) -> int:
+    """저장 워커에 알릴 머리글 행 — 행 순서로 비교하면 머리글이 따로 없다(compute_diff 도 키 행을 쓰지 않는다)."""
+    return key_row if key_cols(key_col) else -1
+
+
 def _nav_idents(rows: _RowNames, col_meta, pos) -> dict | None:
     """저장한 뒤 이어 갈 자리 — 서 있던 칸의 이름. 그 행이 저장으로 지워지면 바로 앞에 남은 행 다음부터 잇는다."""
     if pos is None:
@@ -196,6 +219,8 @@ def _carry_from_snap(name, snap, keep: int, saved: dict) -> dict:
     def idents(cells):
         return [((names[r], _col_name(cm, c)), cells[r, c]) for r, c in cells if names[r] is not None]
     left = idents(staged)
+    # 값이 같은 셀의 준비는 수식을 병합하려는 것이다('수식 포함') — 값이 달라 준비한 셀과 되살리는 조건이 다르다
+    formulas = idents({(r, c): d for (r, c), d in staged.items() if matrix[r][c][0] == STATUS_SAME})
     return {
         # 다시 비교한 것이 이 파일 · 시트 · 키가 아니면 버린다 — 확인 없이 걸면 다른 시트의 같은 키 칸에 준비가
         # 붙었다(검토 실측). 키는 화면 번호가 아니라 파일의 열로 견준다(files).
@@ -205,7 +230,7 @@ def _carry_from_snap(name, snap, keep: int, saved: dict) -> dict:
         "remembered": snap["remembered"], "keep": keep,
         "excluded": {_col_name(cm, c) for c in snap["excluded"]},
         "merged": {i for i, _d in idents(dict.fromkeys(merged))},
-        "staged": left, "lost": len(staged) - len(left),
+        "staged": left, "formulas": {i for i, _d in formulas}, "lost": len(staged) - len(left),
         "nav": _nav_idents(rows, cm, snap["nav_pos"]),
         "diff_only": snap["diff_only"],
     }
@@ -403,6 +428,17 @@ class DiffView(QWidget, ChangeNav):
         self.diff_only_btn.toggled.connect(self._on_diff_only_toggled)
         toolbar.addWidget(self.diff_only_btn)
 
+        self.formula_btn = QPushButton("수식 포함")
+        self.formula_btn.setFixedHeight(36)
+        self.formula_btn.setFont(ui_font(10))
+        self.formula_btn.setCheckable(True)
+        self.formula_btn.setObjectName("toggle_btn")
+        self.formula_btn.setEnabled(False)
+        self.formula_btn.setToolTip(FORMULA_TIP2)
+        self.formula_btn.setFocusPolicy(Qt.NoFocus)
+        self.formula_btn.toggled.connect(self._on_formula_toggled)
+        toolbar.addWidget(self.formula_btn)
+
         self.refresh_btn = QPushButton("새로고침")
         self.refresh_btn.setFixedHeight(36)
         self.refresh_btn.setFont(ui_font(10))
@@ -436,7 +472,7 @@ class DiffView(QWidget, ChangeNav):
         toolbar.addLayout(build_find_box(
             self, "찾을 내용 (Ctrl+F)", self._goto_find,
             "셀 값 검색 (다음: Enter, 이전: Shift+Enter)",
-            with_word=True))
+            with_word=True), 1)
 
         toolbar.addStretch()
 
@@ -522,6 +558,7 @@ class DiffView(QWidget, ChangeNav):
         for side, panel in self.panels.items():
             panel.table.stage_requested.connect(self._stage_selected)
             panel.table.unstage_requested.connect(self._unstage_selected)
+            panel.table.stage_ignored.connect(self._explain_ignored)
             # 어느 표에서 골랐는지도 넘긴다 — 열을 위치로 견주는 화면에서는 그 파일의 열이라는 뜻이다
             panel.table.key_col_changed.connect(lambda c, s=side: self._on_key_col_changed(c, s))
             panel.table.key_cols_changed.connect(lambda cs, s=side: self._on_key_cols_changed(cs, s))
@@ -622,6 +659,7 @@ class DiffView(QWidget, ChangeNav):
             p.preview([])
         self.diff_only_btn.setChecked(False)
         self.diff_only_btn.setEnabled(False)
+        self.formula_btn.setEnabled(False)
         self.prev_diff_btn.setEnabled(False)
         self.next_diff_btn.setEnabled(False)
         self._set_find_enabled(False)
@@ -2001,6 +2039,122 @@ class DiffView(QWidget, ChangeNav):
         self._diff_only = checked
         self._apply_diff_filter()
 
+    # ── 수식 포함 ─────────────────────────────────────────────────────────────
+
+    def _with_formulas(self) -> bool:
+        """'수식 포함' 이 지금 유효한가 — 켜져 있고 두 파일에서 수식을 읽고 쓸 수 있다. 버튼을 직접 보지 말고 이것만 읽는다.
+        지금 시트를 읽는 동안에도 떠나 둔 시트의 준비를 저장하므로, 지금 시트의 비교 결과가 있는지는 보지 않는다."""
+        return self.formula_btn.isChecked() and self._formula_formats()
+
+    def _formula_formats(self) -> bool:
+        return all(os.path.splitext(p.get_path())[1].lower() in SAVABLE_EXTS for p in self.panels.values())
+
+    def _on_formula_toggled(self, on: bool):
+        if getattr(self, "_save_in_flight", False) or self._saving_now():
+            # 저장은 누른 순간의 상태로 끝까지 간다 — 여기서 준비를 풀면 화면과 파일이 달라진다
+            blocked = self.formula_btn.blockSignals(True)
+            self.formula_btn.setChecked(not on)
+            self.formula_btn.blockSignals(blocked)
+            self._refuse_if_saving()
+            return
+        released = 0 if on else self._release_formula_cells()
+        self._apply_diff_filter()
+
+        def compose():
+            text = "수식 포함: " + ("켜짐" + self._formula_hint() if on else "꺼짐")
+            if released:
+                text += f"  | 수식만 다른 셀의 병합 준비 {released}개 해제됨"
+            return text + (f"  | 병합 준비: 셀 {len(self._staged)}개{self._staged_notes()}" if self._staged else "")
+        self._show_composed(compose)
+
+    def _formula_hint(self) -> str:
+        """켰을 때 새로 할 수 있는 것 — 확인이 늦게 끝나면 고쳐 적는다(_redraw_status)."""
+        if self._notes is None:
+            return "  | 수식 차이를 확인하는 중입니다." if self._notes_worker is not None else ""
+        if self._notes.skipped:
+            return "  | 시트가 커서 값은 같고 수식이 다른 셀은 병합할 수 없습니다."
+        merged = sum(rc in self._merged_cells for rc in self._plain_formulas())
+        return ((f"  | 병합할 수 있는 수식 차이: 셀 {len(self._formula_only):,}개" if self._formula_only else "")
+                + (f"  | 이미 병합한 셀 {merged:,}개의 수식은 새로고침(F5)한 후 병합할 수 있습니다." if merged else ""))
+
+    def _plain_formulas(self) -> list:
+        """값은 같고 수식이 다르며, 적어도 한 파일의 수식을 병합할 수 있는 셀들."""
+        return [rc for rc, n in self._notes.cells.items()
+                if value_notes.plain_formula(n, 0) or value_notes.plain_formula(n, 1)]
+
+    def _takes_formula(self, rc: tuple, direction: str) -> bool:
+        """이 방향으로 가져올 수식이 있나 — 가져올 쪽이 상수면 받는 파일의 수식만 사라진다."""
+        note = self._notes.cells.get(rc) if self._notes is not None else None
+        return note is not None and value_notes.plain_formula(note, int(direction != DIR_A2B))
+
+    def _is_same(self, rc: tuple) -> bool:
+        return self._diff_matrix[rc[0]][rc[1]][0] == STATUS_SAME
+
+    def _sync_value_notes(self):
+        super()._sync_value_notes()
+        on = self._notes is not None and self._with_formulas()
+        self._formula_only = frozenset(self._plain_formulas()) - self._merged_cells if on else frozenset()
+        self._formula_notes = {rc: n for rc, n in self._shown_notes.items() if rc in self._formula_only}
+        for t in self._nav_tables():
+            t.model().set_formula_only(self._formula_only)
+
+    def _note_rows(self) -> set:
+        """수식 차이를 확인하기 전에 되살린 준비(_apply_post_save_carry)도 숨긴 채 저장하지 않는다."""
+        rows = super()._note_rows()
+        if self._with_formulas():
+            rows |= {r for r, c in self._staged if c not in self._excluded_cols and self._is_same((r, c))}
+        return rows
+
+    def _release_formula_cells(self) -> int:
+        """값이 같은 셀의 준비를 모든 시트에서 푼다 → 푼 수. 하나라도 남으면 꺼진 저장이 받는 파일의 수식을 값으로 바꾼다."""
+        cells = {rc for rc in self._staged if self._is_same(rc)}
+        for rc in cells:
+            for held in (self._staged, self.panel_a._staged_display, self.panel_b._staged_display):
+                held.pop(rc, None)
+        self._undo_stack[:] = _without_same(self._diff_matrix, self._undo_stack)
+        self._notify_cells(cells)
+        n = len(cells)
+        for snap in self._sheet_cache.values():
+            gone = [(r, c) for r, c in snap["staged"] if snap["matrix"][r][c][0] == STATUS_SAME]
+            n += len(gone)
+            for held in (snap["staged"], *snap["display"]):
+                for rc in gone:
+                    held.pop(rc, None)
+            snap["undo"] = _without_same(snap["matrix"], snap["undo"])
+        for carry in (*self._sheet_carry.values(), self._post_save_carry):
+            if carry is not None:
+                left = [x for x in carry["staged"] if x[0] not in carry["formulas"]]
+                n += len(carry["staged"]) - len(left)
+                carry["staged"] = left
+        self._set_save_btn_state()
+        return n
+
+    def _formula_refusal(self, cells: set, direction: str) -> str:
+        """고른 셀을 하나도 병합할 수 없는 까닭이 수식에 있으면 그 안내, 아니면 ''."""
+        if not cells or not self._with_formulas():
+            return ""
+        if self._notes is None:
+            return ("수식 차이를 확인하고 있습니다. 완료된 후 다시 시도하세요." if self._notes_worker is not None
+                    else "수식 차이를 확인하지 못했습니다. 새로고침(F5)하세요.")
+        if self._notes.skipped:
+            return "시트가 커서 값은 같고 수식이 다른 셀은 병합할 수 없습니다."
+        if cells & self._formula_only:
+            return f"{'A' if direction == DIR_A2B else 'B'} 파일의 셀에 병합할 수 있는 수식이 없습니다."
+        noted = [rc for rc in cells if getattr(self._notes.cells.get(rc), "kind", "") == value_notes.FORMULA]
+        if any(rc in self._merged_cells for rc in noted):
+            return "이미 병합한 셀입니다. 수식을 병합하려면 새로고침(F5)하세요."
+        return "값이 같은 셀의 배열 수식과 데이터 표는 병합할 수 없습니다." if noted else ""
+
+    def _explain_ignored(self, direction: str):
+        """병합할 것이 없는 셀에서 Alt+← · Alt+→ 를 눌렀다 — 수식 때문이면 까닭을 알린다."""
+        if self._diff_matrix and self._shown_token == self._diff_token:
+            cells = self.panel_a.table.get_selected_cells() | self.panel_b.table.get_selected_cells()
+            text = self._formula_refusal(cells - self._staged.keys(), direction)
+            if text:
+                self.status.showMessage(text)
+
+    # ── 변경 행 숨기기 ────────────────────────────────────────────────────────
+
     def _apply_diff_filter(self):
         # 숨김 행이 바뀌면 찾기 결과 목록도 달라진다 — 캐시를 버린다.
         self._invalidate_find_cache()
@@ -2379,10 +2533,11 @@ class DiffView(QWidget, ChangeNav):
         names = list_sheet_names(path) if path else []
         return side if names and sheet not in names else ""
 
-    def _notes_of(self, jobs) -> str:
+    def _notes_of(self, jobs, with_formulas: bool = False) -> str:
         """이대로 저장하면 덮이는 수식·빈칸, 시트 끝에 붙는 새 행 — jobs = [(매트릭스, 행 메타, 열 메타,
         준비, 수식 플래그, 시트)]. 방향마다 받는 파일이 달라 따로 세어 합친다. 플래그를 아직 못 읽은 파일의
-        수식은 세지 않는다(0 이라고 말하지도 않는다). 배열 수식의 범위는 비교할 때 읽어 둔 것을 쓴다."""
+        수식은 세지 않는다(0 이라고 말하지도 않는다). 배열 수식의 범위는 비교할 때 읽어 둔 것을 쓴다.
+        with_formulas = '수식 포함' 저장 — 수식째 들어가는 칸은 덮이는 것으로 세지 않는다."""
         formulas, blanks, errors, tail = None, 0, 0, 0
         lost, heads, rest = (), 0, 0
         for matrix, row_meta, col_meta, staged, flags, sheet in jobs:
@@ -2390,16 +2545,21 @@ class DiffView(QWidget, ChangeNav):
             for side, direction in (("a", DIR_B2A), ("b", DIR_A2B)):
                 if direction not in dirs:
                     continue
-                layout = merge_notes.layout2(direction)
-                eff = merge_notes.merge_effects(matrix, row_meta, col_meta, staged, layout, flags[side],
-                                                {direction: flags["b" if side == "a" else "a"]})
+                layout, other = merge_notes.layout2(direction), "b" if side == "a" else "a"
+                # 가져올 칸이 수식인지 모르면 덮이는 수식도 셀 수 없다
+                known = not with_formulas or flags[other] is not None
+                eff = merge_notes.merge_effects(matrix, row_meta, col_meta, staged, layout,
+                                                flags[side] if known else None, {direction: flags[other]},
+                                                with_formulas)
                 if eff.formulas is not None:
                     formulas = (formulas or 0) + eff.formulas
                 blanks += eff.blanks
                 errors += eff.errors
                 tail += merge_notes.misplaced_new_rows(row_meta, staged, layout)
-                arr = merge_notes.array_effects(matrix, row_meta, col_meta, staged, layout, array_ranges(
-                    self.panels[side].get_path(), sheet, scan=False))
+                arrays, theirs = (array_ranges(self.panels[s].get_path(), sheet, scan=False) for s in (side, other))
+                if with_formulas:
+                    arrays = merge_notes.unlike_arrays(row_meta, col_meta, staged, layout, arrays, {direction: theirs})
+                arr = merge_notes.array_effects(matrix, row_meta, col_meta, staged, layout, arrays)
                 lost, heads, rest = lost + arr.lost, heads + arr.heads, rest + arr.rest
         return " · ".join(t for t in (
             merge_notes.effects_text(merge_notes.Effects(formulas, blanks, errors)),
@@ -2408,11 +2568,18 @@ class DiffView(QWidget, ChangeNav):
 
     def _show_staged(self, head: str, tail: str = ""):
         """준비 칸 수를 말하는 상태바 문구 — 지금 준비 전체가 덮는 것을 함께 적는다."""
-        def compose():
-            notes = self._notes_of([(self._diff_matrix, self._diff_row_meta, self._diff_col_meta,
-                                     self._staged, self._formula_flags, self._current_sheet)])
-            return head + (f"  | ⚠ {notes}" if notes else "") + tail
-        self._show_composed(compose)
+        self._show_composed(lambda: head + self._staged_notes() + tail)
+
+    def _staged_notes(self) -> str:
+        """지금 시트의 준비를 저장하면 — 수식째 들어가는 수(예상)와 덮이는 것."""
+        flags, on = self._formula_flags, self._with_formulas()
+        notes = self._notes_of([(self._diff_matrix, self._diff_row_meta, self._diff_col_meta, self._staged,
+                                 flags, self._current_sheet)], on)
+        counts = [merge_notes.formula_cells(
+            self._diff_matrix, self._diff_row_meta, self._diff_col_meta, self._staged, merge_notes.layout2(d),
+            {d: flags["a" if d == DIR_A2B else "b"]}) for d in set(self._staged.values())] if on else []
+        formulas = "" if None in counts else merge_notes.formulas_text(sum(counts))
+        return (f"  | {formulas}" if formulas else "") + (f"  | ⚠ {notes}" if notes else "")
 
     def _refuse_if_saving(self) -> bool:
         """저장이 도는 동안엔 준비를 바꾸지 않는다 — 저장은 시작할 때의 준비로 쓰는데, 그 사이 Ctrl+Z 가
@@ -2442,9 +2609,12 @@ class DiffView(QWidget, ChangeNav):
         # E 열 셀 하나를 준비했는데 B~D 까지 함께 준비되는 문제가 있었다(신규 행은 전 열이
         # added 라 status 필터로도 안 걸러진다). 행/열 전체를 준비하려면 헤더로 전체를
         # 선택하면 된다 — 그때는 키 열/행이 '실제 선택'에 들어오므로 그대로 포함된다.
-        cells = staging.stageable_cells(self._diff_matrix, cells)
+        picked = cells
+        cells = staging.stageable_cells(self._diff_matrix, picked, {
+            rc for rc in picked & self._formula_only if self._takes_formula(rc, direction)})
         if not cells:
-            QMessageBox.information(self, "알림", "선택한 셀 중 변경된 셀이 없습니다.")
+            QMessageBox.information(self, "알림", self._formula_refusal(picked, direction)
+                                    or "선택한 셀 중 변경된 셀이 없습니다.")
             return
         missing = self._target_lacks_sheet(direction)
         if missing:
@@ -2707,8 +2877,11 @@ class DiffView(QWidget, ChangeNav):
             save_guard.warn_changed_outside(self, src_file, source=True)
             return
 
-        # 결과가 없는 수식은 빈 셀로 저장된다 — 쓰기 전에 묻는다(#REF! 를 묻고 다시 온 저장은 이미 물었다)
-        if not allow_ref_breaks and not save_guard.confirm_uncached(self, save_guard.uncached_sources(
+        # '수식 포함' 은 저장을 누른 지금의 상태로 끝까지 간다(저장하는 동안 버튼은 꺼진다)
+        with_formulas = self._with_formulas()
+        # 결과가 없는 수식은 빈 셀로 저장된다 — 쓰기 전에 묻는다(#REF! 를 묻고 다시 온 저장은 이미 물었다).
+        # '수식 포함' 이면 수식째 들어갈 수 있다 — 옮겨 보아야 알므로 워커가 SaveRisks 로 묻는다
+        if not allow_ref_breaks and not with_formulas and not save_guard.confirm_uncached(self, save_guard.uncached_sources(
                 [(self._current_sheet, self._diff_matrix, self._diff_row_meta, self._diff_col_meta,
                   staged_for_side)]
                 + [(name, snap["matrix"], snap["row_meta"], snap["col_meta"], st) for name, snap, st in jobs],
@@ -2739,8 +2912,8 @@ class DiffView(QWidget, ChangeNav):
         self._saving_keys = self._key_renames(jobs, staged_for_side, i_side)
         self._saving_ctx = self._carry_ctx()
         self._saving_gen = getattr(self, "_compare_gen", 0)
-        # 저장 완료 창에 적을 숫자 — 끝난 뒤에는 화면 값이 이미 바뀌어 셀 수 없다
-        self._saving_notes = self._notes_of(
+        # 저장 완료 창에 적을 숫자 — 끝난 뒤에는 화면 값이 이미 바뀌어 셀 수 없다. '수식 포함' 저장은 워커가 센다
+        self._saving_notes = "" if with_formulas else self._notes_of(
             [(self._diff_matrix, self._diff_row_meta, self._diff_col_meta, staged_for_side,
               self._formula_flags, self._current_sheet)]
             + [(snap["matrix"], snap["row_meta"], snap["col_meta"], st, snap["flags"], name)
@@ -2765,6 +2938,9 @@ class DiffView(QWidget, ChangeNav):
             allow_ref_breaks=allow_ref_breaks,
             # 위에서 비교 때와 같다고 확인한 상태 — 질문 창이 떠 있거나 쓰는 동안 바뀌면 워커가 멈춘다
             expect={p: st for p, st in ((src_file, src_stat), (path, now_stat)) if p},
+            with_formulas={self._current_sheet: _formula_head(self._key_row, self._key_cols),
+                           **{name: _formula_head(*snap["key"][:2]) for name, snap, _st in jobs}}
+            if with_formulas else None,
         )
         self._save_in_flight = True
         self._staged_merge_worker.ref_breaks.connect(self._on_ref_breaks)
@@ -2856,8 +3032,12 @@ class DiffView(QWidget, ChangeNav):
 
     @pyqtSlot(int)
     def _on_staged_saved(self, count: int):
-        notes, self._saving_notes = self._saving_notes, ""
-        done_msg = (f"셀 {count}개를 저장했습니다." + (f"\n{notes}" if notes else "")
+        notes = self._saving_notes or getattr(self._staged_merge_worker, "notes", "")
+        self._saving_notes = ""
+        formulas = getattr(self._staged_merge_worker, "formulas", None)
+        result = merge_notes.formula_result_text(formulas)
+        done_msg = ((f"셀 {count}개를 저장했습니다." if count or not result else "저장된 셀이 없습니다.")
+                    + (f"\n{result}" if result else "") + (f"\n{notes}" if notes else "")
                     + save_guard.unmoved_note(self._staged_merge_worker)
                     + save_guard.recalc_note(self._staged_merge_worker))
         self._save_in_flight = False
@@ -2906,6 +3086,11 @@ class DiffView(QWidget, ChangeNav):
         self._saving_staged = None
         if saved_staged is None:     # 저장 경로를 거치지 않고 부른 경우(테스트) — 지금 준비
             saved_staged = {k: v for k, v in self._staged.items() if v == relevant_direction}
+        # 수식을 옮길 수 없어 파일을 그대로 둔 셀 — 병합하지 않았고, 준비를 남기면 저장할 때마다 되풀이된다
+        skipped = formulas.skipped_cells.get(self._current_sheet, set()) if formulas else set()
+        for k in skipped:
+            for held in (saved_staged, self._staged, self.panel_a._staged_display, self.panel_b._staged_display):
+                held.pop(k, None)
         staged_cells = set(saved_staged.keys())
 
         # staged 방향대로 diff_matrix 확정 반영
@@ -2929,7 +3114,7 @@ class DiffView(QWidget, ChangeNav):
 
         self._drop_value_notes()     # 바뀐 파일로 다시 확인한다 — 그사이 옛 표시로 행을 보이지 않는다
         # 저장으로 status가 modified→same이 되어 행 가시성·미니맵이 바뀔 수 있어 refilter 필요.
-        self._notify_cells(staged_cells, refilter=True)
+        self._notify_cells(staged_cells | skipped, refilter=True)
         self._silent_clear_selection()
         self._set_buttons_enabled(True)
         self.status.showMessage(f"저장 완료: 셀 {count}개{sheets_note}")
@@ -3000,8 +3185,12 @@ class DiffView(QWidget, ChangeNav):
             snap["stats"] = tuple(stats)
         names = []
         self._saved_stat = path, now             # 지금 시트를 다시 읽을 때도 쓴다(_reload_after_save)
+        formulas = getattr(self._staged_merge_worker, "formulas", None)
         for name, snap, cells in jobs:
             names.append(name)
+            for rc in formulas.skipped_cells.get(name, ()) if formulas else ():
+                cells.pop(rc, None)              # 쓰지 않은 셀 — 지금 시트와 같다(_on_staged_saved)
+                snap["staged"].pop(rc, None)
             self._sheet_counts.pop(name, None)       # 저장으로 바뀌었다 — 다시 열 때 센다
             if self._sheet_cache.get(name) is snap:
                 del self._sheet_cache[name]
@@ -3093,9 +3282,10 @@ class DiffView(QWidget, ChangeNav):
         for p in (self.panel_a, self.panel_b):
             p._staged_display.clear()
         lost = carry["lost"]
+        formulas = carry.get("formulas", ())
         for ident, d in carry["staged"]:
             rc = where(ident)
-            if rc is None or self._diff_matrix[rc[0]][rc[1]][0] == STATUS_SAME:
+            if rc is None or (self._is_same(rc) and ident not in formulas):
                 lost += 1
                 continue
             self._staged[rc] = d
@@ -3403,6 +3593,7 @@ class DiffView(QWidget, ChangeNav):
     def _set_buttons_enabled(self, enabled: bool):
         has_diff = enabled and bool(self._diff_matrix)
         self.diff_only_btn.setEnabled(has_diff)
+        self.formula_btn.setEnabled(has_diff and self._formula_formats())
         self.prev_diff_btn.setEnabled(has_diff)
         self.next_diff_btn.setEnabled(has_diff)
         # 저장하는 동안 한 칸을 비우면 저장이 끝날 때 파일 하나만 보고 있다 — 그 표에서도 찾는다

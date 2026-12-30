@@ -75,6 +75,11 @@ def ref_breaks_text(breaks) -> str:
         parts.append(f"배열 수식의 결과 셀 {len(lost):,}개는 Excel에서 다시 계산되어 병합한 값이 유지되지 않습니다.\n"
                      f"예: {_examples(lost)}\n"
                      "저장한 후 Excel에서 계산 결과를 확인하세요.")
+    blank = getattr(breaks, "blank", ())
+    if blank:
+        parts.append(f"가져올 수식 {len(blank):,}개는 수식으로 저장할 수 없고 계산 결과도 저장되어 있지 않아 빈 셀이 됩니다.\n"
+                     f"예: {_examples(blank)}\n"
+                     "값을 가져올 파일을 Excel에서 열어 저장한 후 다시 비교하면 계산 결과를 병합할 수 있습니다.")
     if getattr(breaks, "rest", 0):
         parts.append(f"배열 수식 {breaks.heads:,}개는 첫 셀이 값으로 대체되어 "
                      f"나머지 셀 {breaks.rest:,}개도 더 이상 계산되지 않습니다.")
@@ -88,7 +93,8 @@ def formulas_text(n: int) -> str:
 
 
 def ask_ref_breaks(parent, breaks) -> bool:
-    title = "저장 전 확인" if getattr(breaks, "unmoved", ()) or getattr(breaks, "lost", ()) else "수식 참조 오류"
+    other = any(getattr(breaks, name, ()) for name in ("unmoved", "lost", "blank"))
+    title = "저장 전 확인" if other else "수식 참조 오류"
     ans = QMessageBox.question(parent, title, ref_breaks_text(breaks),
                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
     return ans == QMessageBox.Yes
@@ -167,7 +173,8 @@ def _declined(breaks) -> str:
     return "저장이 취소되었습니다. " + (
         "수식 참조 오류가 발생하는 행 삭제가 포함되어 있습니다." if breaks else
         "행 삭제에 맞춰 조정되지 않는 범위가 있습니다." if getattr(breaks, "unmoved", ()) else
-        "배열 수식의 결과 셀이 포함되어 있습니다.")
+        "배열 수식의 결과 셀이 포함되어 있습니다." if getattr(breaks, "lost", ()) else
+        "계산 결과가 없는 수식이 포함되어 있습니다.")
 
 
 def on_two_way_ref_breaks(view, side, worker, breaks):

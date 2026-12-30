@@ -649,7 +649,10 @@ def _drive3(win, a_src, b_src, workdir, dialogs, ok, timeout):
 
 
 def _drive_value_notes(win, workdir, ok, timeout):
-    """값은 같고 수식만 다른 두 파일 — 뒤에서 확인한 값 외 차이가 상태바 · 필터 · 셀 색 · 이동에 나와야 한다."""
+    """값은 같고 수식만 다른 두 파일 — 뒤에서 확인한 값 외 차이가 상태바 · 필터 · 셀 색 · 이동에 나와야 하고,
+    '수식 포함' 을 켜면 병합되어야 한다."""
+    import zipfile
+
     from PyQt5.QtCore import Qt
 
     from excelmerge.theme import DIFF_COLORS
@@ -668,6 +671,14 @@ def _drive_value_notes(win, workdir, ok, timeout):
        and "B: =B5*(1+1)" in str(model.data(model.index(4, 2), Qt.ToolTipRole)))
     _press(view.panel_a.table, Qt.Key_Down, Qt.AltModifier)
     ok("값 외 차이: 이동", view.status.currentMessage().startswith("값 외 차이 1/2: 수식"), view.status.currentMessage())
+    # 이동한 셀(5행)의 수식을 B 에 병합한다 — 값만 저장하면 B 의 수식이 사라진다
+    view.formula_btn.click()
+    _press(view.panel_a.table, Qt.Key_Right, Qt.AltModifier)
+    _press(view.panel_a.table, Qt.Key_S, Qt.ControlModifier)
+    saved = _wait(lambda: (4, 2) in view._merged_cells and "다시 비교함" in view.status.currentMessage(), timeout)
+    with zipfile.ZipFile(b) as z:
+        xml = z.read("xl/worksheets/sheet1.xml").decode("utf-8")
+    ok("수식 포함: 수식째 저장", saved and "<f>B5*2</f>" in xml and "<f>B10*(1+1)</f>" in xml, view.status.currentMessage())
 
 
 # ── 진입점 ──────────────────────────────────────────────────────────────────

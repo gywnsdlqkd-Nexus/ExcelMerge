@@ -14,7 +14,7 @@ from .constants import STATUS_SAME, DIR_A2B
 from .diff_engine import key_cols
 
 
-def stageable_cells(diff_matrix, cells) -> set:
+def stageable_cells(diff_matrix, cells, same_ok=frozenset()) -> set:
     """cells 중 실제로 병합 준비할 수 있는 셀만 남긴다.
 
     탈락 기준: 격자 범위 밖 / 변경 없음(same). 그것뿐이다.
@@ -26,6 +26,8 @@ def stageable_cells(diff_matrix, cells) -> set:
     있는 행을 A→B 로 지울 때 제외 열(en/ja/zh_Hans 등)의 텍스트가 B 에 그대로 남았다.
     (diff_matrix 는 제외와 무관하게 실제 status 를 담고 있다 — compute_diff 는 제외를
     아예 모른다. 그래서 이 필터만 제거하면 실제 차이가 그대로 병합 대상이 된다.)
+
+    same_ok 는 값이 같아도 남길 셀이다('수식 포함' — 수식만 다른 셀).
     """
     if not diff_matrix:
         return set()
@@ -36,7 +38,7 @@ def stageable_cells(diff_matrix, cells) -> set:
         row = diff_matrix[r]
         if not (0 <= c < len(row)):
             continue
-        if row[c][0] == STATUS_SAME:
+        if row[c][0] == STATUS_SAME and (r, c) not in same_ok:
             continue
         out.add((r, c))
     return out

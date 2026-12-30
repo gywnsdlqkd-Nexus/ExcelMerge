@@ -1336,6 +1336,9 @@ def load_formula_flags_any(path: str, sheet_name=None) -> set:
                 return set()
     except Exception:
         return set()
+    head = cell_scan._SHEET_DATA.search(data)
+    if head is not None and head.group(1):          # 이름공간 접두(x:)를 쓰는 파일
+        data = data.replace(b"</" + head.group(1), b"</").replace(b"<" + head.group(1), b"<")
     # 행 경계로 끊어 읽고 <f 가 없는 토막은 건너뛴다. 시트 전체를 한 번에 훑으면 수식이 없는 큰 시트에서 정규식이
     # 0.2초 넘게 실행권을 쥐어 화면이 멈춘다(3파일은 자동 병합을 준비하자마자 뒤 스레드에서 읽는다).
     flags = set()

@@ -122,6 +122,7 @@ class ChangeNav:
         self._notes = None               # 지금 시트의 값 외 차이(value_notes.Found) — None 이면 아직 모른다
         self._notes_worker = None
         self._shown_notes: dict = {}     # 그중 화면에 표시하는 셀 — _sync_value_notes
+        self._formula_notes: dict = {}   # 그중 '수식 포함' 으로 병합할 수 있는 셀(2파일)
         self._note_stops = None          # 그 셀의 정차 목록 캐시
         self._value_note = ""            # 값 외 차이 안내('  | …')
         self._sheet_notes: dict = {}     # 값이 같은 시트 → 다른 점의 이름들(value_notes.check_sheets)
@@ -206,16 +207,22 @@ class ChangeNav:
                 t.scrollTo(t.model().index(r, c), QAbstractItemView.PositionAtCenter)
 
     def _goto_change(self, direction: int):
-        """다음(+1) · 이전(-1) 변경. 변경이 없는 시트에서는 값 외 차이가 있는 셀로 간다."""
+        """다음(+1) · 이전(-1) 변경. 변경이 없는 시트에서는 값 외 차이가 있는 셀로 가고, 병합할 수 있는 수식 차이
+        (_formula_notes)는 변경과 함께 차례로 들른다."""
         stops, notes = self._change_stops(), self._nav_notes()
-        if stops or not notes:
+        if not notes:
             self._goto_stop(stops, direction, "변경 셀", "변경", "변경된 셀이 없습니다.")
             return
+        what, label = ("변경 셀", "변경") if stops else ("값 외 차이", "값 외 차이")
         if self._note_stops is None:
-            self._note_stops = value_notes.note_stops(notes)
+            self._note_stops = sorted({*stops, *value_notes.note_stops(notes)})
         stops = self._note_stops
-        self._goto_stop(stops, direction, "값 외 차이", "값 외 차이", "", lambda i: value_notes.stop_text(
-            notes[stops[i]], i + 1, len(stops), self._FILE_NAMES))
+
+        def text(i):
+            note = notes.get(stops[i])
+            return (value_notes.stop_text(note, i + 1, len(stops), self._FILE_NAMES, label) if note
+                    else f"{label} {i + 1}/{len(stops)}")
+        self._goto_stop(stops, direction, what, label, "", text)
 
     def _goto_stop(self, stops: list, direction: int, what: str, label: str, none_text: str, text=None):
         """text(번호) 를 주면 'label 3/18' 대신 그 문구를 쓴다."""
@@ -307,9 +314,9 @@ class ChangeNav:
         self.sheet_tabs.set_noted_indices(())
 
     def _nav_notes(self) -> dict:
-        """이동과 '변경점만 보기' 가 변경 대신 쓰는 값 외 차이 — 변경이 하나라도 있는 시트에서는 쓰지 않는다."""
+        """이동과 '변경점만 보기' 가 변경처럼 다루는 값 외 차이 — 변경이 하나라도 있는 시트에서는 병합할 수 있는 것만."""
         keep = self._keep_mask()
-        return {} if any(m & keep for m in self._nav_data()[1]) else self._shown_notes
+        return self._formula_notes if any(m & keep for m in self._nav_data()[1]) else self._shown_notes
 
     def _note_rows(self) -> set:
         return {r for r, _c in self._nav_notes()}

@@ -3,6 +3,7 @@ import os
 import shutil
 import threading
 import time
+from collections import namedtuple
 
 from PyQt5.QtCore import QThread, pyqtSignal
 
@@ -14,7 +15,7 @@ from .diff_engine import (
     row_change_masks,
 )
 from .folder_compare import compare_folders, pair_differences, refine_modified
-from . import merge_notes, native_read
+from . import formula_merge, merge_notes, native_read
 from .value_notes import Stopped, taking_turns
 from .file_replace import changed_by, changed_file, copy_over, replace_file, temp_beside
 from .xlsx_writer import (RefBreaksError, SaveRisks, _is_file_locked, _promote_empty_cols_to_delete,
@@ -24,6 +25,9 @@ from .logutil import log
 from .merge_build import build_side_patches, deleted_rows, expand_whole_rows, new_row_blanks
 from .constants import DIR_A2B, DIR_B2A
 
+# 한 시트에 쓸 것(StagedMergeWorker._plan_sheet). slots · formulas 는 '수식 포함' 저장에서만 있다
+_Plan = namedtuple("_Plan", "path sheet patches inserts deletes del_cols style_src n_cells scope slots formulas",
+                   defaults=(None, None))
 _PROGRESS_INTERVAL = 0.1   # 진행률 emit 최소 간격 (초) — 상태바 스팸 방지
 
 
@@ -423,6 +427,9 @@ class StagedMergeWorker(QThread):
 
     expect = {경로: 비교할 때의 (수정 시각, 크기)} — 파일을 바꾸기 직전에 다르면 쓰지 않고 changed_path 에
     그 경로를 두고 error 를 낸다. saved_stats 는 이 저장이 바꾼 직후의 상태다(앱이 쓴 것을 외부 변경으로 보지 않게).
+
+    with_formulas = '수식 포함' 저장이면 {시트 이름: 머리글 행(0부터, 없으면 -1)}. 가져오는 셀이 수식이면 수식도 쓰고
+    (formula_merge), 끝나면 formulas 에 결과(merge_notes.FormulaResult)가 남는다. 아니면 None 이고 값만 쓴다.
     """
     done = pyqtSignal(int)
     error = pyqtSignal(object)
@@ -430,7 +437,7 @@ class StagedMergeWorker(QThread):
 
     def __init__(self, path_a, path_b, diff_matrix, row_meta, staged: dict,
                  sheet_name=None, src_path=None, src_sheet_name=None,
-                 col_meta=None, extra_jobs=None, *, allow_ref_breaks=False, expect=None):
+                 col_meta=None, extra_jobs=None, *, allow_ref_breaks=False, expect=None, with_formulas=None):
         # staged:   {(display_r, c): 'a_to_b'|'b_to_a'}
         # row_meta: [(orig_a_row, orig_b_row), ...]
         # extra_jobs: 같은 파일의 다른 시트들 [(diff_matrix, row_meta, staged, sheet_name, col_meta)] —
@@ -455,6 +462,9 @@ class StagedMergeWorker(QThread):
         self.saved_stats: dict = {}
         self.manual_calc = False     # 수식이 있는 그 통합문서가 수동 계산(calcMode="manual")이다
         self.unmoved: set = set()    # 행 삭제에 맞춰 옮기지 못한 범위(SaveRisks.unmoved)
+        self.with_formulas = with_formulas
+        self.formulas = None         # '수식 포함' 저장의 결과
+        self.notes = ""              # '수식 포함' 저장이 덮는 것(_notes_of)
 
     def run(self):
         try:
@@ -467,6 +477,9 @@ class StagedMergeWorker(QThread):
                 for job in jobs:
                     plans += self._plan_sheet(*job)
                 allow = self.allow_ref_breaks
+                if any(plan.formulas for plan in plans):
+                    self.done.emit(self._write_with_formulas(plans, jobs))
+                    return
                 risks = SaveRisks() if allow else self._array_risks(jobs)
                 if not allow and (len(jobs) > 1 or risks.lost):
                     self._collect_ref_breaks(plans, risks)
@@ -480,8 +493,8 @@ class StagedMergeWorker(QThread):
                     raise
             finally:
                 for plan in plans:       # 쓰지 못한 계획의 집계도 닫는다(finish 는 한 번만 남는다)
-                    if not plan[-1].finished:
-                        log.info(plan[-1].finish())
+                    if not plan.scope.finished:
+                        log.info(plan.scope.finish())
             self.done.emit(total)
         except RefBreaksError as e:
             self.ref_breaks.emit(e.breaks)
@@ -493,8 +506,7 @@ class StagedMergeWorker(QThread):
             self.error.emit(file_errors.save_failure(e, self.path_a or self.path_b, (self.src_path,)))
 
     def _plan_sheet(self, diff_matrix, row_meta, staged, sheet_name, col_meta) -> list:
-        """한 시트의 쓸 것 → [(path, sheet, patches, insert_rows, delete_rows, del_cols,
-        style_src, 준비한 칸 수, scope)] (방향마다 하나, 쓸 것이 없으면 빈 목록)."""
+        """한 시트의 쓸 것 → [_Plan] (방향마다 하나, 쓸 것이 없으면 빈 목록)."""
         plans = []
         # a2b는 B 파일에, b2a는 A 파일에 쓴다. 방향별 패치 구성은 순수 모듈에 위임.
         for direction, path in ((DIR_A2B, self.path_b), (DIR_B2A, self.path_a)):
@@ -507,11 +519,23 @@ class StagedMergeWorker(QThread):
             gone = deleted_rows(direction, diff_matrix, row_meta, cells)
             write = {k for k in cells if k[0] not in gone}
             write |= new_row_blanks(direction, diff_matrix, row_meta, write)
+            # 값은 같고 수식만 다른 칸('수식 포함') — 값을 쓰지 않는다. 수식을 옮길 수 없으면 받는 칸이 그대로 남는다
+            equal = (self._equal_cells(direction, diff_matrix, row_meta, write)
+                     if self.with_formulas is not None else frozenset())
             patches, insert_rows, style_src = build_side_patches(
-                direction, diff_matrix, row_meta, dict.fromkeys(write, direction), col_meta)
+                direction, diff_matrix, row_meta, dict.fromkeys(write - equal, direction), col_meta)
             delete_rows: set[int] = set(gone.values())   # 1-based 행 번호
-            if not ((patches or insert_rows or delete_rows) and path):
+            if not ((patches or insert_rows or delete_rows or equal) and path):
                 continue
+            plan = None
+            if self.with_formulas is not None:
+                a2b = direction == DIR_A2B
+                plan = formula_merge.FormulaPlan(
+                    sheet_name, path, row_meta, col_meta, len(diff_matrix[0]) if diff_matrix else 0, int(a2b),
+                    {None: (int(not a2b), self.src_path, self._src_sheet(sheet_name))},
+                    [(r, c, None, diff_matrix[r][c][2 if a2b else 1] if row_meta[r][int(a2b)] is not None else None,
+                      diff_matrix[r][c][1 if a2b else 2]) for r, c in sorted(write)],
+                    list(insert_rows), self.with_formulas.get(sheet_name, -1), sheet_name in self.with_formulas)
             # 네이티브 집계 단위 = 이 방향의 저장 하나(memo 2.1). 승격 전에 만들어
             # 승격 · 서식 읽기 · 저장 검증에 그대로 넘긴다. 모드는 여기서 한 번 읽힌다.
             scope = native.Scope("two-way " + direction)
@@ -519,32 +543,49 @@ class StagedMergeWorker(QThread):
                 # insert_rows 도 넘긴다 — 새 행이 값을 채우는 열은 '빈 열' 이
                 # 아니다. 안 넘기면 그 열을 지워 놓고 새 행은 값을 갖는 꼴이 돼
                 # 저장 검증이 막는다.
-                patches, delete_rows, del_cols = _promote_empty_cols_to_delete(
-                    patches, delete_rows, path, sheet_name,
-                    insert_rows=list(insert_rows.values()), promote_rows=False,
-                    native_scope=scope)
+                def promote(patches, rows, deletes=delete_rows, scope=scope):
+                    return _promote_empty_cols_to_delete(
+                        patches, deletes, path, sheet_name,
+                        insert_rows=rows, promote_rows=False, native_scope=scope)
+                rows = list(insert_rows.values())
+                patches, delete_rows, del_cols = (
+                    formula_merge.promote(patches, rows, plan, promote) if plan is not None
+                    else promote(patches, rows))
             except BaseException:
                 log.info(scope.finish())
                 raise
             # 삭제 승격으로 사라진 patch 키의 서식 매핑 제거
             style_src = {k: v for k, v in style_src.items() if k in patches}
-            if not (patches or insert_rows or delete_rows or del_cols):
+            if not (patches or insert_rows or delete_rows or del_cols or plan is not None and plan.cells):
                 log.info(scope.finish())
                 continue
-            plans.append((path, sheet_name, patches, list(insert_rows.values()),
-                          delete_rows, del_cols, style_src, len(cells), scope))
+            # 새 행의 결과가 빈 수식은 준비에 없지만 수식으로 쓰므로 함께 센다 — 완료 창의 두 수가 어긋나지 않게
+            n = len(cells) + (sum(c.show not in cells for c in plan.cells) if plan is not None else 0)
+            plans.append(_Plan(path, sheet_name, patches, list(insert_rows.values()),
+                               delete_rows, del_cols, style_src, n, scope,
+                               plan and plan.slots, plan))
         return plans
+
+    @staticmethod
+    def _equal_cells(direction, matrix, row_meta, cells) -> set:
+        """받는 파일에 있는 행의 칸 가운데 두 값이 같은 것."""
+        t = int(direction == DIR_A2B)
+        return {(r, c) for r, c in cells if row_meta[r][t] is not None and matrix[r][c][1] == matrix[r][c][2]}
 
     def _src_sheet(self, sheet_name):
         # 서식 소스 시트 — 다른 시트를 쓸 땐 그 시트(같은 이름)에서 가져온다
         return self.src_sheet_name if sheet_name == self.sheet_name else sheet_name
 
-    def _array_risks(self, jobs) -> SaveRisks:
-        """여러 칸을 채우는 배열 수식의 범위에 쓰는 칸 — 비교할 때 읽어 둔 범위를 쓴다(없으면 여기서 읽는다)."""
+    def _array_risks(self, jobs, plans=()) -> SaveRisks:
+        """여러 칸을 채우는 배열 수식의 범위에 쓰는 칸 — 비교할 때 읽어 둔 범위를 쓴다(없으면 여기서 읽는다).
+        plans = '수식 포함' 저장의 계획 — 두 파일의 배열 수식이 같아 그대로 두는 범위는 세지 않는다."""
+        kept = {(plan.path, plan.sheet): plan.formulas for plan in plans}
         risks = SaveRisks()
         for matrix, row_meta, staged, sheet, col_meta in jobs:
             for direction, path in ((DIR_A2B, self.path_b), (DIR_B2A, self.path_a)):
                 arrays = array_ranges(path, sheet) if path else ()
+                if (path, sheet) in kept:
+                    arrays = kept[path, sheet].kept_arrays(arrays)
                 if arrays:
                     eff = merge_notes.array_effects(matrix, row_meta, col_meta, staged,
                                                     merge_notes.layout2(direction), arrays)
@@ -553,10 +594,29 @@ class StagedMergeWorker(QThread):
                     risks.rest += eff.rest
         return risks
 
+    @staticmethod
+    def _notes_of(jobs, plans, risks) -> str:
+        """'수식 포함' 저장의 완료 창에 적을, 덮이는 것 — 화면은 수식 위치를 아직 읽지 않았을 수 있고 두 파일의 배열
+        수식이 같은지도 모른다."""
+        by_sheet = {plan.sheet: plan for plan in plans}
+        found, tail = [], 0
+        for matrix, row_meta, staged, sheet, col_meta in jobs:
+            if sheet in by_sheet:
+                plan = by_sheet[sheet].formulas
+                direction = DIR_A2B if plan.tgt else DIR_B2A
+                layout = merge_notes.layout2(direction)
+                found.append(merge_notes.merge_effects(matrix, row_meta, col_meta, staged, layout, plan.now,
+                                                       {direction: plan.formulas.get(None, ({},))[0]}, True))
+                tail += merge_notes.misplaced_new_rows(row_meta, staged, layout)
+        return " · ".join(t for t in (
+            merge_notes.effects_text(merge_notes.Effects(*map(sum, zip(*found)))) if found else "",
+            merge_notes.array_text(merge_notes.ArrayEffects(risks.lost, risks.heads, risks.rest)),
+            merge_notes.tail_rows_text(tail)) if t)
+
     def _collect_ref_breaks(self, plans, risks) -> None:
         """행을 지우는 시트를 임시 파일에 미리 써 보고 물을 것을 risks 에 모은다(원본은 읽기만)."""
         import tempfile
-        for path, sheet, patches, inserts, deletes, del_cols, style_src, _n, scope in plans:
+        for path, sheet, patches, inserts, deletes, del_cols, style_src, _n, scope, *_formulas in plans:
             if not deletes and not (inserts and array_ranges(path, sheet)):
                 continue                 # #REF! 는 행 삭제에서, 새 행의 값이 사라지는 것은 배열 수식 자리에서만 생긴다
             with tempfile.TemporaryDirectory(prefix="em_refcheck_") as td:
@@ -566,9 +626,59 @@ class StagedMergeWorker(QThread):
                     self.src_path, self._src_sheet(sheet), style_src,
                     out_path=os.path.join(td, os.path.basename(path)),
                     native_scope=scope, allow_ref_breaks=True, info=info)
-                risks.extend(info.get("ref_breaks") or [])
+                breaks = info.get("ref_breaks") or []
+                for other in plans:          # 같은 저장이 덮거나 지우는 다른 시트의 칸은 묻지 않는다
+                    if other.path == path and other.sheet != sheet:
+                        breaks = formula_merge.open_breaks(breaks, other.sheet, other.patches, other.deletes)
+                risks.extend(breaks)
                 risks.unmoved |= info.get("unmoved") or set()
                 risks.lost += info.get("array_cells") or []
+
+    def _write_with_formulas(self, plans, jobs) -> int:
+        """'수식 포함' 저장 → 준비한 칸 수. 작업 사본에 모든 시트의 값을 쓴 다음 수식을 옮겨 쓰고, 물을 것이 없을 때만
+        원본을 바꾼다 — 옮길 수 없는 수식은 끝까지 써 보아야 안다."""
+        risks, works, total = self._array_risks(jobs, plans), {}, 0
+        self.notes = self._notes_of(jobs, plans, risks)
+        by_path: dict = {}
+        for plan in plans:
+            by_path.setdefault(plan.path, []).append(plan)
+        try:
+            for path, group in by_path.items():
+                if _is_file_locked(path):
+                    raise PermissionError(f"파일을 저장할 수 없습니다.\n{path}")
+                work = works[path] = temp_beside(path, ".em_sheets")
+                shutil.copyfile(path, work)
+                info, breaks = {}, []
+                for plan in group:
+                    if plan.patches or plan.inserts or plan.deletes or plan.del_cols:
+                        self._write_plan(plan, True, base=work, info=info)
+                        deleted = info["moved"][plan.sheet][0]
+                        breaks = formula_merge.open_breaks(breaks, plan.sheet, plan.patches, deleted, plan.slots.keep)
+                        breaks += formula_merge.open_breaks(info.pop("ref_breaks", None) or [], plan.sheet, {}, deleted)
+                    total += plan.n_cells
+                scope = native.Scope("two-way formulas")
+                try:
+                    done = formula_merge.finish(work, [plan.formulas for plan in group], info.get("moved") or {},
+                                                native_scope=scope)
+                finally:
+                    log.info(scope.finish())
+                risks.extend(formula_merge.left_breaks(breaks, done))
+                risks.unmoved |= info.get("unmoved") or set()
+                risks.lost += info.get("array_cells") or []
+                risks.blank += [name for _sheet, _cell, name in done.blank]
+                self.recalc = self.recalc or done.written
+                self.manual_calc = self.manual_calc or done.manual
+                self.formulas = done.result          # 한 번의 저장은 한 방향이라 받는 파일은 하나다
+                total -= len(done.result.skipped) + done.as_is
+            if risks.must_ask() and not self.allow_ref_breaks:
+                raise RefBreaksError(risks)
+            for path in by_path:
+                self._saved(path, replace_file(works[path], path, expect=self.expect))
+        finally:
+            for work in works.values():
+                if os.path.exists(work):
+                    os.remove(work)
+        return total
 
     def _write_plans(self, plans, allow_ref_breaks) -> int:
         """계획들을 파일에 쓴다 → 준비한 칸 수 합.
@@ -605,16 +715,16 @@ class StagedMergeWorker(QThread):
         self.saved_stats[path] = stat
         self.expect.pop(path, None)      # 이제 우리가 쓴 상태다
 
-    def _write_plan(self, plan, allow_ref_breaks, base=None) -> int:
+    def _write_plan(self, plan, allow_ref_breaks, base=None, info=None) -> int:
         """계획 하나를 파일에 쓴다 → 준비한 칸 수. base 를 주면 원본 대신 그 사본을 고친다."""
-        path, sheet, patches, inserts, deletes, del_cols, style_src, n_cells, scope = plan
-        winfo: dict = {}
+        path, sheet, patches, inserts, deletes, del_cols, style_src, n_cells, scope, slots, _formulas = plan
+        winfo: dict = {} if info is None else info
         try:
             _write_patches_to_file(
                 base or path, patches, inserts, deletes, del_cols, sheet,
                 self.src_path, self._src_sheet(sheet), style_src,
                 native_scope=scope, allow_ref_breaks=allow_ref_breaks, info=winfo,
-                expect=None if base else self.expect)
+                expect=None if base else self.expect, **({"formulas": slots} if slots else {}))
         finally:
             log.info(scope.finish())
         if not base:

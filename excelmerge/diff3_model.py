@@ -25,6 +25,7 @@ from .constants import MODE_DIFF, MODE_PREVIEW
 from .diff3_engine import S3_BOTH, S3_CONFLICT, S3_LEFT, S3_RIGHT, S3_SAME, SRC_LEFT, SRC_RIGHT
 from .diff_model import DiffTableModel, _char_diff_ranges
 from .theme import DIFF_COLORS, EXCLUDED_CELL_BG
+from .value_notes import FORMULA
 
 ROLE_LEFT, ROLE_BASE, ROLE_RIGHT = "l", "b", "r"
 _ROLE_IDX = {ROLE_LEFT: 0, ROLE_BASE: 1, ROLE_RIGHT: 2}
@@ -69,6 +70,7 @@ class Diff3TableModel(DiffTableModel):
         self._idx = _ROLE_IDX[role]      # row_meta3 · col_meta3 의 내 자리
         self._vi = self._idx + 1         # 셀 튜플의 내 값 자리
         self._targets = None             # {대상 역할: (staged, merged)} — None 이면 가운데뿐
+        self.ask_formulas = False        # '수식 포함' — cell_kind
 
     # ── 결정(준비·완료) ──────────────────────────────────────────────────────
     def set_targets(self, targets: dict):
@@ -160,10 +162,14 @@ class Diff3TableModel(DiffTableModel):
 
         결정이 걸린 칸도 'changed' 다 — 같은 칸을 다른 파일로도 보낼 수 있고(왼쪽 → 가운데 뒤에
         왼쪽 → 오른쪽), 고른 쪽을 바로 바꿀 수 있어야 한다. '병합 준비 취소' 는 staged_coords 로
-        따로 판정한다."""
+        따로 판정한다. '수식 포함' 을 켜면 수식만 다른 칸도 메뉴와 단축키를 받는다 — 병합할 수 없다는 안내를 화면이
+        띄운다(아니면 아무 반응이 없다)."""
         if self._mode != MODE_DIFF or not self.is_data_cell(r, c):
             return S3_SAME
-        return "changed" if self._diff_matrix[r][c][0] != S3_SAME else S3_SAME
+        if self._diff_matrix[r][c][0] != S3_SAME:
+            return "changed"
+        note = self._noted.get((r, c)) if self.ask_formulas else None
+        return "changed" if note and note.kind == FORMULA else S3_SAME
 
     def _formula_orig_row(self, r: int):
         if self._mode == MODE_DIFF:

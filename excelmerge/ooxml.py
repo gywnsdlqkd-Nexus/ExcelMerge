@@ -22,6 +22,9 @@ WORKBOOK_XML = "xl/workbook.xml"
 WORKBOOK_RELS = "xl/_rels/workbook.xml.rels"
 # 워크북/관계 해석이 모두 실패했을 때의 관례적 첫 시트 경로.
 DEFAULT_SHEET_PATH = "xl/worksheets/sheet1.xml"
+# 수식에 따옴표 없이 적는 시트 이름 · 이름 정의의 첫 글자와 나머지 글자(정규식의 글자 묶음) — ASCII 는 영문 · 숫자 · _ · . 만,
+# 그 밖은 공백이 아닌 모든 글자다. Excel 은 ★현황 · 📊 도 따옴표 없이 적는다.
+NAME_FIRST, NAME_REST = r"[^\x00-@\[-^`{-\x7f\s]", r"[^\x00-\-/:-@\[-^`{-\x7f\s]"
 
 
 def rel_target_to_path(target: str) -> str:
@@ -125,16 +128,41 @@ def readable_sheets(z) -> list:
     return [(name, p and (members.get(p) or members.get(p.lower()))) for name, p in paths]
 
 
-def linked_books(z) -> tuple:
-    """수식의 [1] · [2] 가 가리키는 외부 통합 문서의 파일 이름들 — 번호 순서. 이름을 모르는 연결(DDE 등)은 "" 다."""
+def _linked_parts(z) -> list:
+    """외부 통합 문서 연결의 부품 경로들 — 수식의 [1] · [2] 순서."""
     rids = [next((v for k, v in el.attrib.items() if k.endswith("}id")), None)
             for el in ET.fromstring(z.read(WORKBOOK_XML)).iter() if el.tag.rpartition("}")[2] == "externalReference"]
     if not rids:
-        return ()
+        return []
     parts = {rel.get("Id"): rel_target_to_path(rel.get("Target", "")) for rel in ET.fromstring(z.read(WORKBOOK_RELS))}
+    return [parts.get(rid) or "" for rid in rids]
+
+
+def linked_values(z, n: int) -> dict:
+    """외부 통합 문서 n(1부터)에서 마지막으로 읽어 둔 값들 — {시트 이름(소문자): {(행, 열): 값}}(1부터)."""
+    from openpyxl.utils.cell import coordinate_from_string, column_index_from_string
+    parts = _linked_parts(z)
+    if not 0 < n <= len(parts) or parts[n - 1] not in z.namelist():
+        return {}
+    names, out = [], {}
+    for el in ET.fromstring(z.read(parts[n - 1])).iter():
+        kind = el.tag.rpartition("}")[2]
+        if kind == "sheetName":
+            names.append(el.get("val", "").casefold())
+        elif kind == "sheetData" and int(el.get("sheetId", -1)) in range(len(names)):
+            cells = out.setdefault(names[int(el.get("sheetId"))], {})
+            for cell in el.iter():
+                if cell.tag.rpartition("}")[2] == "cell" and cell.get("r"):
+                    col, row = coordinate_from_string(cell.get("r"))
+                    cells[row, column_index_from_string(col)] = cell.get("t", "n"), "".join(cell.itertext()).strip()
+    return out
+
+
+def linked_books(z) -> tuple:
+    """수식의 [1] · [2] 가 가리키는 외부 통합 문서의 파일 이름들 — 번호 순서. 이름을 모르는 연결(DDE 등)은 "" 다."""
     out = []
-    for rid in rids:
-        folder, _, name = (parts.get(rid) or "").rpartition("/")
+    for part in _linked_parts(z):
+        folder, _, name = part.rpartition("/")
         try:
             rels = list(ET.fromstring(z.read(f"{folder}/_rels/{name}.rels")))
         except KeyError:

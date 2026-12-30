@@ -423,6 +423,13 @@ def count(notes: dict) -> tuple:
     return n[FORMULA], n[KIND]
 
 
+def plain_formula(note: Note, i: int) -> bool:
+    """i 번째 파일의 그 셀에 있는 것이 병합할 수 있는 수식인가 — 배열 수식 · 데이터 표는 옮길 수 없다."""
+    f = note.values[i] if note.kind == FORMULA else None
+    text = f[1][0] if isinstance(f, tuple) else f
+    return bool(text) and not text.startswith(cell_scan.ARRAY)
+
+
 def note_stops(notes: dict) -> list:
     """이동할 셀 [(화면 행, 화면 열)], 위에서부터. 같은 열에서 이어진 같은 종류의 셀은 한 묶음이라 첫 셀만 넣는다."""
     return sorted((r, c) for (r, c), note in notes.items()
@@ -466,26 +473,27 @@ def _shown(note: Note, names) -> list:
     return out
 
 
-def stop_text(note: Note, i: int, n: int, names=("A", "B")) -> str:
+def stop_text(note: Note, i: int, n: int, names=("A", "B"), title="값 외 차이") -> str:
     """이동했을 때의 상태바 문구. i 는 1부터."""
-    return "  | ".join(["값 외 차이 %d/%d: %s" % (i, n, note.kind)] + [" ".join(s.split()) for s in _shown(note, names)])
+    return "  | ".join(["%s %d/%d: %s" % (title, i, n, note.kind)] + [" ".join(s.split()) for s in _shown(note, names)])
 
 
-def cell_tip(note: Note, names=("A", "B")) -> str:
-    """셀 툴팁 — 서식 없는 글자다. 첫 줄이 보통 글자라 Qt 는 수식의 '<' 를 태그로 읽지 않는다."""
+def cell_tip(note: Note, names=("A", "B"), mergeable: bool = False) -> str:
+    """셀 툴팁 — 서식 없는 글자다. 첫 줄이 보통 글자라 Qt 는 수식의 '<' 를 태그로 읽지 않는다.
+    mergeable 은 '수식 포함' 이 켜져 있어 이 셀의 수식을 병합할 수 있는가."""
     title = "수식이 다릅니다." if note.kind == FORMULA else "값 종류가 다릅니다."
-    return "\n".join([title + " 값이 같아 병합 대상이 아닙니다."] + _shown(note, names))
+    return "\n".join([title + (" 수식을 병합할 수 있습니다." if mergeable else " 값이 같아 병합 대상이 아닙니다.")] + _shown(note, names))
 
 
 # ── 수식 비교 ─────────────────────────────────────────────────────────────────
 
 # 문자열 상수 | 시트 접두 + (셀 | 열 범위 | 행 범위) | 낱말(함수 · 이름) | 숫자 | [
 _TOKEN = re.compile(r'''("(?:[^"]|"")*")'''
-                    r'''|((?:\[[^\]]*\])?(?:'(?:[^']|'')*'|[^\W\d][\w.]*)!)?'''
+                    rf'''|((?:\[[^\]]*\])?(?:'(?:[^']|'')*'|{ooxml.NAME_FIRST}{ooxml.NAME_REST}*)!)?'''
                     r'''(?:(\$?)([A-Za-z]{1,3})(\$?)(\d+)(?![\w.(\[!])'''
                     r'''|(\$?)([A-Za-z]{1,3}):(\$?)([A-Za-z]{1,3})(?![\w.(\[!])'''
                     r'''|(\$?)(\d+):(\$?)(\d+)(?![\w.(\[!]))'''
-                    r'''|([^\W\d][\w.]*)|(\d[\d.]*(?:[Ee][+-]?\d+)?)|(\[)''')
+                    rf'''|({ooxml.NAME_FIRST}{ooxml.NAME_REST}*)|(\d[\d.]*(?:[Ee][+-]?\d+)?)|(\[)''')
 _NEW_FUNCTION = re.compile(r"(?:_xlfn\.|_xlws\.)+", re.I)
 _NO_ARGUMENT = re.compile(r"\(\s*\)")
 _AFTER_COMMA = re.compile(r",\s+")

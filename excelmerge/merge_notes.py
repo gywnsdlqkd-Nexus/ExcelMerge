@@ -4,6 +4,7 @@
 · merge_effects       : 수식이 값으로 바뀌는 칸 · 값이 빈칸이나 오류값으로 덮이는 칸.
 · array_effects       : 배열 수식이 채운 칸 중 Excel 이 다시 계산해 병합한 값이 사라지는 칸.
 · uncached_cells      : 가져올 칸 중 계산 결과가 저장되지 않은 수식(빈 셀로 저장된다).
+· formula_cells       : '수식 포함' 으로 저장할 때 수식째 쓸 칸(예상 — 실제 결과는 저장이 FormulaResult 로 알려 준다).
 · misplaced_new_rows  : 화면에서는 사이에 보이지만 저장하면 시트 끝에 붙는 새 행.
 · is_read_only        : 쓰기 속성이 꺼진 파일(P4V 체크아웃 전이 대부분).
 
@@ -12,7 +13,7 @@
 import bisect
 import os
 import stat
-from collections import namedtuple
+from collections import Counter, namedtuple
 
 from .colref import get_column_letter
 from .constants import DIR_A2B, DIR_B2A, STATUS_SAME, ErrorText
@@ -24,6 +25,16 @@ Layout = namedtuple("Layout", "tgt srcs")
 Effects = namedtuple("Effects", "formulas blanks errors", defaults=(0,))
 # lost = 병합한 값이 남지 않는 칸 [(파일 행, 파일 열)], heads = 첫 칸만 값으로 바뀐 배열 수식 수, rest = 그 나머지 칸 수
 ArrayEffects = namedtuple("ArrayEffects", "lost heads rest", defaults=((), 0, 0))
+# '수식 포함' 저장의 결과(formula_merge 가 채운다). FormulaNote = 저장한 파일의 시트 · 좌표, 가져온 수식('=…'), 이유 코드.
+# kept    = 수식으로 저장한 칸 수(받는 칸에 같은 수식이 있어 그대로 둔 것 포함)
+# values  = 수식을 옮길 수 없어 값으로 저장한 칸 [FormulaNote]
+# skipped = 값은 같고 수식만 다른 칸인데 옮길 수 없어 건드리지 않은 칸 [FormulaNote], skipped_cells = {시트: {화면 칸}}
+# differs = 수식으로 저장했지만 참조하는 값이 달라 다시 계산하면 결과가 달라질 수 있는 칸 [FormulaNote]
+# blanks · errors = values 가운데 받는 파일의 값이 빈 셀 · 오류 값으로 바뀐 칸 수
+# same    = 옮긴 수식이 받는 칸의 지금 수식과 같아 쓸 것이 없던 칸 수
+FormulaNote = namedtuple("FormulaNote", "sheet cell formula reason", defaults=("",))
+FormulaResult = namedtuple("FormulaResult", "kept values skipped skipped_cells differs blanks errors same",
+                           defaults=(0, (), (), {}, (), 0, 0, 0))
 
 
 def layout2(direction: str) -> Layout:
@@ -61,7 +72,7 @@ def _is_removal(r, d, row_meta, layout) -> bool:
 
 
 def merge_effects(matrix, row_meta, col_meta, decisions: dict, layout: Layout,
-                  formulas=None, src_formulas=None) -> Effects:
+                  formulas=None, src_formulas=None, with_formulas: bool = False) -> Effects:
     """(수식이 값으로 바뀌는 칸, 값이 빈칸이 되는 칸, 값이 오류값이 되는 칸).
 
     받는 파일에 있는 칸은 받는 파일의 수식을, 새로 붙는 행의 칸은 가져오는 파일의 수식을 센다(둘 다 계산 값만
@@ -69,6 +80,7 @@ def merge_effects(matrix, row_meta, col_meta, decisions: dict, layout: Layout,
     formulas = 받는 파일의 수식 칸 {(파일 행, 파일 열)}, 아직 읽지 못했으면 None(→ Effects.formulas 도 None).
     src_formulas = {결정: 가져오는 파일의 수식 칸}.
     행 삭제로 사라지는 칸과 값이 같아 쓰지 않는 칸은 세지 않는다.
+    with_formulas = '수식 포함' 저장 — 가져오는 칸이 수식이면 수식째 들어가므로 세지 않는다(formula_cells 가 센다).
     """
     tv, tm = layout.tgt
     n_formula, n_blank, n_error = 0, 0, 0
@@ -80,6 +92,8 @@ def merge_effects(matrix, row_meta, col_meta, decisions: dict, layout: Layout,
             continue
         cell = matrix[r][c]
         old, new = cell[tv], cell[src[0]]
+        if with_formulas and _source_at(r, c, d, row_meta, col_meta, layout) in ((src_formulas or {}).get(d) or ()):
+            continue
         if fr is None:
             flags = (src_formulas or {}).get(d)
             if (flags and new and _meta(col_meta, c, tm, c) is not None
@@ -96,6 +110,38 @@ def merge_effects(matrix, row_meta, col_meta, decisions: dict, layout: Layout,
         elif old and isinstance(new, ErrorText) and not isinstance(old, ErrorText):
             n_error += 1
     return Effects(None if formulas is None else n_formula, n_blank, n_error)
+
+
+def _source_at(r, c, d, row_meta, col_meta, layout) -> tuple:
+    mi = layout.srcs[d][1]
+    return _meta(row_meta, r, mi, r), _meta(col_meta, c, mi, c)
+
+
+def formula_cells(matrix, row_meta, col_meta, decisions: dict, layout: Layout, src_formulas: dict):
+    """'수식 포함' 으로 저장하면 수식째 쓸 칸 수. 가져오는 파일의 수식 위치를 아직 모르면(src_formulas[결정] 이 None) None.
+    옮길 수 없는 수식은 저장할 때에야 알 수 있어 예상 수다."""
+    n = 0
+    for (r, c), d in decisions.items():
+        if d not in layout.srcs:
+            continue
+        flags = src_formulas.get(d)
+        if flags is None:
+            return None
+        if (_source_at(r, c, d, row_meta, col_meta, layout) in flags
+                and _meta(col_meta, c, layout.tgt[1], c) is not None):
+            n += 1
+    return n
+
+
+def unlike_arrays(row_meta, col_meta, decisions: dict, layout: Layout, arrays, src_arrays: dict) -> list:
+    """받는 파일의 배열 수식 범위에서, 가져올 파일(src_arrays = {결정: 범위들})의 같은 자리에도 같은 크기로 있는 것을 뺀다 —
+    '수식 포함' 이면 수식이 남아 값으로 바뀌지 않는다(두 수식이 다르면 저장한 결과로 알린다)."""
+    ti = layout.tgt[1]
+    at = {(d, *_source_at(r, c, d, row_meta, col_meta, layout)): (_meta(row_meta, r, ti, r), _meta(col_meta, c, ti, c))
+          for (r, c), d in decisions.items() if d in layout.srcs} if arrays else {}
+    kept = {(*at[d, a[0], a[1]], a[2] - a[0], a[3] - a[1])
+            for d, found in src_arrays.items() for a in found if (d, a[0], a[1]) in at}
+    return [a for a in arrays if (a[0], a[1], a[2] - a[0], a[3] - a[1]) not in kept]
 
 
 def array_effects(matrix, row_meta, col_meta, decisions: dict, layout: Layout, arrays) -> ArrayEffects:
@@ -189,6 +235,60 @@ def effects_text(eff: Effects) -> str:
     if eff.errors:
         parts.append(f"오류 값으로 대체: 셀 {eff.errors}개")
     return " · ".join(parts)
+
+
+def formulas_text(n) -> str:
+    """'수식 포함: 수식 3개' — 수식째 저장할 칸(formula_cells). 없거나 아직 모르면 ''."""
+    return f"수식 포함: 수식 {n:,}개" if n else ""
+
+
+# 수식을 옮기지 못한 이유 — formula_merge 가 쓰는 코드
+FORMULA_REASONS = {
+    "row": "참조하는 행이 없음",
+    "col": "참조하는 열이 없음",
+    "range": "참조 범위가 나뉨",
+    "sheet": "참조하는 시트가 없음",
+    "other": "참조하는 시트의 행 또는 열 구성이 다름",
+    "name": "참조하는 이름이 없음",
+    "function": "사용자 정의 함수",
+    "table": "참조하는 표가 없음",
+    "book": "연결되지 않은 외부 파일",
+    "kind": "배열 수식 등 지원하지 않는 형식",
+    "place": "수식을 저장할 수 없는 위치",
+    "cycle": "순환 참조",
+    "date": "날짜 체계가 다름",
+    "limit": "수식 길이 또는 시트 범위 초과",
+    "pair": "행 또는 열의 연결이 불확실한 시트",
+}
+
+
+def _reasons(notes) -> str:
+    count = Counter(FORMULA_REASONS.get(n.reason, "기타") for n in notes)
+    return " · ".join(f"{text} {n:,}개" for text, n in count.most_common())
+
+
+def _formula_examples(notes, limit: int = 3) -> str:
+    cells = [f"{n.sheet}!{n.cell}" if n.sheet else n.cell for n in notes[:limit]]
+    return ", ".join(cells) + (f" 외 {len(notes) - limit:,}개" if len(notes) > limit else "")
+
+
+def formula_result_text(result) -> str:
+    """저장 완료 창에 적는 '수식 포함' 저장의 결과. 알릴 것이 없으면 ''. result = FormulaResult 또는 None."""
+    if result is None:
+        return ""
+    parts = []
+    if result.kept:
+        parts.append(f"수식으로 저장: 셀 {result.kept:,}개")
+    lost = effects_text(Effects(0, result.blanks, result.errors))
+    for title, notes, more in (("값으로 저장된 수식", result.values, lost), ("병합하지 않은 수식", result.skipped, "")):
+        if notes:
+            parts.append(f"{title}: 셀 {len(notes):,}개 ({_reasons(notes)}){more and ' · ' + more}\n  {_formula_examples(notes)}")
+    if result.same:
+        parts.append(f"저장할 파일의 수식과 같아 저장하지 않음: 셀 {result.same:,}개")
+    if result.differs:
+        parts.append("참조하는 값이나 위치가 달라 Excel에서 다시 계산하면 결과가 달라질 수 있는 수식: "
+                     f"셀 {len(result.differs):,}개\n  {_formula_examples(result.differs)}")
+    return "\n".join(parts)
 
 
 def array_text(eff: ArrayEffects) -> str:

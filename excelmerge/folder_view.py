@@ -258,7 +258,7 @@ class FolderCompareView(QWidget):
         toolbar.addLayout(build_find_box(
             self, "파일명 찾기 (Ctrl+F)", self._goto_find,
             "파일 경로 검색 (다음: Enter, 이전: Shift+Enter)",
-            with_word=False))
+            with_word=False), 1)
 
         toolbar.addStretch()
         # 범례 (공용) — 신규/삭제(연두) · 변경(노랑) · 값 외 차이(연갈색) · 준비(주황) · 병합(연파랑)

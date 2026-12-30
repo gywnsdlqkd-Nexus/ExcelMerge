@@ -17,6 +17,13 @@ from .widgets import make_find_icon
 DIFF_ONLY_TIP = ("변경된 행만 표시 / 전체 표시 전환 (Ctrl+D)\n"
                  "변경이 없는 시트에서는 값 외 차이가 있는 행을 표시합니다.")
 
+_FORMULA_TIP = ("수식 포함 병합 / 계산된 값만 병합 전환\n"
+                "켜짐: 수식 셀을 수식으로 저장하고, 참조를 저장할 파일의 행과 열에 맞춥니다.\n"
+                "{same}\n"
+                "꺼짐: 수식 셀을 계산된 값으로 저장합니다.")
+FORMULA_TIP2 = _FORMULA_TIP.format(same="값은 같고 수식이 다른 셀도 병합할 수 있습니다.")
+FORMULA_TIP3 = _FORMULA_TIP.format(same="값은 같고 수식이 다른 셀은 병합되지 않습니다.")
+
 _CASE_TIP = ("대소문자 무시 (Ignore case)\n"
              "켜짐: 대소문자를 구분하지 않고 검색\n"
              "꺼짐: 대소문자가 정확히 일치할 때만 검색")
@@ -53,7 +60,8 @@ def build_find_box(owner, placeholder: str, on_goto, edit_tooltip: str,
     edit.setObjectName("find_edit")
     edit.setPlaceholderText(placeholder)
     edit.setFixedHeight(36)
-    edit.setFixedWidth(200)
+    edit.setMinimumWidth(120)           # 창이 좁으면 줄어든다 — 고정 폭이면 논리 폭 1280 화면에 창이 들어가지 않는다
+    edit.setMaximumWidth(200)
     edit.setFont(ui_font(10))
     edit.setClearButtonEnabled(True)
     edit.setEnabled(False)

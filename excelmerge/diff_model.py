@@ -70,6 +70,7 @@ class DiffTableModel(QAbstractTableModel):
         self._formula_flags: set = set()
         self._noted: dict = {}               # 값 외 차이 셀 — set_noted
         self._note_names: tuple = ()
+        self._formula_only = frozenset()     # 값은 같고 수식만 다른, 병합할 수 있는 셀 — set_formula_only
         self._key_cols: tuple = (0,)         # 키 열(화면 열) — 행 순서로 비교하면 ()
         self._key_row: int = 0
         self._data_rows: int = 0
@@ -104,7 +105,7 @@ class DiffTableModel(QAbstractTableModel):
         self._excluded = excluded_cols
         self._preview = []
         self._formula_flags = []   # 새 비교 — 수식 플래그는 지연 로딩으로 다시 채운다
-        self._noted = {}
+        self._noted, self._formula_only = {}, frozenset()
         self._data_rows = len(diff_matrix)
         self._data_cols = len(diff_matrix[0]) if diff_matrix else 0
         self._sync_counts()
@@ -120,7 +121,7 @@ class DiffTableModel(QAbstractTableModel):
         self._row_meta = []
         self._col_meta = []
         self._formula_flags = []
-        self._noted = {}
+        self._noted, self._formula_only = {}, frozenset()
         self._data_rows = len(data)
         self._data_cols = max((len(r) for r in data), default=0)
         self._sync_counts()
@@ -137,6 +138,10 @@ class DiffTableModel(QAbstractTableModel):
         if notes is not self._noted:
             self._noted, self._note_names = notes, names
             self._repaint()
+
+    def set_formula_only(self, cells):
+        """'수식 포함' 이 켜져 있을 때 값이 같아도 병합할 수 있는 셀. 꺼져 있으면 비어 있다."""
+        self._formula_only = cells
 
     def _repaint(self):
         if self._data_rows and self._data_cols:
@@ -155,7 +160,7 @@ class DiffTableModel(QAbstractTableModel):
         self._col_meta = []
         self._preview = []
         self._formula_flags = []
-        self._noted = {}
+        self._noted, self._formula_only = {}, frozenset()
         self._data_rows = 0
         self._data_cols = 0
         self._sync_counts()
@@ -324,7 +329,8 @@ class DiffTableModel(QAbstractTableModel):
         제외'한 열도 실제 status 를 그대로 보고한다 — 제외 열 헤더/셀 우클릭에서도
         병합 준비 메뉴가 떠야 하기 때문(제외는 표시·집계 전용이고 병합은 명시적 지시).
         반면 배경색은 준비/완료가 아닌 제외 셀을 계속 회색으로 둔다(제외 열이 노랗게
-        물들면 제외 기능의 의미가 없어진다)."""
+        물들면 제외 기능의 의미가 없어진다).
+        '수식 포함' 이면 수식만 다른 셀도 병합할 수 있어 'changed' 다(_formula_only)."""
         if self._mode != MODE_DIFF or not self.is_data_cell(r, c):
             return STATUS_SAME
         if (r, c) in self._merged:
@@ -332,7 +338,8 @@ class DiffTableModel(QAbstractTableModel):
         if (r, c) in self._staged:
             return "staged"
         status = self._diff_matrix[r][c][0]
-        return "changed" if status in (STATUS_ADDED, STATUS_MODIFIED) else STATUS_SAME
+        return ("changed" if status in (STATUS_ADDED, STATUS_MODIFIED) or (r, c) in self._formula_only
+                else STATUS_SAME)
 
     def _formula_orig_row(self, r: int):
         """이 side에서 (표시) 행 r에 대응하는 원본(수식 플래그 매트릭스) 행 인덱스.
@@ -354,10 +361,8 @@ class DiffTableModel(QAbstractTableModel):
         if self._mode == MODE_DIFF and (
                 (r, c) in self._merged or (r, c) in self._staged):
             return False
-        orig = self._formula_orig_row(r)
-        if orig is None:
-            return False
-        return (orig, c) in self._formula_flags
+        orig, col = self._formula_orig_row(r), self.own_col(c)
+        return orig is not None and col is not None and (orig, col) in self._formula_flags
 
     def staged_coords(self):
         """병합 준비(staged) 셀 좌표 {(r, c)} 뷰 — 보통 소수.
@@ -440,7 +445,7 @@ class DiffTableModel(QAbstractTableModel):
             return DIFF_COLORS[status]
         if role == Qt.ToolTipRole:
             note = self._noted.get((r, c))
-            return note and cell_tip(note, self._note_names)
+            return note and cell_tip(note, self._note_names, (r, c) in self._formula_only)
         if role == Qt.ForegroundRole:
             # 수식으로 계산된 값 셀은 파랑 폰트로 구분(기본 델리게이트가 비선택 셀에 적용).
             # 변경 문자 구간의 빨강은 델리게이트(diff_char_ranges 경로)가 별도로 덮어쓴다.
