@@ -16,7 +16,7 @@ from test_v240_nav import _key, _pick, _wait, win  # noqa: F401  win 은 fixture
 from test_v240_notes import CODE, F, _book, _project
 
 HEAD = ["Zimmer", "Preis", "Brutto"]
-TIP = "수식이 다릅니다. 값이 같아 병합 대상이 아닙니다."
+TIP = "수식만 다릅니다."
 
 
 def _rooms(tax="*2", rows=12, **prices):
@@ -135,7 +135,7 @@ def test_kinds_and_row_order(win, tmp_path):  # noqa: F811
         b[r][2] = F("B%d*2" % (r + 1), b[r][2].value)
     v = _open2(win, tmp_path, a, b)
     assert _parts(v)[1] == "값 외 차이: 값 종류 1개 · 행 순서 1개"
-    assert _look(v, 2, 1)[1] == "값 종류가 다릅니다. 값이 같아 병합 대상이 아닙니다.\nA: 숫자\nB: 텍스트"
+    assert _look(v, 2, 1)[1] == "값 종류만 다릅니다.\nA: 숫자\nB: 텍스트"
     assert _key(v, "Alt+Down") == "값 외 차이 1/1: 값 종류  | A: 숫자  | B: 텍스트"
     v._on_key_col_changed(-1)                      # 행 순서로 비교하면 순서가 바뀐 행은 변경이다
     assert _wait(lambda: v._notes is not None) and _parts(v)[2] == "값 외 차이: 값 종류 1개"

@@ -37,7 +37,7 @@ class FilePanel(QWidget):
     def __init__(self, label: str, side: str, parent=None, model=None,
                  history_side: str | None = None, drop_hint: bool = True):
         """model: 표에 넣을 모델(3파일 화면). history_side: 경로 히스토리 쪽(기본 = side).
-        drop_hint: 제목 옆 '끌어다 놓으세요' 안내 — 패널이 셋이면 폭을 넓혀 빼는 편이 낫다."""
+        drop_hint: 제목 옆 '지원 형식' 안내 — 패널이 셋이면 폭을 넓혀 빼는 편이 낫다."""
         super().__init__(parent)
         self.side = side
         self.setAcceptDrops(True)
@@ -65,7 +65,7 @@ class FilePanel(QWidget):
         header.addWidget(self.read_only_label)
         self._want_drop_hint = drop_hint
         # 부모를 먼저 준다 — 부모 없이 setVisible(True) 하면 탭을 열 때마다 이 글이 별도 창으로 잠깐 떴다
-        self._drop_hint = QLabel("  Excel, CSV, JSON, uasset 파일 또는 폴더를 끌어다 놓으세요", self)
+        self._drop_hint = QLabel("  지원 형식: Excel, CSV, JSON, uasset", self)
         self._drop_hint.setStyleSheet("color: #888; font-size: 9pt;")
         self._drop_hint.setFont(ui_font(9))
         header.addWidget(self._drop_hint)

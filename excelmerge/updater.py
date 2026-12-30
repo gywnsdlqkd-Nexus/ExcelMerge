@@ -402,16 +402,14 @@ def _on_manifest(win, manifest, silent: bool, on_state=None):
         if not silent:
             QMessageBox.information(
                 win, "업데이트",
-                "설치된 프로그램에서만 자동 업데이트를 사용할 수 있습니다.\n"
-                f"다음 주소에서 v{manifest['version']}을(를) 다운로드하세요.\n{manifest['url']}")
+                f"다음 주소에서 새 버전(v{manifest['version']})을 다운로드하세요.\n{manifest['url']}")
         return
 
     # 두 줄로 끝낸다. 예전엔 릴리스 노트 앞 6줄을 그대로 붙였는데, GitHub 본문이
     # 마크다운이라 '## 제목'·'**굵게**' 기호가 그대로 노출돼 창만 장황해졌다.
     if QMessageBox.question(
             win, "업데이트",
-            f"새 버전(v{manifest['version']})을 사용할 수 있습니다.\n"
-            "지금 업데이트하시겠습니까?",
+            f"새 버전(v{manifest['version']})을 설치하고 프로그램을 다시 시작하시겠습니까?",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.Yes) != QMessageBox.Yes:
         waiting = getattr(win, "_update_wait_timer", None)
@@ -491,7 +489,7 @@ def _windows_of_exe(exe: str) -> int:
 
 
 _WAIT_MS = 200
-_DECLINED = "업데이트 설치가 취소되었습니다. [업데이트 확인]을 클릭하면 다운로드한 파일로 설치할 수 있습니다."
+_DECLINED = "업데이트 취소됨  | 다시 설치: [업데이트 확인]"
 
 
 def _install(win, path: str):
@@ -520,8 +518,7 @@ def _install(win, path: str):
     if _other_instance_open():
         QMessageBox.information(
             win, "업데이트",
-            "다른 ExcelMerge 창이 열려 있어 업데이트를 설치하지 않았습니다.\n"
-            "작업을 저장하고 다른 창을 모두 닫은 후 [업데이트 확인]을 다시 클릭하세요.")
+            "다른 ExcelMerge 창이 열려 있습니다.\n모두 닫은 후 [업데이트 확인]을 다시 클릭하세요.")
         return
     for w in windows:
         if not w.confirm_update():

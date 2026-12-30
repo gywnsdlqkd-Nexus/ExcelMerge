@@ -240,7 +240,7 @@ def test_staging_only_unwritable_cells_stages_nothing(make_view, qapp, monkeypat
         qapp.processEvents()
     v._stage_selected(DIR_B2A)
     assert v._staged == {}, v._staged
-    assert told and "열을 추가하는 병합" in told[-1], told
+    assert told and "반대쪽 파일에 없는 열은" in told[-1], told
 
 
 class _FakeSignal:
@@ -316,7 +316,7 @@ def test_target_missing_column_header_refuses_instead_of_staging_new_rows(make_v
     finally:
         dv_mod.QMessageBox.information = orig
     assert not v._staged, f"고르지 않은 행이 준비됐다: {v._staged}"
-    assert shown and "반대쪽 파일에 없습니다" in shown[-1], shown
+    assert shown and "반대쪽 파일에 없는 열은" in shown[-1], shown
     # 같은 새 행의 쓸 수 있는 칸을 고르면 그 행은 행째로(대상에 없는 열은 빼고)
     r7 = next(r for r, (ar, br) in enumerate(v._diff_row_meta) if ar is None)
     v.panel_b.table.get_selected_cells = lambda: {(r7, 1), (r7, col)}

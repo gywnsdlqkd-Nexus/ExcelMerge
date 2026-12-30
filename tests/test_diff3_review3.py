@@ -239,14 +239,16 @@ def test_two_way_save_is_refused_when_the_path_box_differs(win2, tmp_path):
     assert _vals(b, "S")[1] == ["1", "b1"]
 
 
-def test_two_way_unreloadable_save_drops_staged_and_blocks_saving(win2, tmp_path):
+@pytest.mark.parametrize("left", [True, False])
+def test_two_way_unreloadable_save_drops_staged_and_blocks_saving(win2, tmp_path, left):
     from excelmerge.constants import DIR_A2B, DIR_B2A
     a = _xlsx(tmp_path / "a.xlsx", {"S": [["ID", "V"], [1, "a1"], [2, "a2"]]})
     b = _xlsx(tmp_path / "b.xlsx", {"S": [["ID", "V"], [1, "b1"], [2, "b2"]]})
     view = win2.open_file_compare(a, b)
     assert _wait(lambda: bool(view._diff_matrix) and view.status.currentMessage().startswith("비교 완료"))
     view._staged[(1, 1)] = DIR_A2B
-    view._staged[(2, 1)] = DIR_B2A
+    if left:
+        view._staged[(2, 1)] = DIR_B2A
     view._set_save_btn_state()
     kept = (tmp_path / "a.xlsx").read_bytes()
 
@@ -262,6 +264,8 @@ def test_two_way_unreloadable_save_drops_staged_and_blocks_saving(win2, tmp_path
     view._save_staged("b")
     assert _wait(lambda: not view._saving_now() and view._stale_after_save)
     assert view._staged == {}
+    # 모두 저장했으면 준비가 풀렸다고 알리지 않는다
+    assert ("남은 병합 준비 1개 해제됨" in view.status.currentMessage()) == left, view.status.currentMessage()
     (tmp_path / "a.xlsx").write_bytes(kept)
     view._staged[(2, 1)] = DIR_B2A
     view._save_staged("a")

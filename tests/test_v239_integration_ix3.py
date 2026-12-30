@@ -70,7 +70,7 @@ def test_warnings_come_first_in_the_status_bar(win, tmp_path):
     parts = [p.strip() for p in v.status.currentMessage().split("  | ")][1:]
     marks = [p.startswith("⚠") for p in parts]
     assert sum(marks) == 2 and marks == sorted(marks, reverse=True), parts
-    assert any("중복되거나 비어 있는 행" in p for p in parts) and any("수식: A 파일 12개" in p for p in parts)
+    assert any("중복되거나 없는 행" in p for p in parts) and any("수식: A 파일 12개" in p for p in parts)
     assert any(p.startswith("열 이름 기준 비교") for p in parts), parts
 
 
@@ -99,7 +99,7 @@ def test_returning_to_a_sheet_repeats_the_warning(win, tmp_path):
     assert _wait(lambda: v._diff_matrix and v.status.currentMessage().startswith("비교 완료"))
     v.sheet_tabs.setCurrentIndex(0)
     msg = v.status.currentMessage()
-    assert "병합 준비 셀 1개 유지됨" in msg and "⚠ 키가 중복되거나 비어 있는 행 2개" in msg, msg
+    assert "병합 준비 셀 1개 유지됨" in msg and "⚠ 키가 중복되거나 없는 행 2개" in msg, msg
 
 
 def test_nothing_is_staged_while_the_key_change_is_being_compared(win, tmp_path):

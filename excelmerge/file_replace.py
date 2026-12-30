@@ -285,8 +285,7 @@ def _bring_back(old: str, dst: str, timeout: float = 3.0) -> None:
         except OSError as e:
             if time.monotonic() >= end:
                 raise OriginalMovedError(
-                    "저장하는 동안 파일이 외부에서 변경되었습니다. 외부에서 변경된 파일은 다음 위치에 "
-                    "보관되어 있습니다.\n" + old) from e
+                    "저장하는 동안 파일이 외부에서 변경되었습니다. 변경된 파일의 보관 위치:\n" + old) from e
             time.sleep(0.05)
 
 
@@ -311,8 +310,7 @@ def _put_back(old: str, src: str, dst: str, timeout: float = 3.0) -> bool:
         _remove(old)
         return False
     except OSError as e:
-        raise OriginalMovedError("파일을 저장하지 못했습니다. 원래 파일은 다음 위치에 보관되어 있습니다.\n"
-                                 + old) from e
+        raise OriginalMovedError("파일을 저장하지 못했습니다. 원래 파일의 보관 위치:\n" + old) from e
 
 
 # 대상 파일마다의 잠금 — 한 파일을 두 탭이 함께 저장하면, 둘 다 '그대로다' 를 확인한 뒤 차례로 덮어 앞 저장이 사라진다
@@ -420,8 +418,7 @@ def _overwrite_in_place(src: str, dst: str) -> None:
                 _write_over(old, dst)
             except OSError as e:
                 saved, keep = old, ""
-                raise OSError("파일을 복사하지 못했습니다. 원래 파일은 다음 위치에 보관되어 있습니다.\n"
-                              + saved) from e
+                raise OSError("파일을 복사하지 못했습니다. 원래 파일의 보관 위치:\n" + saved) from e
             raise
     finally:
         if keep:

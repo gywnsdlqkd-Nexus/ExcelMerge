@@ -1071,7 +1071,7 @@ def _load_uasset_fallback_matrix(buf: bytes) -> list[list[str]]:
     속성 값은 풀지 못하므로 파일 전체의 해시를 함께 둔다 — 없으면 이름표와 크기가 같은 변경이 '같음' 이 된다."""
     matrix: list[list[str]] = [
         ["field", "value"],
-        ["notice", "이 파일의 내용은 표시할 수 없습니다. 내용이 바뀌었는지는 content_sha1 값으로 확인하세요."],
+        ["notice", "내용을 표시할 수 없습니다. 변경 여부만 확인할 수 있습니다."],
         ["content_sha1", hashlib.sha1(buf).hexdigest()],
     ]
 
@@ -1082,7 +1082,7 @@ def _load_uasset_fallback_matrix(buf: bytes) -> list[list[str]]:
     (magic,) = struct.unpack_from("<I", buf, 0)
     matrix.append(["magic", f"0x{magic:08X}"])
     if magic != _UASSET_MAGIC:
-        matrix.append(["error", "UE 패키지 시그니처가 아닙니다"])
+        matrix.append(["error", "올바른 uasset 파일이 아닙니다"])
         return matrix
 
     (legacy,) = struct.unpack_from("<i", buf, 4)
@@ -1102,7 +1102,7 @@ def _load_uasset_fallback_matrix(buf: bytes) -> list[list[str]]:
         for i, s in enumerate(names):
             matrix.append([f"name[{i}]", s])
     else:
-        matrix.append(["warning", "이름 테이블을 해석할 수 없어 헤더만 표시합니다"])
+        matrix.append(["warning", "일부 정보만 표시합니다"])
     return matrix
 
 

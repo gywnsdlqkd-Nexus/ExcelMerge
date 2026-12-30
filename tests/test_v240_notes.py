@@ -242,7 +242,7 @@ def test_formula_only_differences_two_files(tmp_path):
     assert vn.note_stops(notes) == [(1, 2)], "이어진 셀은 한 번만 멈춘다"
     assert vn.note_stops({p: n for p, n in notes.items() if p != (2, 2)}) == [(1, 2), (3, 2)]
     assert vn.stop_text(notes[1, 2], 1, 1) == "값 외 차이 1/1: 수식  | A: =B2*2  | B: =B2+2"
-    assert vn.cell_tip(notes[5, 2]) == "수식이 다릅니다. 값이 같아 병합 대상이 아닙니다.\nA: =B6*2\nB: 수식 없음"
+    assert vn.cell_tip(notes[5, 2]) == "수식만 다릅니다.\nA: =B6*2\nB: 수식 없음"
 
 
 def test_rows_and_columns_inserted_or_sorted_give_no_notes(tmp_path):
@@ -384,7 +384,7 @@ def test_value_kinds(tmp_path):
     assert {pos: n.values for pos, n in notes.items()} == {
         (1, 1): (KIND_NUMBER, KIND_TEXT), (2, 1): (KIND_BOOL, KIND_TEXT), (3, 1): (KIND_ERROR, KIND_TEXT)}
     assert vn.count(notes) == (0, 3)
-    assert vn.cell_tip(notes[1, 1]) == "값 종류가 다릅니다. 값이 같아 병합 대상이 아닙니다.\nA: 숫자\nB: 텍스트"
+    assert vn.cell_tip(notes[1, 1]) == "값 종류만 다릅니다.\nA: 숫자\nB: 텍스트"
     assert vn._untyped_kind("2026-03-01 00:00:00") == KIND_DATE
 
 

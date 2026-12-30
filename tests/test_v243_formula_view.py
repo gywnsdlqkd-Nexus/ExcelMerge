@@ -115,7 +115,7 @@ def test_off_is_the_way_it_was(win, box, jobs, tmp_path):  # noqa: F811
     QTest.keyClick(v.panel_a.table, Qt.Key_Right, Qt.AltModifier)
     assert v._staged == {} and not box and v.status.currentMessage() == "그대로"
     _stage(v, [(6, 1)])
-    assert v.status.currentMessage() == "병합 준비: 셀 1개  | [저장]을 클릭하면 파일에 반영됩니다."
+    assert v.status.currentMessage() == "병합 준비: 셀 1개  | [저장]을 클릭하세요."
     text = _save(v, box)
     assert jobs == [None] and text.startswith("셀 1개를 저장했습니다.") and "수식으로 저장" not in text
     assert _cell(b, "B7") == (None, "106") and _cell(b, "C4") == ("B4+B4", "206")
@@ -139,10 +139,10 @@ def test_on_shows_formula_cells_as_changes(win, tmp_path):  # noqa: F811
     v = _open2(win, tmp_path, _rooms(), _mixed((3, 4, 9), Z6=5))
     counts, tab = v._change_counts(), v.sheet_tabs.changed_indices()
     _on(v)
-    assert _parts(v) == ["수식 포함: 켜짐", "병합할 수 있는 수식 차이: 셀 3개"]
+    assert _parts(v) == ["수식 포함: 켜짐", "병합할 수 있는 수식: 3개"]
     assert _shown(v) == [3, 4, 6, 9] and _kind(v, 3, 2) == "changed" and _kind(v, 5, 2) == "same"
     bg, tip = _look(v, 3, 2)
-    assert bg == DIFF_COLORS["noted"] and tip == "수식이 다릅니다. 수식을 병합할 수 있습니다.\nA: =B4*2\nB: =B4+B4"
+    assert bg == DIFF_COLORS["noted"] and tip == "수식만 다릅니다.\nA: =B4*2\nB: =B4+B4"
     assert (v._change_counts(), v.sheet_tabs.changed_indices()) == (counts, tab), "변경 수는 값으로만 센다"
     seen = [_key(v, "Alt+Down") for _ in range(4)]
     assert seen == ["변경 1/3: 수식  | A: =B4*2  | B: =B4+B4", "변경 2/3",
@@ -164,7 +164,7 @@ def test_merge_formulas_and_save(win, box, jobs, tmp_path):  # noqa: F811
     table.setFocus()
     QTest.keyClick(table, Qt.Key_Right, Qt.AltModifier)
     assert v._staged == {(3, 2): DIR_A2B, (5, 2): DIR_A2B, (6, 1): DIR_A2B}, "수식이 같은 셀은 준비하지 않는다"
-    assert _staged_parts(v) == ["병합 준비: 셀 3개", "수식 포함: 수식 2개", "[저장]을 클릭하면 파일에 반영됩니다."]
+    assert _staged_parts(v) == ["병합 준비: 셀 3개", "수식 포함: 2개", "[저장]을 클릭하세요."]
     text = _save(v, box)
     assert text.split("\n")[:2] == ["셀 3개를 저장했습니다.", "수식으로 저장: 셀 2개"] and "값으로" not in text
     assert jobs == [{"Plan": 0}]
@@ -186,7 +186,7 @@ def test_changed_values_keep_their_formulas(win, box, tmp_path):  # noqa: F811
     r = next(i for i, m in enumerate(v._diff_row_meta) if m[0] == 4)
     _on(v)
     _stage(v, [(r, 2)])
-    assert _staged_parts(v)[1:] == ["수식 포함: 수식 1개", "[저장]을 클릭하면 파일에 반영됩니다."], "받는 수식이 값으로 바뀐다고 말하지 않는다"
+    assert _staged_parts(v)[1:] == ["수식 포함: 1개", "[저장]을 클릭하세요."], "받는 수식이 값으로 바뀐다고 말하지 않는다"
     _save(v, box)
     assert _cell(_paths(tmp_path)[1], "C6") == ("B6*3", "312")
 
@@ -211,7 +211,7 @@ def test_a_formula_goes_only_where_it_comes_from(win, box, tmp_path):  # noqa: F
     v = _open2(win, tmp_path, a, _rooms())
     _on(v)
     _stage(v, [(3, 2)])
-    assert not v._staged and box.pop() == ("알림", "A 파일의 셀에 병합할 수 있는 수식이 없습니다.")
+    assert not v._staged and box.pop() == ("알림", "병합할 수식이 A 파일에 없습니다.")
     _stage(v, [(3, 2)], DIR_B2A)
     assert v._staged == {(3, 2): DIR_B2A}
     _save(v, box, "a")
@@ -377,8 +377,8 @@ def test_formulas_that_cannot_move(win, box, tmp_path):  # noqa: F811
     _stage(v, [(3, 2), (5, 2), (6, 2)])
     lines = _save(v, box).split("\n")
     assert lines[:4] == ["셀 2개를 저장했습니다.", "수식으로 저장: 셀 1개",
-                         "값으로 저장된 수식: 셀 1개 (참조하는 이름이 없음 1개)", "  P!C7"]
-    assert lines[4:6] == ["병합하지 않은 수식: 셀 2개 (참조하는 이름이 없음 2개)", "  P!C4, Q!C4"]
+                         "값만 저장: 수식 1개(참조 이름 없음)", "  P!C7"]
+    assert lines[4:6] == ["제외됨: 수식 2개(참조 이름 없음)", "  P!C4, Q!C4"]
     assert (_cell(b, "C4", "P"), _cell(b, "C7", "P")) == (("B4*2", "206"), (None, "999"))
     assert v._merged_cells == {(5, 2), (6, 2)} and not v._staged
     _goto(v, "Q")
@@ -392,7 +392,7 @@ def test_nothing_could_be_saved(win, box, tmp_path):  # noqa: F811
     _on(v)
     _stage(v, [(3, 2)])
     text = _save(v, box)
-    assert text.split("\n")[0] == "저장된 셀이 없습니다." and "병합하지 않은 수식: 셀 1개" in text
+    assert text.split("\n")[0] == "저장된 셀이 없습니다." and "제외됨: 수식 1개" in text
     assert _cell(_paths(tmp_path)[1], "C4")[0] == "B4*2" and not v._merged_cells and not v._staged
 
 
@@ -450,12 +450,12 @@ def test_a_cell_merged_as_a_value_asks_for_a_refresh(win, box, tmp_path):  # noq
     _save(v, box)
     assert _wait(lambda: v._notes is not None) and _cell(_paths(tmp_path)[1], "C4") == (None, "206")
     _on(v)
-    assert _parts(v)[1] == "이미 병합한 셀 1개의 수식은 새로고침(F5)한 후 병합할 수 있습니다."
+    assert _parts(v)[1] == "새로고침(F5) 후 병합할 수 있는 수식: 1개"
     table = v.panel_a.table
     _pick(table, [(3, 2)])
     table.setFocus()
     QTest.keyClick(table, Qt.Key_Right, Qt.AltModifier)
-    assert not v._staged and v.status.currentMessage() == "이미 병합한 셀입니다. 수식을 병합하려면 새로고침(F5)하세요."
+    assert not v._staged and v.status.currentMessage() == "이미 병합한 셀입니다. 새로고침(F5)한 후 수식을 병합하세요."
     v._run_refresh()
     assert _wait(_ready(v)) and v._formula_only == {(3, 2)}
 
@@ -470,7 +470,7 @@ def test_while_the_formulas_are_being_checked(win, box, tmp_path, monkeypatch): 
         _on(v)
         assert _parts(v)[1] == "수식 차이를 확인하는 중입니다."
         _stage(v, [(3, 2)])
-        assert box.pop() == ("알림", "수식 차이를 확인하고 있습니다. 완료된 후 다시 시도하세요.")
+        assert box.pop() == ("알림", "수식 차이를 확인하는 중입니다. 잠시 후 다시 시도하세요.")
         _stage(v, [(6, 1)])                        # 값이 다른 셀은 기다리지 않는다
         assert v._staged == {(6, 1): DIR_A2B} and _shown(v) == [6]
     finally:
@@ -485,14 +485,14 @@ def test_arrays_stay_out_and_say_why(win, box, tmp_path):  # noqa: F811
     _on(v)
     assert v._formula_only == {(3, 2)}, "B 의 수식은 A 로 가져올 수 있다"
     _stage(v, [(3, 2)])
-    assert not v._staged and box.pop()[1] == "A 파일의 셀에 병합할 수 있는 수식이 없습니다."
+    assert not v._staged and box.pop()[1] == "병합할 수식이 A 파일에 없습니다."
     b[3][2] = 206
     (tmp_path / "2").mkdir()
     w = _open2(win, tmp_path / "2", a, b)
     _on(w)
     assert not w._formula_only
     _stage(w, [(3, 2)])
-    assert not w._staged and box.pop()[1] == "값이 같은 셀의 배열 수식과 데이터 표는 병합할 수 없습니다."
+    assert not w._staged and box.pop()[1] == "배열 수식과 데이터 표의 수식은 병합할 수 없습니다."
 
 
 def test_equal_array_formulas_are_kept(win, box, tmp_path):  # noqa: F811
@@ -507,7 +507,7 @@ def test_equal_array_formulas_are_kept(win, box, tmp_path):  # noqa: F811
     v._undo()
     _on(v)
     _stage(v, [(3, 2)])
-    assert _staged_parts(v) == ["병합 준비: 셀 1개", "수식 포함: 수식 1개", "[저장]을 클릭하면 파일에 반영됩니다."]
+    assert _staged_parts(v) == ["병합 준비: 셀 1개", "수식 포함: 1개", "[저장]을 클릭하세요."]
     text = _save(v, box)
     assert "배열" not in text and _cell(_paths(tmp_path)[1], "C4")[0] == "B4:B5*2"
 
@@ -536,7 +536,7 @@ def test_a_formula_that_is_already_there_is_explained(win, box, tmp_path):  # no
     v._run_refresh()
     assert _wait(_ready(v)) and v._formula_only == {(5, 1)}
     _stage(v, [(5, 1)])
-    assert _save(v, box).splitlines()[:2] == ["저장된 셀이 없습니다.", "저장할 파일의 수식과 같아 저장하지 않음: 셀 1개"]
+    assert _save(v, box).splitlines()[:2] == ["저장된 셀이 없습니다.", "이미 반영된 수식: 1개"]
 
 
 def test_the_rest_is_saved_before_the_formulas_are_located(win, box, tmp_path):  # noqa: F811

@@ -238,33 +238,34 @@ def effects_text(eff: Effects) -> str:
 
 
 def formulas_text(n) -> str:
-    """'수식 포함: 수식 3개' — 수식째 저장할 칸(formula_cells). 없거나 아직 모르면 ''."""
-    return f"수식 포함: 수식 {n:,}개" if n else ""
+    """'수식 포함: 3개' — 수식째 저장할 칸(formula_cells). 없거나 아직 모르면 ''."""
+    return f"수식 포함: {n:,}개" if n else ""
 
 
 # 수식을 옮기지 못한 이유 — formula_merge 가 쓰는 코드
 FORMULA_REASONS = {
-    "row": "참조하는 행이 없음",
-    "col": "참조하는 열이 없음",
-    "range": "참조 범위가 나뉨",
-    "sheet": "참조하는 시트가 없음",
-    "other": "참조하는 시트의 행 또는 열 구성이 다름",
-    "name": "참조하는 이름이 없음",
+    "row": "참조 행 없음",
+    "col": "참조 열 없음",
+    "range": "참조 범위 나뉨",
+    "sheet": "참조 시트 없음",
+    "other": "참조 시트의 구성이 다름",
+    "name": "참조 이름 없음",
     "function": "사용자 정의 함수",
-    "table": "참조하는 표가 없음",
-    "book": "연결되지 않은 외부 파일",
-    "kind": "배열 수식 등 지원하지 않는 형식",
-    "place": "수식을 저장할 수 없는 위치",
+    "table": "참조 표 없음",
+    "book": "외부 파일 연결 없음",
+    "kind": "지원하지 않는 수식",
+    "place": "저장할 수 없는 위치",
     "cycle": "순환 참조",
     "date": "날짜 체계가 다름",
-    "limit": "수식 길이 또는 시트 범위 초과",
-    "pair": "행 또는 열의 연결이 불확실한 시트",
+    "limit": "수식 길이 또는 범위 초과",
+    "pair": "행 또는 열 연결이 불확실함",
 }
 
 
 def _reasons(notes) -> str:
+    """'순환 참조' · '참조 행 없음 2개 · 순환 참조 1개' — 이유가 하나면 수는 앞에 적은 것과 같다."""
     count = Counter(FORMULA_REASONS.get(n.reason, "기타") for n in notes)
-    return " · ".join(f"{text} {n:,}개" for text, n in count.most_common())
+    return " · ".join(text + (f" {n:,}개" if len(count) > 1 else "") for text, n in count.most_common())
 
 
 def _formula_examples(notes, limit: int = 3) -> str:
@@ -279,23 +280,22 @@ def formula_result_text(result) -> str:
     parts = []
     if result.kept:
         parts.append(f"수식으로 저장: 셀 {result.kept:,}개")
-    lost = effects_text(Effects(0, result.blanks, result.errors))
-    for title, notes, more in (("값으로 저장된 수식", result.values, lost), ("병합하지 않은 수식", result.skipped, "")):
+    lost = ", ".join(f"{text} {n:,}개" for text, n in (("빈 셀로 대체", result.blanks), ("오류 값으로 대체", result.errors)) if n)
+    for title, notes, more in (("값만 저장", result.values, lost), ("제외됨", result.skipped, "")):
         if notes:
-            parts.append(f"{title}: 셀 {len(notes):,}개 ({_reasons(notes)}){more and ' · ' + more}\n  {_formula_examples(notes)}")
+            parts.append(f"{title}: 수식 {len(notes):,}개({_reasons(notes)}){more and ' · 그중 ' + more}\n  {_formula_examples(notes)}")
     if result.same:
-        parts.append(f"저장할 파일의 수식과 같아 저장하지 않음: 셀 {result.same:,}개")
+        parts.append(f"이미 반영된 수식: {result.same:,}개")
     if result.differs:
-        parts.append("참조하는 값이나 위치가 달라 Excel에서 다시 계산하면 결과가 달라질 수 있는 수식: "
-                     f"셀 {len(result.differs):,}개\n  {_formula_examples(result.differs)}")
+        parts.append(f"결과가 달라질 수 있는 수식: 셀 {len(result.differs):,}개\n  {_formula_examples(result.differs)}")
     return "\n".join(parts)
 
 
 def array_text(eff: ArrayEffects) -> str:
-    """'Excel 에서 다시 계산됨: 배열 수식의 결과 셀 2개 · 값으로 대체: 배열 수식의 나머지 셀 3개'. 없으면 ''."""
+    """'병합한 값이 사라짐: 배열 수식의 결과 셀 2개 · 값으로 대체: 배열 수식의 나머지 셀 3개'. 없으면 ''."""
     parts = []
     if eff.lost:
-        parts.append(f"Excel에서 다시 계산됨: 배열 수식의 결과 셀 {len(eff.lost)}개")
+        parts.append(f"병합한 값이 사라짐: 배열 수식의 결과 셀 {len(eff.lost)}개")
     if eff.rest:
         parts.append(f"값으로 대체: 배열 수식의 나머지 셀 {eff.rest}개")
     return " · ".join(parts)
@@ -306,8 +306,7 @@ def uncached_note(counts) -> str:
     parts = [f"{name} {n:,}개" for name, n in counts if n]
     if not parts:
         return ""
-    return (f"  | ⚠ 계산 결과가 없는 수식: {', '.join(parts)}(빈 셀로 표시됨)"
-            "  | 수식 결과를 비교하려면 Excel에서 파일을 열어 저장하세요.")
+    return f"  | ⚠ 계산 결과가 없는 수식: {', '.join(parts)}(Excel에서 저장한 후 다시 비교하세요)"
 
 
 def order_notes(*notes) -> str:
@@ -334,7 +333,8 @@ def tail_rows_text(n: int) -> str:
 
 # ── 읽기 전용 ────────────────────────────────────────────────────────────────
 
-READ_ONLY_HINT = "읽기 전용 파일입니다. 파일 속성 또는 버전 관리 도구의 체크아웃 상태를 확인하세요."
+READ_ONLY_HINT = "읽기 전용 파일입니다. 파일 속성 또는 체크아웃 상태를 확인하세요."
+SAVABLE_ONLY = ".xlsx, .xlsm 파일만 저장할 수 있습니다."
 
 
 def is_read_only(path: str) -> bool:
@@ -353,4 +353,4 @@ def blocked_reason(path: str) -> str:
     """쓸 수 없는 파일의 이유 한 줄. 읽기 전용만 단정하고 나머지는 가능성으로 쓴다."""
     if is_read_only(path):
         return READ_ONLY_HINT
-    return "다른 프로그램에서 사용 중이거나 쓰기 권한이 없을 수 있습니다. 파일을 닫거나 권한을 확인한 후 다시 시도하세요."
+    return "다른 프로그램에서 사용 중인지, 쓰기 권한이 있는지 확인하세요."

@@ -427,14 +427,14 @@ def test_two_way_status_and_question(win, ask, tmp_path):
     a, b = _book(tmp_path / "report.xlsx", REPORT), _book(tmp_path / "orders.xlsx", ORDERS)
     before = open(b, "rb").read()
     v = _open2(win, a, b)
-    assert "계산 결과가 없는 수식: A 파일 3개(빈 셀로 표시됨)" in v.status.currentMessage()
+    assert "계산 결과가 없는 수식: A 파일 3개(Excel에서 저장한 후 다시 비교하세요)" in v.status.currentMessage()
     # 새 행의 키 칸만 골라도 행 전체가 들어간다 — 양쪽 다 비어 보이는 Total 칸까지 센다
     _stage2(v, [(1, 2), (3, 0)])
     v._save_staged("b")
     q, = ask.of()
     assert "수식 2개" in q and "Data!C2 =B2*10 …" in q and "빈 셀로 저장" in q
     assert not v._saving_now() and open(b, "rb").read() == before
-    assert v._staged and "저장이 취소되었습니다" in v.status.currentMessage()
+    assert v._staged and "저장 취소됨" in v.status.currentMessage()
     ask.yes = True
     v._save_staged("b")
     assert _saved(v)

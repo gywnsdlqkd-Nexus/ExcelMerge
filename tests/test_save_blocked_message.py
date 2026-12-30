@@ -67,13 +67,13 @@ def test_it_does_not_claim_the_file_is_open(view, monkeypatch):
     아니라 **단정하는 꼴**이 없는지 본다(읽기 전용 문구는 test_v238_view2 가 본다)."""
     title, text = _try_save(view, monkeypatch, "b")
     assert "열려 있으므로" not in text and "열려" not in title, (title, text)
-    assert text.endswith("파일을 닫거나 권한을 확인한 후 다시 시도하세요."), text
+    assert text.startswith("다른 프로그램에서 사용 중인지, 쓰기 권한이 있는지 확인하세요.\n"), text
     assert "닫은" not in text, text
 
 
 def test_it_says_what_actually_happened(view, monkeypatch):
-    _title, text = _try_save(view, monkeypatch, "b")
-    assert text.startswith("파일을 저장할 수 없습니다."), text
+    title, _text = _try_save(view, monkeypatch, "b")
+    assert title == "저장할 수 없음"
 
 
 @pytest.mark.parametrize("side, label", [("a", "A"), ("b", "B")])

@@ -224,7 +224,7 @@ class FolderCompareView(QWidget):
         self.diff_only_btn.setFixedHeight(36)
         self.diff_only_btn.setFont(ui_font(10))
         self.diff_only_btn.setEnabled(False)   # A/B 폴더 모두 등록되면 활성화
-        self.diff_only_btn.setToolTip("동일한 파일을 숨기고 변경 · 값 외 차이 · 한쪽에만 있는 파일만 표시합니다")
+        self.diff_only_btn.setToolTip("동일한 파일 숨기기")
         self.diff_only_btn.toggled.connect(self._on_diff_only_toggled)
         toolbar.addWidget(self.diff_only_btn)
 
@@ -232,7 +232,7 @@ class FolderCompareView(QWidget):
         self.refresh_btn.setFixedHeight(36)
         self.refresh_btn.setFont(ui_font(10))
         self.refresh_btn.setEnabled(False)
-        self.refresh_btn.setToolTip("폴더를 다시 검색하여 목록을 새로 고칩니다")
+        self.refresh_btn.setToolTip("폴더 다시 비교")
         self.refresh_btn.clicked.connect(self._on_refresh)
         toolbar.addWidget(self.refresh_btn)
 
@@ -308,10 +308,6 @@ class FolderCompareView(QWidget):
         title_lbl = QLabel(title)
         title_lbl.setFont(ui_font(10, bold=True))
         header.addWidget(title_lbl)
-        hint = QLabel("  폴더를 여기에 끌어다 놓으세요")
-        hint.setStyleSheet("color: #888; font-size: 9pt;")
-        hint.setFont(ui_font(9))
-        header.addWidget(hint)
         header.addStretch()
         lay.addLayout(header)
 
@@ -337,7 +333,7 @@ class FolderCompareView(QWidget):
         merge_btn.setFixedSize(32, 32)
         merge_btn.setIconSize(QSize(18, 18))
         merge_btn.setEnabled(False)
-        merge_btn.setToolTip(f"{side.upper()} 폴더로 병합 준비된 파일을 복사합니다")
+        merge_btn.setToolTip(f"병합 준비된 파일을 {side.upper()} 폴더로 복사")
         merge_btn.clicked.connect(lambda _=False, s=side: self._merge_execute(s))
 
         path_row.addWidget(pe)
@@ -998,7 +994,7 @@ class FolderCompareView(QWidget):
             self._syncing = False
         self._update_merge_btn()
         self.status.showMessage(
-            f"병합 준비: 파일 {len(self._staged_files)}개  | [병합 실행]을 클릭하면 복사됩니다.")
+            f"병합 준비: 파일 {len(self._staged_files)}개  | [병합 실행]을 클릭하세요.")
 
     def _unstage_files(self, eidxs):
         if self._refuse_while_merging():
@@ -1094,9 +1090,9 @@ class FolderCompareView(QWidget):
     def _refuse_changed_plan(self, rels):
         QMessageBox.warning(
             self, "병합 실행",
-            f"병합 준비 후 파일 {len(rels)}개가 추가되거나 삭제되어 복사를 중단했습니다.\n"
+            f"파일 {len(rels)}개가 추가되거나 삭제되어 복사를 중단했습니다.\n"
             + "\n".join(rels[:10])
-            + "\n\n목록을 새로 고칩니다. 병합 준비를 확인한 후 다시 실행하세요.")
+            + "\n\n병합 준비를 확인한 후 다시 실행하세요.")
         self.rescan_keep_staged()
 
     def _on_merge_done(self, done, fails, merged_rels, dest, rels):
@@ -1120,8 +1116,8 @@ class FolderCompareView(QWidget):
         if fails:
             # after 에 맡기지 않는다 — 스캔이 겹치면 낡은 after 는 버려져 실패를 알리지 못한다
             QMessageBox.warning(
-                self, "병합 일부 실패",
-                f"파일 {done}개를 복사했습니다.\n복사하지 못한 파일 {len(fails)}개:\n" + "\n".join(fails[:10]))
+                self, "병합 일부 실패" if done else "병합 실패",
+                f"파일 {f'{done + len(fails)}개 중 ' if done else ''}{len(fails)}개를 복사하지 못했습니다.\n" + "\n".join(fails[:10]))
 
     def _on_merge_error(self, msg: str):
         self._merging = False

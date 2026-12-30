@@ -953,11 +953,11 @@ class TableEditError(ValueError):
     explained = True                 # 문구를 그대로 보인다(file_errors.explained)
 
 
-_KEEP_ONE = "표에서 삭제할 행 중 하나 이상을 병합 준비에서 제외한 후 다시 저장하세요."
+_KEEP_ONE = "삭제할 행 중 하나 이상의 병합 준비를 취소한 후 다시 저장하세요."
 
 
 def _refuse(root, why):
-    raise TableEditError(f"표 '{root.get('displayName') or root.get('name')}' {why}\n원본 파일은 변경되지 않았습니다.")
+    raise TableEditError(f"표 '{root.get('displayName') or root.get('name')}' {why}")
 
 
 def read_tables(zin, sheet_path) -> list:
@@ -1069,14 +1069,14 @@ def _rename_headers(root, patches, del_cols, dele) -> dict:
     renamed = {}
     for ref, col, _new in todo:
         old, new = _col_name(col.get("name")), after[id(col)]
-        why = ("빈 값으로 변경할 수 없습니다. Excel 표의 머리글은 비워 둘 수 없습니다." if not new else
-               f"'{new}'(으)로 변경할 수 없습니다. 같은 표에 동일한 이름의 열이 있습니다."
+        why = ("빈 값으로 변경할 수 없습니다." if not new else
+               f"'{new}'(으)로 변경할 수 없습니다. 같은 이름의 열이 있습니다."
                if count[new.casefold()] > 1 else None)
         if why and query:
             continue
         if why:
             _refuse(root, f"의 머리글 셀 {ref}('{old}')을(를) {why}\n"
-                          "해당 셀을 병합 준비에서 제외한 후 다시 저장하세요.")
+                          "해당 셀의 병합 준비를 취소한 후 다시 저장하세요.")
         col.set("name", _xstring(new))
         renamed[old] = new
     return renamed

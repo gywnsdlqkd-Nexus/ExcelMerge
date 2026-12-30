@@ -237,7 +237,7 @@ def test_failed_check_is_muted_not_highlighted(win, qapp):
     win._on_update_state(None)
     qapp.processEvents()
     assert win.update_btn.property("hasUpdate") == "false"
-    assert "확인합니다" in win.update_btn.toolTip()
+    assert "업데이트 확인" in win.update_btn.toolTip()
 
 
 def test_manual_check_updates_the_highlight(win, monkeypatch, qapp):
@@ -322,5 +322,5 @@ def test_update_prompt_is_two_short_lines(win, monkeypatch):
                      silent=False)
     assert seen, "확인 창이 뜨지 않았다"
     msg = seen[0]
-    assert msg == "새 버전(v999)을 사용할 수 있습니다.\n지금 업데이트하시겠습니까?", repr(msg)
+    assert msg == "새 버전(v999)을 설치하고 프로그램을 다시 시작하시겠습니까?", repr(msg)
     assert "##" not in msg and "**" not in msg, "릴리스 노트가 창에 새어 나왔다"

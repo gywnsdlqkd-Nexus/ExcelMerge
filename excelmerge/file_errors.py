@@ -23,22 +23,20 @@ _SHARE_ALL = 7
 _OS_ERROR = re.compile(r"\(os error (\d+)\)")
 _ERRNO = {errno.ENOENT: 2, errno.EACCES: 5, errno.EPERM: 5, errno.ENOSPC: 112, errno.ENOTDIR: 267}
 
-_USED = ("다른 프로그램에서 사용 중인 파일입니다.", "해당 프로그램에서 파일을 닫은 후 다시 시도하세요.")
-_MISSING = ("파일을 찾을 수 없습니다.", "파일이 이동되거나 삭제되지 않았는지 확인하세요.")
-_OFFLINE = ("드라이브 또는 네트워크 위치에 연결할 수 없습니다.", "연결 상태를 확인한 후 다시 시도하세요.")
-_FULL = ("디스크 공간이 부족합니다.", "파일 위치와 임시 폴더가 있는 드라이브의 여유 공간을 확인하세요.")
-_LONG = ("경로가 너무 깁니다.", "상위 폴더로 옮기거나 폴더 이름을 줄인 후 다시 시도하세요.")
+_USED = ("다른 프로그램에서 사용 중인 파일입니다.", "파일을 닫은 후 다시 시도하세요.")
+_MISSING = ("파일을 찾을 수 없습니다.", "경로를 확인하세요.")
+_OFFLINE = ("드라이브 또는 네트워크 위치에 연결할 수 없습니다.", "연결 상태를 확인하세요.")
+_FULL = ("디스크 공간이 부족합니다.", "파일 위치와 임시 폴더 드라이브의 여유 공간을 확인하세요.")
+_LONG = ("경로가 너무 깁니다.", "폴더 이름을 줄이거나 상위 폴더로 옮기세요.")
 _NO_READ = ("파일에 접근할 수 없습니다.", "읽기 권한이 있는지 확인하세요.")
 _CODES = {2: _MISSING, 3: _MISSING, 123: _MISSING, 161: _MISSING, 5: _NO_READ, 32: _USED, 33: _USED, 1224: _USED,
           112: _FULL, 39: _FULL, 206: _LONG,
           **dict.fromkeys((21, 51, 53, 55, 59, 64, 65, 67, 121, 1167, 1203, 1231, 1232), _OFFLINE)}
-_NO_WRITE = ("다른 프로그램에서 사용 중이거나 쓰기 권한이 없을 수 있습니다.",
-             "파일을 닫거나 권한을 확인한 후 다시 시도하세요.")
+_NO_WRITE = ("다른 프로그램에서 사용 중이거나 쓰기 권한이 없을 수 있습니다.", "파일을 닫거나 권한을 확인하세요.")
 _BROKEN = ("파일이 손상되었거나 일부가 누락되었습니다.", "원본 파일을 다시 복사하거나 다운로드하세요.")
-_MID_WRITE = ("파일이 손상되었거나 저장 중에 읽었을 수 있습니다.",
-              "잠시 후 새로고침(F5)하고, 같은 오류가 나오면 원본 파일을 확인하세요.")
-_MAYBE_BROKEN = "지원하지 않는 내용이 포함되어 있거나 파일이 손상되었을 수 있습니다. Excel에서 파일이 열리는지 확인하세요."
-_RESAVE = "Excel에서 파일을 열 수 있으면 Excel 통합 문서(.xlsx)로 저장한 후 다시 비교하세요."
+_MID_WRITE = ("파일이 손상되었거나 저장 중일 수 있습니다.", "잠시 후 새로고침(F5)하세요.")
+_MAYBE_BROKEN = "파일이 손상되었거나 지원하지 않는 내용이 있을 수 있습니다. Excel에서 열리는지 확인하세요."
+_RESAVE = "Excel에서 열리면 .xlsx로 저장한 후 다시 비교하세요."
 
 
 class Failure(str):
@@ -88,7 +86,7 @@ def _system(code: int, path: str):
         if root and not os.path.isdir(root + os.sep):
             return _OFFLINE
         if len(full) >= 260:
-            return ("파일을 찾을 수 없습니다. 경로가 너무 길어 열지 못했을 수 있습니다.", _LONG[1])
+            return ("파일을 찾을 수 없거나 경로가 너무 깁니다.", _LONG[1])
     return _CODES.get(code)
 
 
@@ -128,7 +126,7 @@ def _content(exc, path: str):
         return "", ""
     ole, zipped = head == b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", head[:4] == b"PK\x03\x04"
     if ole and _encrypted(path):
-        return "암호화된 통합 문서입니다.", "Excel에서 암호 또는 권한 보호를 해제하고 저장한 후 다시 비교하세요."
+        return "암호화된 통합 문서입니다.", "Excel에서 보호를 해제하고 저장한 후 다시 비교하세요."
     if zipped and not zipfile.is_zipfile(path):
         return _BROKEN
     if zipped and isinstance(exc, (zipfile.BadZipFile, zlib.error)):
@@ -184,10 +182,18 @@ def raw(exc) -> str:
 
 def _failure(head: str, path: str, exc, reason) -> Failure:
     cause, todo = reason
-    body = f"{cause} {todo}" if cause else f"{todo + chr(10) if todo else ''}오류 정보: {raw(exc)}"
+    body = f"{cause} {todo}" if cause else todo if exc is None else f"{todo + chr(10) if todo else ''}오류 정보: {raw(exc)}"
     out = Failure(f"{head}\n{path}\n\n{body}" if path else f"{head}\n\n{body}")
     name = os.path.basename(path)
     out.line = head.rstrip(".") + (f": {name}" if name else "") + (f"  | {cause}" if cause else "")
+    return out
+
+
+def _told(exc) -> Failure:
+    """이미 완결된 문장을 담은 예외 — 창에는 그 문장 그대로, 상태바에는 첫 줄만."""
+    out = Failure(str(exc))
+    line = out.split("\n")[0]
+    out.line = (line.rpartition(". ")[0] or line if line.endswith(":") else line).rstrip(".")     # '… 보관 위치:' 는 창에만
     return out
 
 
@@ -195,14 +201,14 @@ def read_failure(exc, path: str = "", who: str = "", shown: str = ""):
     """읽기 실패 안내. who = 'A 파일을' 처럼 조사까지, shown = 사본을 읽었을 때 사용자가 아는 경로.
     이미 완결된 문장을 담은 예외(explained)는 그 문장 그대로다."""
     if getattr(exc, "explained", False) is True:
-        return str(exc)
+        return _told(exc)
     return _failure(f"{who or '파일을'} 불러오지 못했습니다.", shown or path, exc, read_reason(exc, path))
 
 
 def save_failure(exc, path: str, sources=()):
     """저장 실패 안내. sources = 값과 서식을 가져오는 파일 — 그 파일 때문이면 그 파일로 알린다."""
     if getattr(exc, "explained", False):
-        return str(exc)
+        return _told(exc)
     source = getattr(exc, "filename", None)
     if source and source in sources:
         return _failure("값을 가져올 파일을 불러오지 못했습니다.", source, exc, read_reason(exc, source))
@@ -235,7 +241,7 @@ def folder_failure(path: str):
     if code == 267:
         reason = "폴더가 아닌 파일입니다.", "비교할 폴더를 선택하세요."
     elif code == 5 or not _system(code, path):
-        reason = "폴더를 열 수 없습니다.", "접근 권한을 확인하세요."
+        reason = "폴더에 접근할 수 없습니다.", "접근 권한을 확인하세요."
     else:
         cause, todo = _system(code, path)
         reason = cause.replace("파일을 찾을", "폴더를 찾을"), todo.replace("파일이", "폴더가")
@@ -256,7 +262,7 @@ def path_failure(path: str) -> Failure:
     """경로 입력란에 넣은 경로가 파일도 폴더도 아니다."""
     reason = _system(_open_code(path, _READ), path)
     if reason in (None, _MISSING):
-        reason = "입력한 파일 또는 폴더가 없습니다.", "경로를 확인하세요."
+        return _failure("파일 또는 폴더를 찾을 수 없습니다.", path, None, ("", "경로를 확인하세요."))
     return _failure("경로를 찾을 수 없습니다.", path, None, reason)
 
 
@@ -266,16 +272,15 @@ def download_reason(exc) -> str:
     import ssl
     import urllib.error
     if isinstance(exc, urllib.error.HTTPError) and exc.code == 407:
-        return "프록시 서버의 인증이 필요하여 업데이트 파일을 받지 못했습니다(HTTP 407). 네트워크 관리자에게 문의하세요."
+        return "프록시 서버의 인증이 필요합니다(HTTP 407). 네트워크 관리자에게 문의하세요."
     if isinstance(exc, urllib.error.HTTPError):
         return f"서버에서 업데이트 파일을 받지 못했습니다(HTTP {exc.code}). 잠시 후 다시 시도하세요."
     if _code(exc) in (112, 39):
         return " ".join(_FULL)
     if isinstance(exc, ssl.SSLCertVerificationError) or isinstance(getattr(exc, "reason", None), ssl.SSLCertVerificationError):
-        return ("서버의 보안 인증서를 확인하지 못했습니다. PC의 날짜와 시간이 맞는지 확인하고, "
-                "같은 오류가 나오면 네트워크 관리자에게 문의하세요.")
+        return "서버의 보안 인증서를 확인하지 못했습니다. PC의 날짜와 시간을 확인하세요."
     if isinstance(exc, PermissionError):
-        return "임시 폴더의 설치 파일에 접근하지 못했습니다. 임시 폴더의 읽기 및 쓰기 권한을 확인하세요."
+        return "임시 폴더에 접근하지 못했습니다. 폴더의 권한을 확인하세요."
     if isinstance(exc, (ssl.SSLError, urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException)):
-        return "서버에 연결하지 못했거나 연결이 끊겼습니다. 네트워크 연결을 확인한 후 다시 시도하세요."
+        return "서버에 연결하지 못했습니다. 네트워크 연결을 확인하세요."
     return str(exc) if getattr(exc, "explained", False) else f"오류 정보: {raw(exc)}"

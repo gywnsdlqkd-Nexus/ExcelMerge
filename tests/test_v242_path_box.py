@@ -160,7 +160,7 @@ def test_no_says_only_what_is_true(win, files, ask):
     v._save_staged("b")
     ask.until = lambda: _reloaded(v)
     _enter(v, "b", other)
-    assert not v.pending_cells() and v.status.currentMessage() == "파일 변경이 취소되었습니다."
+    assert not v.pending_cells() and v.status.currentMessage() == "파일 변경 취소됨"
 
 
 # ── Enter 를 누르기 전 ────────────────────────────────────────────────────────────
@@ -680,7 +680,7 @@ def test_three_way_clearing_a_box_and_f5_while_comparing(win, files):
     v.panel_b.path_edit.setText("")
     v.refresh_btn.click()
     _wait(lambda: False, 1.0)
-    assert v.status.progress is None and "모두 선택하면" in v.status.currentMessage()
+    assert v.status.progress is None and "모두 선택하세요" in v.status.currentMessage()
 
 
 def test_three_way_the_cursor_in_the_find_box_does_not_move_to_a_path(win, files):

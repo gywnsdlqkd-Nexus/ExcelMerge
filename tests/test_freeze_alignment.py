@@ -331,17 +331,26 @@ def _assert_cols_aligned(dv, tag):
     assert _col_x(top, ca, ta) == _col_x(ta, ca), f"{tag}: 고정 행 띠가 본체와 어긋난다"
 
 
+def _resize_even(dv, qapp, w, h):
+    """창 크기를 바꾸되 두 패널의 폭을 같게 한다 — 나눌 폭이 홀수면 A 가 1px 넓어 끝 열의 자리가 1px 다르다."""
+    win = dv.window()
+    win.resize(w, h); qapp.processEvents()
+    if dv.panel_a.width() != dv.panel_b.width():
+        win.resize(win.width() + 1, h); qapp.processEvents()
+    assert dv.panel_a.width() == dv.panel_b.width(), "전제: 두 패널의 폭이 같아야 한다"
+
+
 @pytest.mark.parametrize("src", ["a", "b"])
 def test_columns_stay_aligned_when_window_grows_and_shrinks(wide, qapp, src):
     dv = wide
-    win = dv.window()
+    _resize_even(dv, qapp, 900, 600)
     bar = (dv.panel_a if src == "a" else dv.panel_b).table.horizontalScrollBar()
     bar.setValue(bar.maximum()); qapp.processEvents()
     _assert_cols_aligned(dv, "처음")
     for i in range(3):
-        win.resize(1900, 1000); qapp.processEvents()
+        _resize_even(dv, qapp, 1900, 1000)
         _assert_cols_aligned(dv, f"키움 {i}")
-        win.resize(900, 600); qapp.processEvents()
+        _resize_even(dv, qapp, 900, 600)
         _assert_cols_aligned(dv, f"줄임 {i}")
         ta = dv.panel_a.table
         # 줄인 뒤에는 끝이 아니므로 첫 열이 열 경계에 딱 맞아야 한다(중간에 걸치지 않는다).

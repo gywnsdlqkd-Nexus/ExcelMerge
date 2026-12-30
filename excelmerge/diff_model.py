@@ -445,7 +445,7 @@ class DiffTableModel(QAbstractTableModel):
             return DIFF_COLORS[status]
         if role == Qt.ToolTipRole:
             note = self._noted.get((r, c))
-            return note and cell_tip(note, self._note_names, (r, c) in self._formula_only)
+            return note and cell_tip(note, self._note_names)
         if role == Qt.ForegroundRole:
             # 수식으로 계산된 값 셀은 파랑 폰트로 구분(기본 델리게이트가 비선택 셀에 적용).
             # 변경 문자 구간의 빨강은 델리게이트(diff_char_ranges 경로)가 별도로 덮어쓴다.
@@ -500,8 +500,7 @@ class DiffTableModel(QAbstractTableModel):
                 return HEADER_NORMAL_BG
             if role == Qt.ToolTipRole:
                 if self.one_sided_col(section):
-                    return ("이 열은 한쪽 파일에만 있습니다. 반대쪽 파일에는 "
-                            "같은 이름의 열이 없습니다.")
+                    return "한쪽 파일에만 있는 열입니다."
                 return None
             if role == Qt.ForegroundRole:
                 return HEADER_EXCL_FG if (section in self._excluded

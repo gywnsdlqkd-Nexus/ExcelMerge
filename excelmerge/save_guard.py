@@ -22,13 +22,13 @@ from .loaders import uncached_formulas
 # 통합문서(44차에 37개)를 먼저 열어 둔 Excel 에서는 fullCalcOnLoad 를 둔 자동 계산 저장본도 다시 계산되지 않는다
 # (숨은 Excel 실측). 그래서 '열 때 다시 계산됩니다' 만 쓰면 사실과 다른 경우가 있다 — 그 경우와 F9 를 함께
 # 알린다(검수 보완 2회차 F5).
-RECALC_NOTE = ("수식 결과는 Excel에서 파일을 열 때 다시 계산됩니다. "
-               "Excel이 수동 계산 모드인 경우 F9 키를 눌러 다시 계산한 후 저장하세요.")
+RECALC_NOTE = "수식은 Excel에서 열 때 다시 계산됩니다(수동 계산 모드는 F9)."
 # 수동 계산 통합문서는 Excel 이 fullCalcOnLoad 를 따르지 않는다 — 혼자 열면 수식 결과가 옛 값이다(숨은 Excel 실측,
 # 44차 Data_AttendanceReward_CS). 계산 방식은 기획자가 큰 표의 속도를 위해 고른 설정이라 바꾸지 않고 알린다.
-# 자동 계산 통합문서가 먼저 열린 Excel 에서는 계산되기도 하므로 '되지 않을 수 있습니다' 로 쓴다.
-MANUAL_CALC_NOTE = ("이 통합 문서는 수동 계산 모드로 설정되어 있어 수식 결과가 자동으로 업데이트되지 않을 수 있습니다. "
-                    "Excel에서 F9 키를 눌러 다시 계산한 후 저장하세요.")
+MANUAL_CALC_NOTE = "수동 계산 모드인 통합 문서입니다. Excel에서 F9 키로 계산한 후 저장하세요."
+# 저장한 파일 · 비교 중인 파일이 달라 저장하지 않을 때와, 결과가 없는 수식 때문에 물을 때 — 2파일 · 3파일 공용
+PATH_CHANGED = "입력한 경로가 비교 중인 파일과 다릅니다.\n새로고침(F5)하거나 이전 경로로 되돌리세요."
+_HOW_TO_CALC = "값을 병합하려면 가져올 파일을 Excel에서 저장한 후 다시 비교하세요."
 _EXAMPLES = 3
 
 
@@ -64,25 +64,21 @@ def ref_breaks_text(breaks) -> str:
     """저장 전 질문의 본문 — 해당하는 것만 한 문단씩(breaks = xlsx_writer.SaveRisks)."""
     parts = []
     if breaks:
-        parts.append(f"삭제되는 행을 참조하는 수식 {len(breaks)}개에 #REF! 오류가 발생합니다.\n"
-                     f"예: {_examples([_example(b) for b in breaks])}\n"
-                     "위 수식을 참조하는 다른 수식에도 오류가 발생할 수 있습니다.")
+        parts.append(f"행 삭제로 수식 {len(breaks)}개와 이를 참조하는 수식에 #REF! 오류가 발생합니다.\n"
+                     f"예: {_examples([_example(b) for b in breaks])}")
     unmoved, lost = getattr(breaks, "unmoved", ()), getattr(breaks, "lost", ())
     if unmoved:
-        parts.append(f"삭제되는 행의 영향을 받는 {_unmoved_names(unmoved)}의 범위는 자동으로 조정되지 않습니다.\n"
-                     "저장한 파일에 다른 행의 데이터가 표시될 수 있으므로 Excel에서 범위를 확인하세요.")
+        parts.append(f"{_unmoved_names(unmoved)}의 범위는 행 삭제에 맞춰 조정되지 않습니다.\n"
+                     "저장한 후 Excel에서 범위를 확인하세요.")
     if lost:
-        parts.append(f"배열 수식의 결과 셀 {len(lost):,}개는 Excel에서 다시 계산되어 병합한 값이 유지되지 않습니다.\n"
-                     f"예: {_examples(lost)}\n"
-                     "저장한 후 Excel에서 계산 결과를 확인하세요.")
+        parts.append(f"배열 수식의 결과 셀 {len(lost):,}개는 Excel에서 다시 계산되어 병합한 값이 사라집니다.\n"
+                     f"예: {_examples(lost)}")
     blank = getattr(breaks, "blank", ())
     if blank:
-        parts.append(f"가져올 수식 {len(blank):,}개는 수식으로 저장할 수 없고 계산 결과도 저장되어 있지 않아 빈 셀이 됩니다.\n"
-                     f"예: {_examples(blank)}\n"
-                     "값을 가져올 파일을 Excel에서 열어 저장한 후 다시 비교하면 계산 결과를 병합할 수 있습니다.")
+        parts.append(f"수식 {len(blank):,}개에 계산 결과가 없어 빈 셀로 저장됩니다.\n"
+                     f"예: {_examples(blank)}\n" + _HOW_TO_CALC)
     if getattr(breaks, "rest", 0):
-        parts.append(f"배열 수식 {breaks.heads:,}개는 첫 셀이 값으로 대체되어 "
-                     f"나머지 셀 {breaks.rest:,}개도 더 이상 계산되지 않습니다.")
+        parts.append(f"배열 수식 {breaks.heads:,}개가 값으로 대체되어 나머지 셀 {breaks.rest:,}개도 계산되지 않습니다.")
     if getattr(breaks, "formulas", 0):
         parts.append(formulas_text(breaks.formulas))
     return "\n\n".join([*parts, "계속 저장하시겠습니까?"])
@@ -106,7 +102,7 @@ def unmoved_note(worker) -> str:
         unmoved = getattr(worker, "unmoved", None)
     except RuntimeError:
         unmoved = None
-    return (f"\n\n{_unmoved_names(unmoved)}의 범위는 조정되지 않았습니다. Excel에서 범위를 확인하세요."
+    return (f"\n\n{_unmoved_names(unmoved)}의 범위는 조정되지 않았습니다. Excel에서 확인하세요."
             if unmoved else "")
 
 
@@ -134,10 +130,9 @@ def uncached_text(cells) -> str:
     """cells = [(셀 이름, 수식 본문)] — 가져올 칸 중 계산 결과가 저장되지 않은 수식."""
     where, body = cells[0]
     more = " …" if len(cells) > 1 else ""
-    return (f"가져올 셀 중 수식 {len(cells):,}개에 계산 결과가 저장되어 있지 않습니다. "
-            "계속하면 해당 셀은 빈 셀로 저장됩니다.\n"
-            f"예: {where} ={body[:80]}{more}\n\n"
-            "값을 가져올 파일을 Excel에서 열어 저장한 후 다시 비교하면 계산 결과를 병합할 수 있습니다.\n"
+    return (f"수식 {len(cells):,}개에 계산 결과가 없어 빈 셀로 저장됩니다.\n"
+            f"예: {where} ={body[:80]}{more}\n"
+            f"{_HOW_TO_CALC}\n\n"
             "빈 셀로 저장하시겠습니까?")
 
 
@@ -150,7 +145,7 @@ def confirm_uncached(view, cells, note: str = "") -> bool:
                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
     if ans == QMessageBox.Yes:
         return True
-    view.status.showMessage("저장이 취소되었습니다. 계산 결과가 없는 수식이 포함되어 있습니다.")
+    view.status.showMessage("저장 취소됨")
     return False
 
 
@@ -169,12 +164,12 @@ def uncached_sources(sheets, layout, paths: dict) -> list:
     return out
 
 
-def _declined(breaks) -> str:
-    return "저장이 취소되었습니다. " + (
-        "수식 참조 오류가 발생하는 행 삭제가 포함되어 있습니다." if breaks else
-        "행 삭제에 맞춰 조정되지 않는 범위가 있습니다." if getattr(breaks, "unmoved", ()) else
-        "배열 수식의 결과 셀이 포함되어 있습니다." if getattr(breaks, "lost", ()) else
-        "계산 결과가 없는 수식이 포함되어 있습니다.")
+def _stopped(breaks) -> str:
+    return "저장이 취소되었습니다.\n원인: " + (
+        "수식 참조 오류" if breaks else
+        "행 삭제에 맞춰 조정되지 않는 범위" if getattr(breaks, "unmoved", ()) else
+        "배열 수식의 결과 셀" if getattr(breaks, "lost", ()) else
+        "계산 결과가 없는 수식")
 
 
 def on_two_way_ref_breaks(view, side, worker, breaks):
@@ -188,13 +183,12 @@ def on_two_way_ref_breaks(view, side, worker, breaks):
     view.status.discard_progress(view._save_owner)     # '저장 중...' 도 — 답한 뒤 저장을 시작하지 못할 수 있다
     view._set_buttons_enabled(True)
     if view._closing:                        # 닫는 중 — 물을 화면이 없다. 쓰지 않는다.
-        QMessageBox.warning(view, "저장 중단",
-                            _declined(breaks) + "\n\n" + ref_breaks_text(breaks).splitlines()[0])
+        QMessageBox.warning(view, "저장 중단", _stopped(breaks))
         return
     if ask_ref_breaks(view, breaks):
         view._save_staged(side, allow_ref_breaks=True)
     else:
-        view.status.showMessage(_declined(breaks))
+        view.status.showMessage("저장 취소됨")
     # 저장 중에 미뤄 둔 비교 — '예' 라도 그 사이 경로나 파일이 바뀌었으면 저장은 시작되지 않는다
     if getattr(view, "_compare_after_save", False) and not view._save_in_flight:
         view._run_compare()
@@ -207,14 +201,13 @@ def on_three_way_ref_breaks(view, role, worker, breaks):
     view.status.discard_progress(view._save_owner)     # '저장 중...' 도 — 답한 뒤 저장을 시작하지 못할 수 있다
     view._set_buttons_enabled(True)
     if view._closing:
-        QMessageBox.warning(view, "저장 중단",
-                            _declined(breaks) + "\n\n" + ref_breaks_text(breaks).splitlines()[0])
+        QMessageBox.warning(view, "저장 중단", _stopped(breaks))
         return
     if ask_ref_breaks(view, breaks):
         # P4V '결과에 빠지는 변경' 질문은 이미 답했다 — 다시 묻지 않는다.
         view._save(role, allow_ref_breaks=True)
     else:
-        view.status.showMessage(_declined(breaks))
+        view.status.showMessage("저장 취소됨")
     # 저장 중에 미뤄 둔 다시 열기 — 2파일과 같다
     if getattr(view, "_session_after_save", False) and not view._save_in_flight:
         view._start_session()

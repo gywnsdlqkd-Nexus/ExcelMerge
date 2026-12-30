@@ -261,7 +261,7 @@ def test_a_value_that_replaces_a_number_with_nothing_or_an_error_is_counted(tmp_
     got = merge(a, b, out)
     assert (got.result.blanks, got.result.errors, len(got.result.values)) == (1, 1, 3)
     assert isinstance(sim.values(out, "S")[2][2], ErrorText)
-    assert ("값으로 저장된 수식: 셀 3개 (사용자 정의 함수 3개) · 빈 셀로 대체: 셀 1개 · 오류 값으로 대체: 셀 1개"
+    assert ("값만 저장: 수식 3개(사용자 정의 함수) · 그중 빈 셀로 대체 1개, 오류 값으로 대체 1개"
             in merge_notes.formula_result_text(got.result))
 
 

@@ -217,10 +217,14 @@ def test_the_verifier_names_both_references(book, monkeypatch):
     import excelmerge.xlsx_writer as W
     monkeypatch.setattr(W, "_strip_dangling_refs",
                         lambda name, data, dropped: data)
+    logged = []
+    monkeypatch.setattr(W.log, "warning", lambda text, *a, **k: logged.append(text % a))
     with pytest.raises(ValueError) as e:
         _save(book)
     msg = str(e.value)
-    assert "[Content_Types].xml" in msg and "workbook.xml.rels" in msg, msg
+    assert "[Content_Types].xml" in msg and len(msg.splitlines()) == 2, msg      # 창에는 첫 항목만
+    log, = [t for t in logged if t.startswith("저장 결과가 다릅니다")]
+    assert "[Content_Types].xml" in log and "workbook.xml.rels" in log, log
 
 
 def test_a_clean_package_reports_nothing(book):

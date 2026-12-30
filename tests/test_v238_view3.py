@@ -252,7 +252,7 @@ def test_new_row_with_a_busy_cell_is_refused_whole(win, tmp_path):
     _stage(view, [(r, 1)], "r>b")
     _stage(view, _cells(view, "5"), "b>l")
     assert view._targets["l"] == ({}, {})
-    assert "행 전체를 함께 병합" in win.dialogs[-1][1]
+    assert "같은 행에 다른 방향의 병합 준비" in win.dialogs[-1][1]
     # 물리지 않은 행과 함께 고르면 그 행만 — 몇 행이 왜 빠졌는지와 실제 칸 수를 알린다
     msg = _stage(view, _cells(view, "5") + _cells(view, "6"), "b>l")
     assert "병합 준비: 셀 3개" in msg and "행 1개(5) 제외됨" in msg, msg
@@ -278,12 +278,12 @@ def test_restaged_then_cancelled_saved_cell_is_asked(win, tmp_path, discard_answ
     _save(view)
     msg = _stage(view, [(1, 1)], again)
     if again == "l>b":                                # 이미 저장한 것과 같다 — 준비로 세지 않는다
-        assert view.pending_cells() == 0 and "이미" in msg and not view._dirty_t["b"]
+        assert view.pending_cells() == 0 and "이미 저장된 셀입니다" in msg and not view._dirty_t["b"]
     _unstage(view, [(1, 1)])
     assert view.pending_cells() == 0 and view.unmerged_unsaved() == 1
     discard_answer.answer = False
     view._run_refresh()
-    assert "병합을 취소한 셀 1개" in discard_answer.calls[-1][1]
+    assert "셀 1개의 병합 취소" in discard_answer.calls[-1][1]
 
 
 def test_undone_target_does_not_block_ctrl_s(win, tmp_path):

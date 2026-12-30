@@ -50,7 +50,7 @@ def test_metadata_survives_a_key_change_in_three_way(qapp, tmp_path):
     win.status.showMessage("")
     v._on_key_col_changed(1)
     _wait(lambda: win.status.currentMessage().startswith("비교 완료"))
-    assert "비어 있는 행" not in win.status.currentMessage()
+    assert "키가 중복되거나" not in win.status.currentMessage()
     assert [x[1:] for x in v._matrix[-1]] == [("",) * 3, ("$.version",) * 3, ("",) * 3, ("2", "1", "1")]
     win.close()
 

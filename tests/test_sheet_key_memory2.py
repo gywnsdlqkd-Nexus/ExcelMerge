@@ -362,4 +362,4 @@ def test_key_change_still_reports_dropped_rows(win, tmp_path):
     view._on_key_col_changed(1)                      # ItemID — 중복(100 두 번)
     assert _wait(lambda: view._key_col == 1 and _compared(view))
     msg = view.status.currentMessage()
-    assert msg.startswith("키: ") and "키가 중복되거나 비어 있는 행" in msg, msg
+    assert msg.startswith("키: ") and "키가 중복되거나 없는 행" in msg, msg

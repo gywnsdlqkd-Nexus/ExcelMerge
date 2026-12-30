@@ -80,15 +80,14 @@ class MainWindow(QMainWindow):
 
         new_btn = QPushButton("＋ 새 비교")
         new_btn.setFont(ui_font(9))
-        new_btn.setToolTip("새 탭에서 파일 또는 폴더를 비교합니다")
+        new_btn.setToolTip("새 탭에서 파일 또는 폴더 비교")
         new_btn.setFocusPolicy(Qt.NoFocus)
         new_btn.clicked.connect(self._new_tab)
         corner_lay.addWidget(new_btn)
 
         merge3_btn = QPushButton("＋ 3파일 비교")
         merge3_btn.setFont(ui_font(9))
-        merge3_btn.setToolTip("기준 파일과 두 변경본을 "
-                              "비교하고 병합합니다")
+        merge3_btn.setToolTip("기준 파일과 두 변경본 비교 및 병합")
         merge3_btn.setFocusPolicy(Qt.NoFocus)
         merge3_btn.clicked.connect(lambda: self.open_merge3())
         corner_lay.addWidget(merge3_btn)
@@ -213,14 +212,10 @@ class MainWindow(QMainWindow):
         if available:
             ver = (self._update_manifest or {}).get("version", "")
             self.update_btn.setToolTip(
-                (f"새 버전 v{ver}을(를) 사용할 수 있습니다 (현재 v{__version__})."
-                 if ver else f"새 버전을 사용할 수 있습니다 (현재 v{__version__}).") + "\n"
-                "클릭하여 업데이트를 설치하세요.")
+                f"새 버전 v{ver} 설치 (현재 v{__version__})" if ver else f"새 버전 설치 (현재 v{__version__})")
         else:
             self.update_btn.setToolTip(
-                f"이미 최신 버전입니다 (v{__version__})." if available is False else
-                f"업데이트를 확인합니다 (현재 v{__version__}).\n"
-                "업데이트를 설치하면 프로그램이 다시 시작됩니다.")
+                f"최신 버전입니다 (v{__version__})." if available is False else f"업데이트 확인 (현재 v{__version__})")
         self.update_btn.setProperty("hasUpdate", "true" if available else "false")
         self.update_btn.style().unpolish(self.update_btn)
         self.update_btn.style().polish(self.update_btn)
@@ -547,9 +542,8 @@ class MainWindow(QMainWindow):
             where = f"탭 {tabs}개에 " if window else ""
             lines.append(f"{where}저장하지 않은 병합 준비 셀이 {cells}개 있습니다.")
         if unmerged:
-            lines.append(f"병합을 취소한 셀 {unmerged}개가 아직 파일에 저장되지 않았습니다. "
-                         "저장된 파일에는 병합된 값이 유지됩니다.")
-        lines.append("업데이트를 설치하면 프로그램이 다시 시작됩니다.\n저장하지 않고 설치하시겠습니까?" if update
+            lines.append(confirm.unmerged_line(unmerged))
+        lines.append("저장하지 않고 업데이트를 설치하시겠습니까?" if update
                      else "저장하지 않고 닫으시겠습니까?")
         return confirm.ask_discard(self, "\n".join(lines),
                                    title="업데이트 설치" if update else "창 닫기" if window else "탭 닫기")

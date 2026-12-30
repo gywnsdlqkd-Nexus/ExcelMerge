@@ -236,7 +236,7 @@ def _stage_row_3(view):
 
 def _saved(view):
     return _wait(lambda: not view._saving_now() and not getattr(view, "_save_in_flight", False)
-                 and view.status.currentMessage().startswith(("비교 완료", "저장 완료", "저장이 취소")))
+                 and view.status.currentMessage().startswith(("비교 완료", "저장 완료", "저장 취소")))
 
 
 def test_two_way_no_keeps_the_file(chain_view):
@@ -246,10 +246,10 @@ def test_two_way_no_keeps_the_file(chain_view):
     _stage_row_3(view)
     view._save_staged("b")
     assert _saved(view), view.status.currentMessage()
-    assert len(asked) == 1 and "수식 1개에 #REF!" in asked[0] and "B5 =B4" in asked[0], asked
+    assert len(asked) == 1 and "수식 1개와 이를 참조하는 수식에 #REF!" in asked[0] and "B5 =B4" in asked[0], asked
     with open(b, "rb") as f:
         assert f.read() == before
-    assert view.status.currentMessage().startswith("저장이 취소")
+    assert view.status.currentMessage().startswith("저장 취소")
     assert view._staged, "취소했으니 병합 준비는 그대로"
 
 
@@ -261,7 +261,7 @@ def test_two_way_yes_saves_and_mentions_recalc(chain_view):
     view._save_staged("b")
     assert _wait(lambda: bool(shown)), view.status.currentMessage()
     assert len(asked) == 1
-    assert "수식 결과는 Excel에서 파일을 열 때 다시 계산됩니다" in shown[-1], shown
+    assert "수식은 Excel에서 열 때 다시 계산됩니다" in shown[-1], shown
     clear_values_cache()
     assert [r[0] for r in load_values_any(b)] == ["K", "1", "2", "4"]
     assert _formulas(b, "Data")[3] == ["4", "=#REF!"]
@@ -298,7 +298,7 @@ def test_three_way_view_asks_before_writing(qapp, tmp_path, monkeypatch, yes):
         view._auto_merge()
         view._save()
         assert _wait(lambda: not view._saving_now() and (shown or view.status.currentMessage()
-                                                         .startswith("저장이 취소")))
+                                                         .startswith("저장 취소")))
         assert len(asked) == 1 and "#REF!" in asked[0] and "B4 =B3" in asked[0], asked
         with open(base, "rb") as f:
             same = f.read() == before
@@ -377,10 +377,10 @@ def test_two_way_multi_sheet_asks_once_before_writing_any_sheet(qapp, tmp_path, 
         stage_b_only_row()
         view._save_staged("b")
         assert _wait(lambda: not view._saving_now() and not view._save_in_flight
-                     and (shown or view.status.currentMessage().startswith("저장이 취소"))), \
+                     and (shown or view.status.currentMessage().startswith("저장 취소"))), \
             view.status.currentMessage()
         assert len(asked) == 1, asked
-        assert "수식 2개에 #REF!" in asked[0], asked
+        assert "수식 2개와 이를 참조하는 수식에 #REF!" in asked[0], asked
         if not yes:
             with open(b, "rb") as f:
                 assert f.read() == before, "묻기 전에 어느 시트도 쓰지 않는다"
@@ -481,7 +481,7 @@ def test_a_3d_reference_is_left_alone_like_excel():
 def test_ref_break_question_warns_about_chained_ids():
     from excelmerge import save_guard
     text = save_guard.ref_breaks_text([{"sheet": "E", "cell": "A22", "formula": "=A21+1"}])
-    assert "수식 1개" in text and "다른 수식에도" in text
+    assert "수식 1개" in text and "이를 참조하는 수식에" in text
 
 
 def test_a_sheet_prefixed_range_end_is_still_pulled_like_excel():
@@ -507,7 +507,7 @@ def test_recalc_note_warns_about_an_excel_already_in_manual_mode():
     from excelmerge import save_guard
     assert "열 때 다시 계산됩니다" in save_guard.RECALC_NOTE
     assert "수동 계산" in save_guard.RECALC_NOTE and "F9" in save_guard.RECALC_NOTE
-    assert "되지 않을 수 있습니다" in save_guard.MANUAL_CALC_NOTE
+    assert "수동 계산" in save_guard.MANUAL_CALC_NOTE and "F9" in save_guard.MANUAL_CALC_NOTE
 
 
 # 앞: Excel 로 만든 합성 통합문서의 수식, 뒤: Excel 이 Data 5행을 지운 정답지(검수 보완 3회차 F5).

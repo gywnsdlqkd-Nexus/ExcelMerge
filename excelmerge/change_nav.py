@@ -403,7 +403,7 @@ class ChangeNav:
             if n is not None:
                 head = n.text() + "\n"
             elif i in changed:
-                head = "변경된 시트입니다. 시트를 열면 변경 개수를 표시합니다.\n"
+                head = "변경된 시트입니다.\n"
             else:
                 head = ""
             notes = self._sheet_notes.get(self._sheet_names[i])

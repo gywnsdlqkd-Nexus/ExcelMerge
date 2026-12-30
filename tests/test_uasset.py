@@ -27,7 +27,7 @@ def test_non_ue_magic_falls_back(tmp_path):
     p.write_bytes(b"XXXX" + b"\x00" * 64)          # 잘못된 magic
     m = load_uasset_as_matrix(str(p))
     assert _is_matrix(m) and m[0] == ["field", "value"]
-    assert any("시그니처" in "".join(row) for row in m), m
+    assert any("올바른 uasset 파일이 아닙니다" in "".join(row) for row in m), m
 
 
 def test_valid_magic_garbage_body_no_crash(tmp_path):

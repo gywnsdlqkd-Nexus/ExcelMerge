@@ -376,4 +376,4 @@ def test_unreadable_files_of_another_size_are_reported_and_not_remembered(tmp_pa
 
 def test_filter_tooltip_names_what_it_shows(win, tmp_path):  # noqa: F811
     v = _open_folders(win, *_folders(tmp_path))
-    assert v.diff_only_btn.toolTip() == "동일한 파일을 숨기고 변경 · 값 외 차이 · 한쪽에만 있는 파일만 표시합니다"
+    assert v.diff_only_btn.toolTip() == "동일한 파일 숨기기"

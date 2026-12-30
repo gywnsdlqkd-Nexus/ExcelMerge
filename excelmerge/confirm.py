@@ -11,22 +11,25 @@ from PyQt5.QtWidgets import QMessageBox
 
 
 def discard_text(cells: int) -> str:
-    return f"저장하지 않은 병합 준비 셀이 {cells}개 있습니다.\n변경 내용을 취소하고 계속하시겠습니까?"
+    return f"저장하지 않은 병합 준비 셀 {cells}개를 취소하고 계속하시겠습니까?"
 
 
 def unmerged_text(cells: int, closing: bool = False) -> str:
     """저장한 파일에서 병합을 푼 칸이 아직 파일에 반영되지 않았다(검수 보완 2회차 F1)."""
-    tail = "저장하지 않고 닫으시겠습니까?" if closing else "변경 내용을 취소하고 계속하시겠습니까?"
-    return (f"병합을 취소한 셀 {cells}개가 아직 파일에 저장되지 않았습니다. 저장된 파일에는 병합된 값이 유지됩니다.\n"
-            + tail)
+    tail = "저장하지 않고 닫으시겠습니까?" if closing else "저장하지 않고 계속하시겠습니까?"
+    return f"{unmerged_line(cells)}\n{tail}"
+
+
+def unmerged_line(cells: int) -> str:
+    return f"셀 {cells}개의 병합 취소가 저장되지 않았습니다."
 
 
 def kept_text(what: str, cells: int) -> str:
     """'아니요' 를 고른 뒤의 상태바 안내. 묻는 동안 저장이 끝나 남은 준비가 없을 수 있다."""
-    return f"{what} 취소되었습니다." + (" 병합 준비가 유지됩니다." if cells else "")
+    return f"{what} 취소됨" + ("(병합 준비 유지)" if cells else "")
 
 
-P4V_UNSAVED = "병합 결과 파일이 저장되지 않았습니다. 지금 닫으면 병합이 완료되지 않습니다."
+P4V_UNSAVED = "병합 결과가 저장되지 않아 병합이 완료되지 않습니다."
 
 
 def ask_discard(parent, text: str, title: str = "병합 준비 취소") -> bool:

@@ -158,7 +158,7 @@ def test_p4v_mode_writes_the_result_file_and_auto_stages(win, tmp_path):
     view, l, b, r, res = _open(win, tmp_path, result=True)
     before = open(b, "rb").read()
     msg = view.status.currentMessage()
-    assert "자동 병합 준비됨" in msg, msg
+    assert "자동 병합 준비: 셀 2개" in msg, msg
     assert len(view._staged) == 2                 # 1행의 V(왼쪽)·W(오른쪽) — 충돌은 빼고
     _save(view)
     assert _vals(res) == [H, ["1", "A", "P"], ["2", "b", "q"], ["3", "c", "r"]]

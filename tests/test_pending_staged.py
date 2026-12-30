@@ -458,12 +458,12 @@ def test_p4v_unmerge_after_saving_result_asks_before_close(win, tmp_path, discar
     discard_answer.answer = False
     win._close_view(view)
     assert win.tabs.indexOf(view) >= 0, "병합을 푼 칸을 저장하지 않았는데 묻지 않고 닫았다"
-    assert "병합을 취소한 셀 1개" in discard_answer.calls[-1][1]
+    assert "셀 1개의 병합 취소" in discard_answer.calls[-1][1]
     n = len(discard_answer.calls)
     assert not win._confirm_close([view], window=True)
-    assert len(discard_answer.calls) == n + 1 and "병합을 취소한 셀 1개" in discard_answer.calls[-1][1]
+    assert len(discard_answer.calls) == n + 1 and "셀 1개의 병합 취소" in discard_answer.calls[-1][1]
     view._run_refresh()                    # F5 도 묻고, 아니요면 그대로
-    assert "병합을 취소한 셀 1개" in discard_answer.calls[-1][1]
+    assert "셀 1개의 병합 취소" in discard_answer.calls[-1][1]
     assert view.unmerged_unsaved() == 1
     # Ctrl+Z 로 되돌리면 푼 것이 없다
     view._undo_last()
@@ -524,9 +524,9 @@ def test_p4v_unmerge_same_cell_on_two_sheets_counts_both(win, tmp_path, discard_
     discard_answer.answer = False
     n = len(discard_answer.calls)
     assert not win._confirm_close([view], window=True)
-    assert len(discard_answer.calls) == n + 1 and "병합을 취소한 셀 1개" in discard_answer.calls[-1][1]
+    assert len(discard_answer.calls) == n + 1 and "셀 1개의 병합 취소" in discard_answer.calls[-1][1]
     view._run_refresh()
-    assert "병합을 취소한 셀 1개" in discard_answer.calls[-1][1]
+    assert "셀 1개의 병합 취소" in discard_answer.calls[-1][1]
     # 다시 저장하면 S2 의 푼 칸이 결과에서 빠지고 더는 묻지 않는다
     view._save()
     assert _wait(lambda: not view._saving_now())
@@ -562,7 +562,7 @@ def test_p4v_key_change_releasing_saved_merge_asks_before_close(win, tmp_path, d
     n = len(discard_answer.calls)
     assert not win._confirm_close([view], window=True)
     assert len(discard_answer.calls) == n + 1
-    assert f"병합을 취소한 셀 {lost}개" in discard_answer.calls[-1][1]
+    assert f"셀 {lost}개의 병합 취소" in discard_answer.calls[-1][1]
     view._run_refresh()
     assert len(discard_answer.calls) == n + 2
 

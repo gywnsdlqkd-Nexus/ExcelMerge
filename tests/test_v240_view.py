@@ -280,7 +280,7 @@ def test_sheet_tip_matches_the_status_bar_and_unopened_sheets_have_no_count(win,
     assert _wait(lambda: v._sheet_check == "done")
     tips = [v.sheet_tabs.tabToolTip(i).split("\n")[0] for i in range(3)]
     assert tips[0] == _summary(v)
-    assert tips[2] == "변경된 시트입니다. 시트를 열면 변경 개수를 표시합니다."
+    assert tips[2] == "변경된 시트입니다."
 
 
 # ── 탭별 상태바 ──────────────────────────────────────────────────────────────
@@ -361,7 +361,7 @@ def test_each_tab_shows_its_own_message(win, tmp_path):  # noqa: F811
     assert _wait(lambda: folder.status.currentMessage().startswith("폴더 비교 완료"))
     empty = win._new_tab()
     want = {v: v.status.currentMessage() for v in (one, two, folder, empty)}
-    assert len(set(want.values())) == 4 and want[empty].startswith("파일을 선택하면")
+    assert len(set(want.values())) == 4 and want[empty].startswith("비교할 파일을 선택하세요.")
     for v in (two, one, folder, empty, folder, two, empty, one):
         win.tabs.setCurrentWidget(v)
         assert win.status.currentMessage() == want[v]

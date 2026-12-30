@@ -109,7 +109,7 @@ class _SstIndex:
     def text(self, sst) -> str:
         """그 글자. 공유 문자열을 읽지 못했으면 저장할 수 없다(값을 잃는다)."""
         if sst is None or not self.idx.isdigit() or int(self.idx) >= len(sst):
-            raise explained(ValueError("문자열 데이터를 읽지 못해 수식을 저장할 수 없습니다. 원본 파일은 변경되지 않았습니다."))
+            raise explained(ValueError("문자열 데이터를 읽지 못해 수식을 저장할 수 없습니다."))
         return sst[int(self.idx)]
 
     def shows_value(self, sst) -> bool:
@@ -854,9 +854,9 @@ def _verify_saved(tmp_path: str, before, patches: dict, insert_rows=None,
             if any(not compare(*pair) for pair in load_pairs_same_way(base_path, tmp_path, sheet_name)):
                 bad = []
     if bad:
+        log.warning("저장 결과가 다릅니다: %s", " / ".join(bad))
         raise explained(ValueError(
-            "저장 결과를 확인하는 중 오류가 발견되어 저장을 중단했습니다. 원본 파일은 변경되지 않았습니다." + \
-            chr(10) + chr(10).join(bad)))
+            "저장 결과에 오류가 있어 저장하지 않았습니다.\n오류 정보: " + bad[0]))
 
 
 def _before_values(path: str, sheet_name):
@@ -2181,9 +2181,8 @@ def _check_text_lengths(patches, insert_rows) -> None:
     for text in texts:
         if text and len(text) > _MAX_TEXT // 2 and len(text.encode("utf-16-le", "surrogatepass")) // 2 > _MAX_TEXT:
             raise explained(ValueError(
-                f"셀 하나에 저장할 수 있는 최대 글자 수({_MAX_TEXT:,}자)를 초과하는 값이 있어 저장할 수 없습니다. "
-                f"원본 파일은 변경되지 않았습니다.\n값: {text[:30]}…\n"
-                "해당 셀을 병합 준비에서 제외한 후 다시 저장하세요."))
+                f"셀의 최대 글자 수({_MAX_TEXT:,}자)를 초과하여 저장할 수 없습니다.\n값: {text[:30]}…\n"
+                "해당 셀의 병합 준비를 취소한 후 다시 저장하세요."))
 
 
 def _set_cell_value(c_el, new_val: str, src=None, keep: bool = False):
@@ -3022,8 +3021,7 @@ def _append_rows(sheetdata, insert_rows, insert_kinds=None, floor=0) -> list:
     added = []
     by_num, next_row = _append_slot(sheetdata, insert_rows, floor)
     if next_row + len(insert_rows) - 1 > row_shift.MAX_ROW:
-        raise explained(ValueError(f"시트의 최대 행 수({row_shift.MAX_ROW:,}행)를 초과하여 새 행을 추가할 수 없습니다. "
-                                   "원본 파일은 변경되지 않았습니다."))
+        raise explained(ValueError(f"시트의 최대 행 수({row_shift.MAX_ROW:,}행)를 초과하여 새 행을 추가할 수 없습니다."))
     for i, cells in enumerate(insert_rows):
         kinds = insert_kinds[i] if (insert_kinds and i < len(insert_kinds)) else {}
         row_el = by_num.get(next_row)
@@ -3111,7 +3109,7 @@ def _check_table_head(ref, deleted) -> None:
     if area and area[1] - 1 in deleted:
         raise row_shift.TableEditError(
             f"데이터 표({ref})의 첫 행인 {area[1] - 1}행이 삭제되어 저장할 수 없습니다.\n"
-            "해당 행을 병합 준비에서 제외한 후 다시 저장하세요.\n원본 파일은 변경되지 않았습니다.")
+            "해당 행의 병합 준비를 취소한 후 다시 저장하세요.")
 
 
 def _shift_table_inputs(f_el, deleted, sorted_deleted) -> None:

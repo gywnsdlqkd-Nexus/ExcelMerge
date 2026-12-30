@@ -635,7 +635,7 @@ def _drive3(win, a_src, b_src, workdir, dialogs, ok, timeout):
     _wait(lambda: any(d[1] == "저장 완료" or d[0] in ("critical", "warning")
                       or (d[0] == "question" and d[1] not in _ACCEPTED_QUESTIONS)
                       or d[1] == "저장할 수 없는 형식" for d in dialogs[n0:])
-          or (not view._saving_now() and view.status.currentMessage().startswith("저장이 취소")),
+          or (not view._saving_now() and view.status.currentMessage().startswith("저장 취소됨")),
           timeout)
     if any(d[1] == "저장 완료" for d in dialogs[n0:]):
         _note_native_save("3파일 저장", s0, {"promote": decided, "order_scan": decided * sheets_m,

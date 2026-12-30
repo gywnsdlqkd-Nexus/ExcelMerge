@@ -165,13 +165,13 @@ def test_on_writes_the_formula_against_the_receiving_rows(win, ask, tmp_path):  
     _stage(v, [(row, 1), (row, 3)])
     assert "값으로 대체: 수식 1개" in _msg(v)
     v.formula_btn.click()                          # 떠 있는 안내를 고쳐 쓴다
-    assert "수식 포함: 수식 1개" in _msg(v) and "값으로 대체" not in _msg(v)
+    assert "수식 포함: 1개" in _msg(v) and "값으로 대체" not in _msg(v)
     v.formula_btn.click()
     assert "값으로 대체: 수식 1개" in _msg(v) and "수식 포함" not in _msg(v)
     v.formula_btn.click()
     done = _save(v, ask)
     assert "수식으로 저장: 셀 1개" in done and "값으로" not in done
-    assert "수식 결과는 Excel에서" in done
+    assert "수식은 Excel에서" in done
     assert _formulas(b) == {"D2": "=B2*C2", "D3": "=B3*C3", "D4": "=B4*C4"}, "소스의 4행 수식이 받는 3행에 맞춰진다"
     assert _load(b)[2] == ["R2", "4", "100", "400"]
 
@@ -182,7 +182,7 @@ def test_formulas_that_cannot_move_are_listed_when_done(win, ask, tmp_path):  # 
     v.formula_btn.click()
     _stage(v, [(2, 1), (2, 3)])
     done = _save(v, ask)
-    assert "값으로 저장된 수식: 셀 1개 (참조하는 이름이 없음 1개)\n  Data!D3" in done
+    assert "값만 저장: 수식 1개(참조 이름 없음)\n  Data!D3" in done
     assert "D3" not in _formulas(b) and _load(b)[2][3] == "400"
 
 
@@ -233,7 +233,7 @@ def test_equal_array_formulas_are_kept(win, ask, tmp_path):  # noqa: F811
     _stage(v, [(1, 1), (1, 2)])
     assert "배열 수식의 나머지 셀 1개" in _msg(v), "꺼짐이면 값으로 바뀐다"
     v.formula_btn.click()
-    assert "수식 포함: 수식 1개" in _msg(v) and "배열" not in _msg(v)
+    assert "수식 포함: 1개" in _msg(v) and "배열" not in _msg(v)
     assert "배열" not in _save(v, ask)
     assert b't="array"' in zipfile.ZipFile(b).read("xl/worksheets/sheet1.xml")
 
@@ -246,7 +246,7 @@ def test_switching_after_a_save_applies_to_the_merged_cells(win, ask, tmp_path, 
     _save(v, ask)
     assert not v.save_btn.isEnabled() and not v._savable(ROLE_BASE)
     v.formula_btn.click()
-    assert _msg(v).startswith("다음 저장 시 병합된 셀 2개에도 적용됩니다.  | ")
+    assert _msg(v).startswith("수식 포함: 켜짐  | 저장 시 병합된 셀 2개에도 적용  | ")
     assert v.save_btn.isEnabled() and not v._staged
     v.formula_btn.click()                          # 되돌리면 저장할 것이 없다
     assert not v.save_btn.isEnabled() and "다음 저장 시" not in _msg(v)
@@ -282,7 +282,7 @@ def test_a_later_save_says_that_earlier_formulas_are_affected(win, ask, tmp_path
     _save(v, ask)
     assert _formulas(b)["D2"] == "=B2*C2"
     v.formula_btn.click()
-    assert _msg(v).startswith("다음 저장 시 병합된 셀 1개에도 적용됩니다.")
+    assert _msg(v).startswith("수식 포함: 꺼짐  | 저장 시 병합된 셀 1개에도 적용")
     _stage(v, [(2, 1)])
     _save(v, ask)
     assert _formulas(b) == {"D3": "=B3*C3", "D4": "=B4*C4"}
@@ -321,7 +321,7 @@ def test_cells_that_differ_only_in_the_formula_are_refused(win, ask, tmp_path): 
     assert press() == []
     _select(table, [(1, 1), (1, 3), (2, 3)])
     assert press() == [] and set(v._staged) == {(1, 1), (1, 3)}
-    assert "  | 값이 같고 수식만 다른 셀 1개 제외됨" in _msg(v)
+    assert "  | 수식만 다른 셀 1개 제외됨" in _msg(v)
     _save(v, ask)
     assert _formulas(b)["D3"] == "=B3*C3", "받는 파일의 수식이 그대로다"
 
@@ -332,7 +332,7 @@ def test_a_settled_conflict_brings_only_the_formula(win, ask, tmp_path):  # noqa
     v, _l, b, _r = _open(win, tmp_path, left, _stay(BASE), _stay([BASE[0], BASE[2]]), result=True)
     v.formula_btn.click()
     _stage(v, [(2, 0), (2, 1), (2, 2), (2, 3)])
-    assert "수식 포함: 수식 1개" in _msg(v)
+    assert "수식 포함: 1개" in _msg(v)
     assert "수식으로 저장: 셀 1개" in _save(v, ask)
     assert _formulas(str(tmp_path / "res.xlsx"))["D3"] == "=C3*B3"
 
@@ -347,11 +347,11 @@ def test_sheets_with_uncertain_pairs_keep_values(win, ask, tmp_path, risk, moves
     v._auto_risk = risk
     v.formula_btn.click()
     _stage(v, [(3, 1), (3, 3)])
-    assert ("수식 포함: 수식 1개" in _msg(v)) is moves and ("값으로 대체: 수식 1개" in _msg(v)) is not moves
+    assert ("수식 포함: 1개" in _msg(v)) is moves and ("값으로 대체: 수식 1개" in _msg(v)) is not moves
     done = _save(v, ask)
     assert v._merge_worker.with_formulas == ({"Data": 0} if moves else {})
     assert ("D3" in _formulas(b)) is moves
-    assert ("행 또는 열의 연결이 불확실한 시트 1개" in done) is not moves
+    assert ("행 또는 열 연결이 불확실함" in done) is not moves
 
 
 def test_the_same_formula_in_an_uncertain_sheet_becomes_a_value_as_announced(win, ask, tmp_path):  # noqa: F811
@@ -360,7 +360,7 @@ def test_the_same_formula_in_an_uncertain_sheet_becomes_a_value_as_announced(win
     v.formula_btn.click()
     _stage(v, [(1, 1), (1, 3)])                    # 두 파일 모두 D2 = B2*C2
     assert v._formula_sheets() == {} and "값으로 대체: 수식 1개" in _msg(v)
-    assert "행 또는 열의 연결이 불확실한 시트 1개" in _save(v, ask)
+    assert "행 또는 열 연결이 불확실함" in _save(v, ask)
     assert "D2" not in _formulas(b) and _load(b)[1][3] == "700"
 
 
@@ -400,7 +400,7 @@ def test_sheets_left_and_reopened_are_saved_together(win, ask, tmp_path):  # noq
     assert _formulas(b, "S1")["D2"] == "=B2*C2" and _formulas(b, "S2")["D2"] == "='S1'!D2"
     _sheet(v, "S2")
     v.formula_btn.click()
-    assert _msg(v).startswith("다음 저장 시 병합된 셀 3개에도 적용됩니다."), "떠나 둔 시트의 병합한 칸도 센다"
+    assert _msg(v).startswith("수식 포함: 꺼짐  | 저장 시 병합된 셀 3개에도 적용"), "떠나 둔 시트의 병합한 칸도 센다"
     v.formula_btn.click()
     _sheet_empty(v)
     assert v.formula_btn.isEnabled() and v._formulas_on(), "빈 시트에서 저장해도 상태가 같다"
@@ -420,15 +420,15 @@ def test_the_p4v_question_lists_formula_only_cells_when_on(win, ask, tmp_path): 
     _sheet(v, "S2")
     assert v._left_out_report() == []
     v.formula_btn.click()
-    assert v._left_out_report() == ["[S1] 값은 같고 수식만 다른 셀: 1개", "[Same] 값은 같고 수식이 다른 시트"]
+    assert v._left_out_report() == ["[S1] 수식만 다른 셀: 1개", "[Same] 수식만 다른 시트"]
     n = v._formula_only.pop("S1")                  # 확인이 끝나기 전에 떠났다
-    assert v._left_out_report()[0] == "[S1] 값은 같고 수식만 다른 셀: 확인하지 않음"
+    assert v._left_out_report()[0] == "[S1] 수식만 다른 셀: 확인하지 않음"
     v._formula_only["S1"] = n
     _sheet(v, "Same")                              # 열어 보면 셀 수로 적는다
-    assert v._left_out_report() == ["[S1] 값은 같고 수식만 다른 셀: 1개", "[Same] 값은 같고 수식만 다른 셀: 3개"]
+    assert v._left_out_report() == ["[S1] 수식만 다른 셀: 1개", "[Same] 수식만 다른 셀: 3개"]
     done = _save(v, ask)
     title, text = ask.log[0]
-    assert title == "포함되지 않는 변경 내용" and "[Same] 값은 같고 수식만 다른 셀: 3개" in text
+    assert title == "포함되지 않는 변경 내용" and "[Same] 수식만 다른 셀: 3개" in text
     assert "값으로 대체됩니다" not in text and "수식으로 저장: 셀 2개" in done
     v.formula_btn.click()
     ask.log.clear()
@@ -445,7 +445,7 @@ def test_the_p4v_question_counts_only_formulas_that_become_values(win, ask, tmp_
     assert v._formula_count(ROLE_BASE) == 2
     v.formula_btn.click()
     assert v._formula_count(ROLE_BASE) == 1, "상수를 가져오는 R2 만 값이 된다"
-    assert "수식 포함: 수식 1개 · 값으로 대체: 수식 1개" in _msg(v)
+    assert "수식 포함: 1개 · 값으로 대체: 수식 1개" in _msg(v)
     done = _save(v, ask)
     assert "수식 1개가 값으로 대체됩니다." in ask.of("포함되지 않는 변경 내용")[0]
     assert "값으로 대체: 수식 1개\n수식으로 저장: 셀 1개" in done
@@ -494,8 +494,8 @@ def test_formulas_without_results_that_cannot_move_are_asked(win, ask, tmp_path,
     v._save()
     assert _wait(lambda: asked and not v._saving_now())
     title, text = asked[0]
-    assert title == "저장 전 확인" and "가져올 수식 1개는" in text and "Data!D3" in text
-    assert _msg(v) == "저장이 취소되었습니다. 계산 결과가 없는 수식이 포함되어 있습니다."
+    assert title == "저장 전 확인" and "수식 1개에 계산 결과가 없어" in text and "Data!D3" in text
+    assert _msg(v) == "저장 취소됨"
     assert open(b, "rb").read() == before and v._staged and v._saved_mode == {}
     v._save()
     assert _wait(lambda: not v._saving_now() and ask.of("저장 완료"))

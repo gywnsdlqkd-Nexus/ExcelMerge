@@ -442,7 +442,7 @@ class DiffView(QWidget, ChangeNav):
         self.refresh_btn = QPushButton("새로고침")
         self.refresh_btn.setFixedHeight(36)
         self.refresh_btn.setFont(ui_font(10))
-        self.refresh_btn.setToolTip("파일을 다시 불러와 비교합니다 (F5)")
+        self.refresh_btn.setToolTip("파일 다시 비교 (F5)")
         self.refresh_btn.setEnabled(False)
         self.refresh_btn.setFocusPolicy(Qt.NoFocus)
         self.refresh_btn.clicked.connect(self._run_refresh)
@@ -522,7 +522,7 @@ class DiffView(QWidget, ChangeNav):
 
         # ── 상태바 — 초기 안내 ──
         self.status.showMessage(
-            "파일을 선택하면 자동으로 비교합니다.  "
+            "비교할 파일을 선택하세요.  "
             "| 셀 선택 후 우클릭 → 병합 준비 → 저장"
         )
 
@@ -963,7 +963,7 @@ class DiffView(QWidget, ChangeNav):
         """경로칸 Enter·끌어 놓기·찾아보기로 이 탭에 새 파일·폴더를 넣기 전(FilePanel.load_guard).
         폴더면 이 탭이 폴더 비교로 바뀌므로 파일과 똑같이 묻는다."""
         if not self._confirm_discard():
-            self.status.showMessage(confirm.kept_text("파일 변경이", self.pending_cells()))
+            self.status.showMessage(confirm.kept_text("파일 변경", self.pending_cells()))
             return False
         self._drop_sheet_state()
         return True
@@ -1100,7 +1100,7 @@ class DiffView(QWidget, ChangeNav):
         """새로고침 버튼 · F5 — 경로칸에 적어 둔 경로로 다시 읽는다."""
         # 다시 읽으면 준비는 사라진다(좌표가 새 파일 것) — 있으면 먼저 묻는다(검수 merge_save-05).
         if not self._confirm_discard():
-            self.status.showMessage(confirm.kept_text("새로고침이", self.pending_cells()))
+            self.status.showMessage(confirm.kept_text("새로고침", self.pending_cells()))
             return
         for p in self.panels.values():
             p.accept_typed()
@@ -1671,7 +1671,7 @@ class DiffView(QWidget, ChangeNav):
         """비교 상태바에서 요약 뒤에 붙일 안내 전부. 창이 좁으면 뒤쪽이 잘리므로 덜 급한 것을 뒤에 둔다.
         무엇으로 행을 맞췄는지(key — _key_note)가 다른 모든 수의 전제라 맨 앞이다.
         내용으로 맞춘 짝은 틀릴 수 있고, 기억해 둔 제외 열이 되살아나면 변경이 줄어 보인다."""
-        by_content = (f"  | ⚠ 키가 중복되거나 비어 있는 행 {self._dropped}개는 내용 기준으로 비교함"
+        by_content = (f"  | ⚠ 키가 중복되거나 없는 행 {self._dropped}개는 내용으로 비교함"
                       "(열 머리글 우클릭 → 키 열에 추가)" if self._dropped else "")
         header = merge_notes.auto_header_note(self._key_row) if self._key_auto and self._key_row else ""
         return merge_notes.order_notes(key, by_content, self._uncached_label(), extra, self._value_note, header,
@@ -1903,13 +1903,10 @@ class DiffView(QWidget, ChangeNav):
             bad = []
         if bad:
             letters = ", ".join(self.panels[side].table._col_letter(c) for c in bad)
-            why = ("한쪽 파일에만 있는 열은 키로 설정할 수 없습니다.\n양쪽 파일에 모두 있는 열을 선택하세요."
-                   if len(cols) == 1 else
-                   f"선택한 열 중 {letters}열은 한쪽 파일에만 있어 키로 설정할 수 없습니다.\n"
-                   "양쪽 파일에 모두 있는 열만 선택하세요.")
+            why = f"{letters}열은 한쪽 파일에만 있어 키로 설정할 수 없습니다."
             QMessageBox.information(
                 self, "키 열 설정",
-                why + ("\n머리글이 없는 파일이면 키 열을 해제한 후 다시 설정하세요." if cm else ""))
+                why + ("\n머리글이 없는 파일이면 키 열을 먼저 해제하세요." if cm else ""))
             return
         if not self._key_change_ok():
             return
@@ -1960,8 +1957,7 @@ class DiffView(QWidget, ChangeNav):
                 self._show_key()
                 QMessageBox.information(
                     self, "키 행 설정",
-                    "선택한 행을 키 행으로 설정하면 키 열 중 일부가 한쪽 파일에만 있는 열이 됩니다.\n"
-                    "키 열을 해제한 후 키 행을 설정하세요.")
+                    "이 행에서는 키 열이 한쪽 파일에만 있습니다.\n키 열을 해제한 후 키 행을 설정하세요.")
                 return
         if not self._key_change_ok():
             return
@@ -1980,10 +1976,10 @@ class DiffView(QWidget, ChangeNav):
                 return True
             # 묻는 동안 다시 읽었다 — 고른 열 번호는 앞 표의 것이라 새 표에서는 다른 열일 수 있다
             self._show_key()
-            self.status.showMessage("확인하는 동안 화면이 갱신되어 키를 변경하지 않았습니다. 다시 선택하세요.")
+            self.status.showMessage("화면이 갱신되어 키를 변경하지 않았습니다. 다시 선택하세요.")
             return False
         self._show_key()
-        self.status.showMessage("키 변경이 취소되었습니다. 병합 준비가 유지됩니다.")
+        self.status.showMessage("키 변경 취소됨(병합 준비 유지)")
         return False
 
     def _followed_keys(self, old_cm, new_cm) -> tuple | None:
@@ -2072,10 +2068,10 @@ class DiffView(QWidget, ChangeNav):
         if self._notes is None:
             return "  | 수식 차이를 확인하는 중입니다." if self._notes_worker is not None else ""
         if self._notes.skipped:
-            return "  | 시트가 커서 값은 같고 수식이 다른 셀은 병합할 수 없습니다."
+            return "  | 시트가 커서 수식만 다른 셀은 병합할 수 없습니다."
         merged = sum(rc in self._merged_cells for rc in self._plain_formulas())
-        return ((f"  | 병합할 수 있는 수식 차이: 셀 {len(self._formula_only):,}개" if self._formula_only else "")
-                + (f"  | 이미 병합한 셀 {merged:,}개의 수식은 새로고침(F5)한 후 병합할 수 있습니다." if merged else ""))
+        return ((f"  | 병합할 수 있는 수식: {len(self._formula_only):,}개" if self._formula_only else "")
+                + (f"  | 새로고침(F5) 후 병합할 수 있는 수식: {merged:,}개" if merged else ""))
 
     def _plain_formulas(self) -> list:
         """값은 같고 수식이 다르며, 적어도 한 파일의 수식을 병합할 수 있는 셀들."""
@@ -2134,16 +2130,16 @@ class DiffView(QWidget, ChangeNav):
         if not cells or not self._with_formulas():
             return ""
         if self._notes is None:
-            return ("수식 차이를 확인하고 있습니다. 완료된 후 다시 시도하세요." if self._notes_worker is not None
+            return ("수식 차이를 확인하는 중입니다. 잠시 후 다시 시도하세요." if self._notes_worker is not None
                     else "수식 차이를 확인하지 못했습니다. 새로고침(F5)하세요.")
         if self._notes.skipped:
-            return "시트가 커서 값은 같고 수식이 다른 셀은 병합할 수 없습니다."
+            return "시트가 커서 수식만 다른 셀은 병합할 수 없습니다."
         if cells & self._formula_only:
-            return f"{'A' if direction == DIR_A2B else 'B'} 파일의 셀에 병합할 수 있는 수식이 없습니다."
+            return f"병합할 수식이 {'A' if direction == DIR_A2B else 'B'} 파일에 없습니다."
         noted = [rc for rc in cells if getattr(self._notes.cells.get(rc), "kind", "") == value_notes.FORMULA]
         if any(rc in self._merged_cells for rc in noted):
-            return "이미 병합한 셀입니다. 수식을 병합하려면 새로고침(F5)하세요."
-        return "값이 같은 셀의 배열 수식과 데이터 표는 병합할 수 없습니다." if noted else ""
+            return "이미 병합한 셀입니다. 새로고침(F5)한 후 수식을 병합하세요."
+        return "배열 수식과 데이터 표의 수식은 병합할 수 없습니다." if noted else ""
 
     def _explain_ignored(self, direction: str):
         """병합할 것이 없는 셀에서 Alt+← · Alt+→ 를 눌렀다 — 수식 때문이면 까닭을 알린다."""
@@ -2622,8 +2618,7 @@ class DiffView(QWidget, ChangeNav):
             # 때마다 '작업 실패'로 막혀 다른 시트의 정상 준비까지 저장하지 못했다(검수 보완 2회차 F1).
             QMessageBox.information(
                 self, "알림",
-                f"{missing} 파일에 '{self._current_sheet}' 시트가 없어 병합할 수 없습니다.\n"
-                "시트를 추가하는 병합은 지원하지 않습니다.")
+                f"{missing} 파일에 '{self._current_sheet}' 시트가 없어 병합할 수 없습니다.")
             return
 
         # 대상 파일에 없는 열(한쪽에만 있는 열)은 준비하지 않는다. 쓰려면 열을 새로
@@ -2636,8 +2631,7 @@ class DiffView(QWidget, ChangeNav):
         if outside and not cells:
             QMessageBox.information(
                 self, "알림",
-                "선택한 셀은 JSON 표에 속하지 않는 항목입니다.\n"
-                "이 항목은 비교만 지원하며 병합할 수 없습니다.")
+                "JSON 표에 속하지 않는 셀은 병합할 수 없습니다.")
             return
         skipped = self._unmergeable_cells(cells, direction)
         if skipped:
@@ -2645,8 +2639,7 @@ class DiffView(QWidget, ChangeNav):
             if not cells:
                 QMessageBox.information(
                     self, "알림",
-                    "선택한 열이 반대쪽 파일에 없습니다.\n"
-                    "열을 추가하는 병합은 지원하지 않습니다.")
+                    "반대쪽 파일에 없는 열은 병합할 수 없습니다.")
                 return
         # 한쪽에만 있는 행은 행째로(반쪽 행 방지) — 규칙은 merge_build.expand_whole_rows.
         # 확장은 대상에 없는 열을 넣지 않지만, 같은 규칙으로 한 번 더 거른다.
@@ -2698,7 +2691,7 @@ class DiffView(QWidget, ChangeNav):
         if released:
             note += f"  | 같은 행의 반대 방향 병합 준비 {len(released)}개 해제됨"
         self._show_staged(f"병합 준비: 셀 {len(self._staged)}개{note}",
-                          "  | [저장]을 클릭하면 파일에 반영됩니다.")
+                          "  | [저장]을 클릭하세요.")
 
     # ── 선택 셀 언스테이징 (병합 준비 취소) ───────────────────────────────────────
 
@@ -2792,22 +2785,19 @@ class DiffView(QWidget, ChangeNav):
         if compared is not None and (self.panel_a.typed_path(), self.panel_b.typed_path()) != compared:
             QMessageBox.warning(
                 self, "저장 중단",
-                "입력한 경로가 현재 비교 중인 파일과 달라 저장을 중단했습니다.\n"
-                "경로 입력란에서 Enter 키를 눌러 다시 비교하거나, 이전 경로로 되돌린 후 저장하세요.")
+                save_guard.PATH_CHANGED)
             return
         if getattr(self, "_stale_after_save", False):
             QMessageBox.warning(
                 self, "저장 중단",
-                "마지막 저장 후 파일을 다시 비교하지 못해 저장을 중단했습니다.\n"
-                "새로고침(F5)한 후 다시 저장하세요.")
+                "파일을 다시 비교해야 합니다.\n새로고침(F5)한 후 다시 병합하세요.")
             return
 
         # JSON/uasset 등 비-xlsx 는 저장 미지원 — 사용자에게 안내 후 중단
         if path and os.path.splitext(path)[1].lower() not in SAVABLE_EXTS:
             QMessageBox.information(
                 self, "저장할 수 없는 형식",
-                f"{'A' if side == 'a' else 'B'} 파일은 비교만 지원하는 형식입니다.\n"
-                f"병합 결과는 Excel 파일(.xlsx, .xlsm)에만 저장할 수 있습니다.",
+                f"{merge_notes.SAVABLE_ONLY}\n\n{path}",
             )
             return
 
@@ -2849,9 +2839,7 @@ class DiffView(QWidget, ChangeNav):
             self.refresh_read_only()
             QMessageBox.warning(
                 self, "저장할 수 없음",
-                f"파일을 저장할 수 없습니다.\n\n"
-                f"{'A' if side == 'a' else 'B'} 파일: {path}\n\n"
-                f"{merge_notes.blocked_reason(path)}"
+                f"{merge_notes.blocked_reason(path)}\n\n{'A' if side == 'a' else 'B'} 파일: {path}"
             )
             return
 
@@ -2956,8 +2944,8 @@ class DiffView(QWidget, ChangeNav):
         name = names[0]
         QMessageBox.information(
             self, "시트 다시 불러오기",
-            f"'{', '.join(names)}' 시트는 이전 저장으로 파일이 변경되어 다시 불러와야 "
-            f"저장할 수 있습니다.\n'{name}' 시트를 열고 병합 준비를 복원합니다. 내용을 확인한 후 다시 저장하세요.")
+            f"'{', '.join(names)}' 시트를 다시 불러와야 저장할 수 있습니다.\n"
+            f"'{name}' 시트를 엽니다. 내용을 확인한 후 다시 저장하세요.")
         if name in self._sheet_names:
             self.sheet_tabs.setCurrentIndex(self._sheet_names.index(name))
 
@@ -2983,8 +2971,7 @@ class DiffView(QWidget, ChangeNav):
         if not mine & set(paths):
             return False
         if self.pending_cells() or self._saving_now() or getattr(self, "_save_in_flight", False):
-            self._external_note = ("파일이 외부에서 변경되었습니다. 병합 준비를 유지하기 위해 자동으로 "
-                                   "다시 비교하지 않았습니다. 새로고침(F5)하세요.")
+            self._external_note = "파일이 외부에서 변경되었습니다. 새로고침(F5)하세요."
             if self.isVisible():
                 self.status.showMessage(self._external_note)
         elif self.isVisible():
@@ -3200,8 +3187,7 @@ class DiffView(QWidget, ChangeNav):
         note = f" (다른 시트 {len(names)}개 포함: {', '.join(names)})" if names else ""
         carried, self._saving_carried = getattr(self, "_saving_carried", []), []
         if carried:
-            note += (f"  | {', '.join(carried)} 시트의 병합 준비는 저장되지 않았습니다. "
-                     "해당 시트를 열어 확인한 후 다시 저장하세요.")
+            note += f"  | 저장되지 않은 시트: {', '.join(carried)}(시트를 확인한 후 다시 저장하세요)"
         return note
 
     def _stats_after_save(self, paths, stats):
@@ -3227,6 +3213,7 @@ class DiffView(QWidget, ChangeNav):
             return False
         if ((self.panel_a.get_path(), self.panel_b.get_path()) != compared
                 or not all(os.path.isfile(p) for p in compared)):
+            left = len(self._staged)
             self._staged.clear()
             for p in (self.panel_a, self.panel_b):
                 p._staged_display.clear()
@@ -3237,8 +3224,8 @@ class DiffView(QWidget, ChangeNav):
             self.panel_a.table.viewport().update()
             self.panel_b.table.viewport().update()
             self.status.showMessage(
-                "저장은 완료되었으나 파일을 다시 비교하지 못했습니다. "
-                "남은 병합 준비가 해제되었습니다. 경로를 확인한 후 새로고침(F5)하세요.")
+                "저장 완료  | ⚠ 다시 비교하지 못함" + (f"(남은 병합 준비 {left}개 해제됨)" if left else "")
+                + "  | 경로를 확인한 후 새로고침(F5)하세요.")
             return False
         keep = 1 if getattr(self, "_saving_side", "a") == "a" else 0     # 이번에 쓰지 않은 파일
         # 키를 바꾸고 다시 비교하는 중에 다른 시트의 저장이 끝났으면 화면의 표는 옛 키의 것이다 — 이을 것이 없고, 새 키는 기억에 있다
@@ -3564,7 +3551,7 @@ class DiffView(QWidget, ChangeNav):
     def _set_save_tips(self):
         for side, panel in self.panels.items():
             if not self._savable_format(side):
-                tip = "비교만 지원하는 형식입니다. 저장은 Excel 파일(.xlsx, .xlsm)만 지원합니다."
+                tip = merge_notes.SAVABLE_ONLY
             else:
                 tip = "파일 저장" + (f"\n{merge_notes.READ_ONLY_HINT}" if self._read_only[side] else "")
             panel.save_btn.setToolTip(tip)

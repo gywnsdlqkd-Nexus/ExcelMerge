@@ -53,7 +53,7 @@ from .file_replace import file_stat as _stat
 from .header_row import auto_key3
 from .loaders import clear_values_cache, list_sheet_names
 from .merge3_build import plan_stage
-from .merge_notes import (READ_ONLY_HINT, ArrayEffects, Effects, array_effects, array_text,
+from .merge_notes import (READ_ONLY_HINT, SAVABLE_ONLY, ArrayEffects, Effects, array_effects, array_text,
                           auto_header_note, blocked_reason, effects_text,
                           formula_cells, formula_result_text, formulas_text,
                           is_read_only, layout3, merge_effects,
@@ -83,24 +83,22 @@ _DIRECTIONS = ((ROLE_LEFT, ROLE_BASE), (ROLE_RIGHT, ROLE_BASE),
                (ROLE_BASE, ROLE_LEFT), (ROLE_RIGHT, ROLE_LEFT),
                (ROLE_BASE, ROLE_RIGHT), (ROLE_LEFT, ROLE_RIGHT))
 
-# 자동 병합을 하지 않는 이유(_risk_of) → 안내 창에 이어 쓸 (잘못 연결되는 것, 할 일).
+# 자동 병합을 하지 않는 이유(_risk_of) → 안내 창에 이어 쓸 할 일.
 # 상태바에는 '이유(자동 병합 제외)' 로 나온다.
 _RISK_HEADS = "파일마다 머리글이 다릅니다"
-_RISK_TAIL = "머리글에 이름이 없는 열의 구성이 파일마다 다릅니다"
+_RISK_TAIL = "이름이 없는 열의 구성이 파일마다 다릅니다"
 _RISK_COLS = "머리글로 연결한 열의 데이터가 서로 다릅니다"
 _RISK_ORDER = "키 열이 없어 행 순서로 비교했습니다"
-_RISK_NUMBERS = "키 열의 번호가 다시 매겨져 같은 번호가 서로 다른 행을 가리킵니다"
+_RISK_NUMBERS = "같은 키 번호가 파일마다 다른 행을 가리킵니다"
 _USE_HEADER_ROW = "열 이름이 모두 있는 행을 키 행으로 설정하거나, 병합할 셀을 직접 선택하세요."
 _USE_SHARED_KEY = "모든 파일에 있는 열을 키 열로 설정하거나, 병합할 셀을 직접 선택하세요."
 _RISK_HELP = {
-    _RISK_HEADS: ("열이", _USE_SHARED_KEY),
-    _RISK_TAIL: ("열이", _USE_HEADER_ROW),
-    _RISK_COLS: ("열이", _USE_HEADER_ROW),
-    _RISK_ORDER: ("행이", _USE_SHARED_KEY),
-    _RISK_NUMBERS: ("행이", "행마다 고유한 값이 있는 다른 열을 키 열로 설정하거나, 병합할 셀을 직접 선택하세요."),
+    _RISK_TAIL: _USE_HEADER_ROW,
+    _RISK_COLS: _USE_HEADER_ROW,
+    _RISK_NUMBERS: "고유한 값이 있는 다른 열을 키 열로 설정하거나, 병합할 셀을 직접 선택하세요.",
 }
 
-_FORMULA_ONLY = "값이 같고 수식만 다른 셀은 3파일 비교에서 병합할 수 없습니다. 일반 수식은 두 파일 비교에서 병합할 수 있습니다."
+_FORMULA_ONLY = "수식만 다른 셀은 병합할 수 없습니다.\n일반 수식은 두 파일 비교에서 병합하세요."
 
 
 def _choices(directions) -> tuple:
@@ -135,8 +133,7 @@ class _Persp:
         if not pb:
             return f"{self.name()} 파일에 이 시트가 없어 병합할 수 없습니다."
         if not (pl if src == SRC_LEFT else pr):
-            return (f"{self.name(src)} 파일에 이 시트가 없습니다. 시트를 삭제하는 병합은 "
-                    f"지원하지 않으며 {self.name()} 파일의 내용이 유지됩니다.")
+            return f"{self.name(src)} 파일에 이 시트가 없어 병합할 수 없습니다."
         return ""
 
     def unmergeable(self, cell, src) -> bool:
@@ -466,7 +463,8 @@ class Diff3View(QWidget, ChangeNav):
         def compose():
             n = sum(len(mg) for role in _ROLES if self._mode_changed(role)
                     for _st, mg in self._decided_sheets(role).values())
-            return (f"다음 저장 시 병합된 셀 {n:,}개에도 적용됩니다.  | " if n else "") + summary
+            return (f"수식 포함: {'켜짐' if self._formulas_on() else '꺼짐'}  | 저장 시 병합된 셀 {n:,}개에도 적용  | "
+                    if n else "") + summary
         self._show_composed(compose)
 
     def _put(self, role: str, cell, src: str):
@@ -508,7 +506,7 @@ class Diff3View(QWidget, ChangeNav):
         self.diff_only_btn.toggled.connect(self._on_diff_only_toggled)
         self.formula_btn = self._button("수식 포함", FORMULA_TIP3, checkable=True)
         self.formula_btn.toggled.connect(self._on_formula_toggled)
-        self.refresh_btn = self._button("새로고침", "파일을 다시 불러와 비교합니다 (F5)",
+        self.refresh_btn = self._button("새로고침", "파일 다시 비교 (F5)",
                                         self._run_refresh)
         self.prev_diff_btn = self._button("◀ 이전 변경", "이전 변경 셀로 이동 (Alt+↑)\n이전 미해결 충돌로 이동 (Alt+Shift+↑)",
                                           lambda: self._goto(-1, False))
@@ -601,7 +599,7 @@ class Diff3View(QWidget, ChangeNav):
 
         self._update_result_label()
         self.status.showMessage(
-            "왼쪽, 가운데(기준), 오른쪽 파일을 선택하면 비교합니다.  "
+            "왼쪽, 가운데(기준), 오른쪽 파일을 선택하세요.  "
             "| 셀 선택 후 우클릭 → 병합 준비 → 저장")
 
     # ── 진입점 ─────────────────────────────────────────────────────────────
@@ -687,9 +685,8 @@ class Diff3View(QWidget, ChangeNav):
 
     def _save_tip(self, role: str) -> str:
         if role == ROLE_BASE and self._result_path:
-            return ("병합 결과 저장 (Ctrl+S)\n"
-                    f"병합 결과를 별도 파일로 저장합니다. 가운데 원본 파일은 변경되지 않습니다.\n{self._result_path}")
-        return f"{_ROLE_NAME[role]} 파일에 병합 준비 내용을 저장합니다 (Ctrl+S)"
+            return f"병합 결과 저장 (Ctrl+S)\n{self._result_path}"
+        return f"{_ROLE_NAME[role]} 파일 저장 (Ctrl+S)"
 
     def refresh_read_only(self):
         """세 패널의 '읽기 전용' 표시와 저장 버튼 툴팁을 지금 파일 속성으로 다시 맞춘다 — 비교를 열 때 · F5 ·
@@ -712,7 +709,7 @@ class Diff3View(QWidget, ChangeNav):
 
     def _refuse_folder(self, panel):
         panel.path_edit.setText(panel.get_path())        # 폴더 경로가 남으면 저장이 경로가 다르다며 멈춘다
-        self.status.showMessage("3파일 비교에서는 폴더를 열 수 없습니다. 폴더는 [＋ 새 비교] 탭에서 비교하세요.")
+        self.status.showMessage("3파일 비교에서는 폴더를 열 수 없습니다. [＋ 새 비교]를 사용하세요.")
 
     def _on_refresh_shortcut(self):
         if self.refresh_btn.isEnabled():
@@ -758,13 +755,13 @@ class Diff3View(QWidget, ChangeNav):
         폴더는 이 화면이 받지 않으므로(안내만) 묻지 않는다."""
         if kind == "folder" or self._confirm_discard():
             return True
-        self.status.showMessage(confirm.kept_text("파일 변경이", self.pending_cells()))
+        self.status.showMessage(confirm.kept_text("파일 변경", self.pending_cells()))
         return False
 
     def _run_refresh(self):
         # 다시 읽으면 결정이 사라진다 — 있으면 먼저 묻는다(검수 merge_save-05).
         if not self._confirm_discard():
-            self.status.showMessage(confirm.kept_text("새로고침이", self.pending_cells()))
+            self.status.showMessage(confirm.kept_text("새로고침", self.pending_cells()))
             return
         for p in self.panels.values():
             p.accept_typed()                 # Enter 를 누르지 않은 경로도 새로고침이 연다
@@ -902,7 +899,7 @@ class Diff3View(QWidget, ChangeNav):
         self.refresh_btn.setEnabled(bool(l or b or r))
         if not (l and b and r):
             self.status.end_progress(owner=self._read_owner)     # 비교하던 중이었으면 그 진행 막대가 남는다
-            self.status.showMessage("왼쪽, 가운데(기준), 오른쪽 파일을 모두 선택하면 비교합니다.")
+            self.status.showMessage("왼쪽, 가운데(기준), 오른쪽 파일을 모두 선택하세요.")
             return
         for role, path in zip((ROLE_LEFT, ROLE_BASE, ROLE_RIGHT), (l, b, r)):
             if not os.path.isfile(path):
@@ -1390,7 +1387,7 @@ class Diff3View(QWidget, ChangeNav):
                 plan = auto_merge_plan(matrix, row_meta, self._ambiguous)
                 n, skipped = self._stage_plan(plan, undo=False)
                 if n:
-                    ready = f"  | 충돌 없는 변경 셀 {n}개 자동 병합 준비됨"
+                    ready = f"  | 자동 병합 준비: 셀 {n}개"
                 if skipped:
                     tail = f"  | 병합할 수 없는 셀 {skipped}개"
             if self.diff_only_btn.isChecked():
@@ -1400,7 +1397,7 @@ class Diff3View(QWidget, ChangeNav):
         self._set_buttons_enabled(True)
         self._risk_note = f"  | ⚠ {self._auto_risk}(자동 병합 제외)" if self._auto_risk else ""
         if dropped:
-            self._risk_note += f"  | ⚠ 키가 중복되거나 비어 있는 행 {dropped}개는 내용 기준으로 비교함(자동 병합 제외)"
+            self._risk_note += f"  | ⚠ 키가 중복되거나 없는 행 {dropped}개는 내용으로 비교함(자동 병합 제외)"
         summary, cells = self._summary(), dict(self._staged) if ready else {}
 
         def compose():
@@ -1600,12 +1597,12 @@ class Diff3View(QWidget, ChangeNav):
                     n_filled += 1
         if not lost:
             return f"  | 같은 행의 셀 {n_filled}개 병합 준비에 추가됨" if n_filled else ""
-        return (f"  | 새 키에서 찾을 수 없는 병합 항목 {lost}개 해제됨"
-                + ("(다음 저장 시 파일에 반영됨)" if lost_merged else ""))
+        return (f"  | ⚠ 대상을 찾을 수 없는 병합 {lost}개 해제됨"
+                + ("(다음 저장 시 반영됨)" if lost_merged else ""))
 
     def _refuse_if_loading(self) -> bool:
         if self._loading:
-            self.status.showMessage("시트를 불러오는 중입니다. 완료된 후 키를 변경하세요.")
+            self.status.showMessage("시트를 불러오는 중입니다. 잠시 후 다시 시도하세요.")
             return True
         return False
 
@@ -2016,12 +2013,11 @@ class Diff3View(QWidget, ChangeNav):
             return ""
         name = _ROLE_NAME[role]
         if self._result_path:
-            return "결과 파일이 지정된 병합에서는 가운데(결과) 파일에만 저장할 수 있습니다."
+            return "가운데(결과) 파일에만 저장할 수 있습니다."
         paths = self.paths()
         mine = paths[_ROLE_POS[role]]
         if os.path.splitext(mine)[1].lower() not in _WRITABLE:
-            return (f"{name} 파일은 비교만 지원하는 형식입니다. 저장은 .xlsx, .xlsm 파일만 지원합니다.\n\n"
-                    + mine)
+            return f"{SAVABLE_ONLY}\n\n{mine}"
         norm = lambda x: os.path.normcase(os.path.abspath(x))
         same = [_ROLE_NAME[o] for o in _ROLES
                 if o != role and paths[_ROLE_POS[o]] and norm(paths[_ROLE_POS[o]]) == norm(mine)]
@@ -2085,16 +2081,15 @@ class Diff3View(QWidget, ChangeNav):
                      "(다른 병합 준비에 사용 중인 셀 포함)")
         if not moved:
             if plan.put:
-                self.status.showMessage(f"선택한 셀은 이미 '{sname} → {tname}' 방향으로 병합 준비되어 있습니다.{held}"
+                done = "저장된" if p.staged.keys().isdisjoint(plan.put) else "병합 준비된"
+                self.status.showMessage(f"이미 {done} 셀입니다({sname} → {tname}).{held}"
                                         f"  | {self._summary()}")
                 return
             if plan.crossed or plan.refused:
-                why = (f"선택한 셀은 다른 방향의 병합 준비에 사용 중입니다.\n"
-                       + ("추가되거나 삭제된 행은 행 전체를 함께 병합해야 합니다.\n"
-                          if plan.refused else "")
+                why = (("같은 행에 다른 방향의 병합 준비가 있습니다.\n" if plan.refused else "다른 방향의 병합 준비와 겹칩니다.\n")
                        + "기존 병합 준비를 취소한 후 다시 시도하세요.")
             elif plan.noop and not plan.bad:
-                why = f"선택한 셀의 {sname} 값이 {t_wa} 같아 병합할 내용이 없습니다."
+                why = f"{sname} 값이 {t_wa} 같아 병합할 내용이 없습니다."
             else:
                 why = f"선택한 열이 {tname} 파일에 없거나 열 구성이 달라 병합할 수 없습니다."
             QMessageBox.information(self, "알림", why)
@@ -2133,7 +2128,7 @@ class Diff3View(QWidget, ChangeNav):
         if plan.noop:
             note += f"  | 값이 같은 셀 {len(plan.noop)}개 제외됨"
         if only:
-            note += f"  | 값이 같고 수식만 다른 셀 {len(only)}개 제외됨"
+            note += f"  | 수식만 다른 셀 {len(only)}개 제외됨"
         if plan.bad:
             note += f"  | 열 구성이 다른 셀 {len(plan.bad)}개 제외됨"
         summary = self._summary()
@@ -2270,10 +2265,8 @@ class Diff3View(QWidget, ChangeNav):
         if not self._matrix or self._computing or self._refuse_if_saving():
             return
         if self._auto_risk:
-            what, todo = _RISK_HELP.get(self._auto_risk, ("행이", _USE_SHARED_KEY))
-            QMessageBox.information(
-                self, "알림", f"{self._auto_risk}. {what} 잘못 연결될 수 있어 자동 병합을 실행하지 않습니다.\n"
-                f"{todo}")
+            QMessageBox.information(self, "알림", f"자동 병합할 수 없습니다. {self._auto_risk}.\n"
+                                                  + _RISK_HELP.get(self._auto_risk, _USE_SHARED_KEY))
             return
         n, bad = self._stage_plan(auto_merge_plan(self._matrix, self._row_meta, self._ambiguous))
         note = f"  | 병합할 수 없는 셀 {bad}개" if bad else ""
@@ -2349,19 +2342,19 @@ class Diff3View(QWidget, ChangeNav):
                 lines.append(f"[{name}] 가운데 파일에 없는 열: "
                              + ", ".join(f"{c}({who}, 셀 {k}개)" for c, who, k in cols[:5]) + more)
             if misplaced:
-                lines.append(f"[{name}] 시트 끝에 추가: 행 {misplaced}개(화면 위치와 다름)")
+                lines.append(f"[{name}] 추가된 행의 위치: {misplaced}개(시트 끝에 추가됨)")
             if moved:
-                lines.append(f"[{name}] 반영되지 않는 행 순서 변경: {moved}개")
+                lines.append(f"[{name}] 행 순서 변경: {moved}개")
         for name in self._sheet_names if self._formulas_on() else ():
             n = self._formula_only.get(name)
             if n:
-                lines.append(f"[{name}] 값은 같고 수식만 다른 셀: {n}개")
+                lines.append(f"[{name}] 수식만 다른 셀: {n}개")
             elif n is None and value_notes.FORMULA in self._sheet_notes.get(name, ()):
-                lines.append(f"[{name}] 값은 같고 수식이 다른 시트")
+                lines.append(f"[{name}] 수식만 다른 시트")
             elif n is None and name in self._visited and name in (self._changed_sheets or ()):
-                lines.append(f"[{name}] 값은 같고 수식만 다른 셀: 확인하지 않음")      # 확인이 끝나기 전에 떠났다
+                lines.append(f"[{name}] 수식만 다른 셀: 확인하지 않음")      # 확인이 끝나기 전에 떠났다
         if self._formulas_on() and self._sheet_notes_worker is not None:
-            lines.append("열지 않은 시트의 값은 같고 수식만 다른 셀: 확인하는 중")
+            lines.append("열지 않은 시트의 수식만 다른 셀: 확인하는 중")
         return lines
 
     def _sheet_structure_changes(self) -> list:
@@ -2374,7 +2367,7 @@ class Diff3View(QWidget, ChangeNav):
                 continue
             if not pb:
                 who = "·".join(w for w, here in (("왼쪽", pl), ("오른쪽", pr)) if here)
-                out.append((n, f"{who} 파일에서 추가된 시트(결과에 포함되지 않음)"))
+                out.append((n, f"{who} 파일에서 추가된 시트"))
             else:
                 who = "·".join(w for w, here in (("왼쪽", pl), ("오른쪽", pr)) if not here)
                 out.append((n, f"{who} 파일에서 삭제된 시트(결과에 유지됨)"))
@@ -2408,8 +2401,7 @@ class Diff3View(QWidget, ChangeNav):
                 self.panels[r].typed_path() for r in (ROLE_LEFT, ROLE_BASE, ROLE_RIGHT)) != self._session_paths:
             QMessageBox.warning(
                 self, "저장 중단",
-                "입력한 경로가 현재 비교 중인 파일과 달라 저장을 중단했습니다.\n"
-                "경로 입력란에서 Enter 키를 눌러 다시 비교하거나, 이전 경로로 되돌린 후 저장하세요.")
+                save_guard.PATH_CHANGED)
             return
         b = self.paths()[1]
         out = self._out_path_of(role)
@@ -2419,11 +2411,11 @@ class Diff3View(QWidget, ChangeNav):
             if os.path.splitext(p)[1].lower() not in _WRITABLE:
                 QMessageBox.information(
                     self, "저장할 수 없는 형식",
-                    "3파일 병합 결과는 .xlsx, .xlsm 파일에만 저장할 수 있습니다.\n\n" + p)
+                    f"{SAVABLE_ONLY}\n\n{p}")
                 return
         if _is_file_locked(out):
             QMessageBox.warning(self, "저장할 수 없음",
-                                f"파일을 저장할 수 없습니다.\n{blocked_reason(out)}\n\n{out}")
+                                f"{blocked_reason(out)}\n\n{out}")
             self.refresh_read_only()
             return
         if _stat(out) != self._out_stats.get(role):
@@ -2438,9 +2430,7 @@ class Diff3View(QWidget, ChangeNav):
             if pending:
                 QMessageBox.warning(
                     self, "확인하지 않은 시트",
-                    "다음 시트에 확인하지 않은 변경 내용이 있습니다. "
-                    "시트를 열어 확인하지 않으면 변경 내용이 결과 파일에 포함되지 않습니다.\n"
-                    "각 시트를 확인한 후 다시 저장하세요.\n\n" + "\n".join(pending))
+                    "다음 시트를 열어 확인한 후 다시 저장하세요.\n\n" + "\n".join(pending))
                 return
             # P4V 는 이 결과를 '해결됨'으로 받는다 — 결과에 들어가지 않는 것을 모두 보여 주고 묻는다.
             left_out = None if allow_ref_breaks else self._left_out_report()
@@ -2468,12 +2458,12 @@ class Diff3View(QWidget, ChangeNav):
         if left_out:
             ans = QMessageBox.question(
                 self, "포함되지 않는 변경 내용",
-                "다음 항목은 결과 파일에 반영되지 않습니다. 해당 항목은 가운데 파일의 내용으로 저장됩니다.\n\n"
+                "다음 항목은 결과 파일에 반영되지 않습니다.\n\n"
                 + "\n".join(left_out) + (f"\n\n{note}" if note else "") + "\n\n계속 저장하시겠습니까?",
                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
             if ans != QMessageBox.Yes:
                 self.status.showMessage(
-                    "저장이 취소되었습니다.  | 다음 충돌: Alt+Shift+↓  | 다음 변경: Alt+↓")
+                    "저장 취소됨  | 다음 충돌: Alt+Shift+↓  | 다음 변경: Alt+↓")
                 return
             note = ""                        # 이미 알렸다
         if not save_guard.confirm_uncached(self, uncached, note):

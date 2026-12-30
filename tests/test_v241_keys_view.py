@@ -345,12 +345,12 @@ def test_a_one_sided_column_is_refused_as_a_whole(win, tmp_path, boxes, discard_
     v = _langs(win, tmp_path, rows=[*LANGS[:-1], ["4", "c4", "en", "edited"]])
     _stage(v, _row_of(v, "x", "4", "c4", "en"), 4, DIR_A2B)
     was = _entries(v), dict(v._staged), _shown_keys(v)
-    tail = "\n머리글이 없는 파일이면 키 열을 해제한 후 다시 설정하세요."
+    tail = "\n머리글이 없는 파일이면 키 열을 먼저 해제하세요."
     v.panel_b.table.key_cols_changed.emit((0, 1, 2))
     v.panel_a.table.key_col_changed.emit(0)
     assert boxes == [
-        ("키 열 설정", "선택한 열 중 A열은 한쪽 파일에만 있어 키로 설정할 수 없습니다.\n양쪽 파일에 모두 있는 열만 선택하세요." + tail),
-        ("키 열 설정", "한쪽 파일에만 있는 열은 키로 설정할 수 없습니다.\n양쪽 파일에 모두 있는 열을 선택하세요." + tail)]
+        ("키 열 설정", "A열은 한쪽 파일에만 있어 키로 설정할 수 없습니다." + tail),
+        ("키 열 설정", "A열은 한쪽 파일에만 있어 키로 설정할 수 없습니다." + tail)]
     assert (_entries(v), dict(v._staged), _shown_keys(v)) == was
     assert v._key_cols == (1, 3) and not discard_answer.calls
 
@@ -415,9 +415,7 @@ def test_a_position_only_one_file_has_is_refused(win, tmp_path, boxes, blank):  
     was = _shown_keys(v), _entries(v)
     v._on_key_cols_changed((3,))
     v._on_key_cols_changed((0, 3))
-    assert boxes == [("키 열 설정", "한쪽 파일에만 있는 열은 키로 설정할 수 없습니다.\n양쪽 파일에 모두 있는 열을 선택하세요."),
-                     ("키 열 설정", "선택한 열 중 D열은 한쪽 파일에만 있어 키로 설정할 수 없습니다.\n"
-                                "양쪽 파일에 모두 있는 열만 선택하세요.")]
+    assert boxes == [("키 열 설정", "D열은 한쪽 파일에만 있어 키로 설정할 수 없습니다.")] * 2
     assert _ready(v) and (_shown_keys(v), _entries(v)) == was
     _set(v, (0, 2))
     assert v._key_cols == (0, 2) and len(boxes) == 2 and _refresh(v)._key_cols == (0, 2)
@@ -443,7 +441,7 @@ def test_changing_the_key_asks_once(win, tmp_path, discard_answer, cols, side): 
     discard_answer.answer = False
     v._on_key_cols_changed(cols, side)
     assert len(discard_answer.calls) == 1
-    assert v.status.currentMessage() == "키 변경이 취소되었습니다. 병합 준비가 유지됩니다."
+    assert v.status.currentMessage() == "키 변경 취소됨(병합 준비 유지)"
     assert (_shown_keys(v), _entries(v)) == was and v._staged == {(r, c): DIR_A2B} and v._key_cols == (0, 1)
     discard_answer.answer = True
     _set(v, cols, side)
@@ -560,7 +558,7 @@ def test_a_missing_key_column_opens_like_a_new_sheet(win, tmp_path):  # noqa: F8
     lost = "⚠ 키 열을 찾을 수 없음: Store(1행 A열을 키로 비교함)"
     _rewrite(v, [gone, *SHOPS], [gone, *_edited()])
     for _ in range(2):
-        assert v._key_cols == (0,) and _parts(v)[1] == lost and "내용 기준으로 비교함" in _parts(v)[2]
+        assert v._key_cols == (0,) and _parts(v)[1] == lost and "내용으로 비교함" in _parts(v)[2]
         assert _entries(v) == was
         _refresh(v)
     _rewrite(v, [["Umsatz"], [], gone, *SHOPS], [["Umsatz"], [], gone, *_edited()])
@@ -855,7 +853,7 @@ def test_a_key_row_that_splits_a_key_column_is_refused(win, tmp_path, boxes, dis
     _stage(v, 2, len(v._diff_matrix[0]) - 1, DIR_A2B)
     was = _entries(v), dict(v._staged), _shown_keys(v), v._raw_col_match, v._key_cols
     v._on_key_row_changed(1)
-    assert boxes == [("키 행 설정", "선택한 행을 키 행으로 설정하면 키 열 중 일부가 한쪽 파일에만 있는 열이 됩니다.\n"
+    assert boxes == [("키 행 설정", "이 행에서는 키 열이 한쪽 파일에만 있습니다.\n"
                                  "키 열을 해제한 후 키 행을 설정하세요.")]
     assert (_entries(v), dict(v._staged), _shown_keys(v), v._raw_col_match, v._key_cols) == was
     assert not discard_answer.calls and v._key_row == 0
@@ -917,7 +915,7 @@ def test_status_bar_names_every_key_column(win, tmp_path):  # noqa: F811
     assert _parts(v) == ["키: 1행 A, B열", "수정된 셀 2개", "10행 × 3열", usage]
     assert _parts(_refresh(v)) == ["비교 완료: 수정된 셀 2개", "키 열: A, B", "10행 × 3열", usage]
     _set(v, (0,))
-    dup = "⚠ 키가 중복되거나 비어 있는 행 12개는 내용 기준으로 비교함(열 머리글 우클릭 → 키 열에 추가)"
+    dup = "⚠ 키가 중복되거나 없는 행 12개는 내용으로 비교함(열 머리글 우클릭 → 키 열에 추가)"
     assert _parts(v)[0] == "키: 1행 A열" and _parts(v)[2] == dup
     assert _parts(_refresh(v))[1:3] == [dup, "12행 × 3열"]
 

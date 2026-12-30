@@ -467,7 +467,7 @@ def test_the_screen_is_refreshed_while_asking(win, tmp_path, monkeypatch, change
         return True
     monkeypatch.setattr(diff_view.confirm, "ask_discard", ask)
     v._on_key_cols_changed((1, 2), "a") if change == "cols" else v._on_key_row_changed(2)
-    assert v.status.currentMessage() == "확인하는 동안 화면이 갱신되어 키를 변경하지 않았습니다. 다시 선택하세요."
+    assert v.status.currentMessage() == "화면이 갱신되어 키를 변경하지 않았습니다. 다시 선택하세요."
     assert (_settle(v)._key_cols, v._key_row, _entries(v)) == (was, 0, [None, None])
 
 

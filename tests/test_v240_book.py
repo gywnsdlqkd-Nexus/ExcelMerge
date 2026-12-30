@@ -399,7 +399,7 @@ def test_two_way_asks_once_about_references_and_ranges(tmp_path):
     (kind, risks), _w = _merge2(a, b, gone)
     assert kind == "ask" and len(risks) == 1 and [u[0] for u in risks.unmoved] == ["chart"]
     text = save_guard.ref_breaks_text(risks)
-    assert "수식 1개에 #REF!" in text and "차트 1개의 범위" in text
+    assert "수식 1개와 이를 참조하는 수식에 #REF!" in text and "차트 1개의 범위" in text
     assert text.count("계속 저장하시겠습니까?") == 1 and "—" not in text
     assert open(b, "rb").read() == before
     got, w = _merge2(a, b, gone, allow_ref_breaks=True)
@@ -484,10 +484,10 @@ def test_a_merged_result_cell_is_asked_about(tmp_path):
     (kind, risks), _w = _merge2(a, b)
     assert kind == "ask" and risks.lost == ["Data!B3"] and not len(risks)
     text = save_guard.ref_breaks_text(risks)
-    assert "배열 수식의 결과 셀 1개는 Excel에서 다시 계산되어 병합한 값이 유지되지 않습니다." in text
+    assert "배열 수식의 결과 셀 1개는 Excel에서 다시 계산되어 병합한 값이 사라집니다." in text
     assert "Data!B3" in text and open(b, "rb").read() == before
     # 첫 칸의 값이 같으면 준비할 수 없다 — 할 수 없는 일(모든 셀을 함께 병합)을 권하지 않는다
-    assert "함께 병합" not in text and "Excel에서 계산 결과를 확인하세요." in text
+    assert "함께 병합" not in text
     assert _merge2(a, b, allow_ref_breaks=True)[0] == ("done", 2)
 
 
@@ -649,17 +649,17 @@ def test_two_way_status_names_the_array_cells(win, ask, tmp_path):
     v = _open2(win, a, b)
     _select(v.panel_a.table, [(2, 1)])
     v._stage_selected(DIR_A2B)
-    assert "Excel에서 다시 계산됨: 배열 수식의 결과 셀 1개" in v.status.currentMessage()
+    assert "병합한 값이 사라짐: 배열 수식의 결과 셀 1개" in v.status.currentMessage()
     before = open(b, "rb").read()
     v._save_staged("b")
     assert _wait(lambda: ask.texts("저장 전 확인"))
     assert _wait(lambda: not v._saving_now())
     assert len(ask.log) == 1 and open(b, "rb").read() == before
-    assert v.status.currentMessage() == "저장이 취소되었습니다. 배열 수식의 결과 셀이 포함되어 있습니다."
+    assert v.status.currentMessage() == "저장 취소됨"
     _select(v.panel_a.table, [(1, 1)])                         # 첫 칸까지 함께 바꾸면 값이 남는다
     v._stage_selected(DIR_A2B)
     msg = v.status.currentMessage()
-    assert "다시 계산됨" not in msg and "값으로 대체: 배열 수식의 나머지 셀 2개" in msg
+    assert "값이 사라짐" not in msg and "값으로 대체: 배열 수식의 나머지 셀 2개" in msg
 
 
 def test_three_way_note_still_counts_array_cells_after_a_save(win, ask, tmp_path):
@@ -672,7 +672,7 @@ def test_three_way_note_still_counts_array_cells_after_a_save(win, ask, tmp_path
     for row in (2, 3):
         _select(v.panel_b.table, [(row, 1)])
         v._stage_selected("l>b")
-        assert "배열 수식의 결과 셀" in v.status.currentMessage(), row
+        assert "배열 수식의 " in v.status.currentMessage(), row
         v._save()
         assert _wait(lambda: not v._saving_now() and len(ask.texts("저장 완료")) == row - 1)
 
@@ -712,7 +712,7 @@ def _trio(tmp_path, left, right=None):
 def test_automatic_merge_note_gets_the_formula_count(win, ask, tmp_path, slow):
     res = str(tmp_path / "res.xlsx")
     v = win.open_merge3(*_trio(tmp_path, {"C2": 51, "C3": 61}), res)
-    assert _wait(lambda: "자동 병합 준비됨" in v.status.currentMessage())
+    assert _wait(lambda: "자동 병합 준비: 셀" in v.status.currentMessage())
     assert "값으로 대체" not in v.status.currentMessage()        # 아직 모르는 수는 적지 않는다
     slow.set()
     assert _wait(lambda: "값으로 대체: 수식 2개" in v.status.currentMessage())
@@ -733,7 +733,7 @@ def test_first_manual_preparation_gets_the_formula_count(win, ask, tmp_path, slo
 
 def test_a_newer_message_is_not_replaced(win, ask, tmp_path, slow):
     v = win.open_merge3(*_trio(tmp_path, {"C2": 51}), str(tmp_path / "res.xlsx"))
-    assert _wait(lambda: "자동 병합 준비됨" in v.status.currentMessage())
+    assert _wait(lambda: "자동 병합 준비: 셀" in v.status.currentMessage())
     v.status.showMessage("다른 안내")
     slow.set()
     assert _wait(lambda: v._formulas.get(v._current_sheet))
@@ -744,7 +744,7 @@ def test_saving_early_still_asks_with_the_right_count(win, ask, tmp_path, slow):
     """수식 위치를 읽는 중에 저장해도 화면은 멈추지 않고, 읽힌 뒤 맞는 수로 묻는다."""
     res = str(tmp_path / "res.xlsx")
     v = win.open_merge3(*_trio(tmp_path, {"C2": 51, "C3": 61, "B4": 8}, {"B4": 9}), res)      # B4 는 충돌
-    assert _wait(lambda: "자동 병합 준비됨" in v.status.currentMessage())
+    assert _wait(lambda: "자동 병합 준비: 셀" in v.status.currentMessage())
     v._save()
     assert not ask.log and v._saving_now()
     assert v.status.currentMessage() == "저장할 내용을 확인하는 중..."
@@ -761,7 +761,7 @@ def test_saving_early_still_asks_with_the_right_count(win, ask, tmp_path, slow):
 
 def test_reopening_while_waiting_forgets_the_save(win, ask, tmp_path, slow):
     v = win.open_merge3(*_trio(tmp_path, {"C2": 51, "B4": 8}, {"B4": 9}), str(tmp_path / "res.xlsx"))
-    assert _wait(lambda: "자동 병합 준비됨" in v.status.currentMessage())
+    assert _wait(lambda: "자동 병합 준비: 셀" in v.status.currentMessage())
     v._save()
     assert v._saving_now()
     v._start_session()
@@ -777,7 +777,7 @@ def test_formula_positions_that_cannot_be_read_do_not_block_the_save(win, ask, t
         raise OSError("gone")
     monkeypatch.setattr(diff3_workers, "load_formula_flags_any", broken)
     v = win.open_merge3(*_trio(tmp_path, {"C2": 51, "B4": 8}, {"B4": 9}), str(tmp_path / "res.xlsx"))
-    assert _wait(lambda: "자동 병합 준비됨" in v.status.currentMessage())
+    assert _wait(lambda: "자동 병합 준비: 셀" in v.status.currentMessage())
     v._save()
     assert _wait(lambda: ask.log)
     assert "값으로 대체" not in ask.log[0][1]

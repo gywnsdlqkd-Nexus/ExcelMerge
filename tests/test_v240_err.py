@@ -171,7 +171,7 @@ def test_a_truncated_workbook_is_damaged(tmp_path):
 def test_a_workbook_that_became_whole_is_not_called_damaged(tmp_path, exc):
     # 다른 프로그램이 쓰는 도중에 읽어 실패했다 — 지금은 멀쩡한 파일이다
     cause, todo = _reason(_book(tmp_path / "a.xlsx", "Köln"), exc)
-    assert cause == "파일이 손상되었거나 저장 중에 읽었을 수 있습니다." and "새로고침(F5)" in todo
+    assert cause == "파일이 손상되었거나 저장 중일 수 있습니다." and "새로고침(F5)" in todo
 
 
 def test_missing_file_folder_and_long_path(tmp_path):
@@ -179,7 +179,7 @@ def test_missing_file_folder_and_long_path(tmp_path):
     (tmp_path / "dir.xlsx").mkdir()
     assert _reason(tmp_path / "dir.xlsx")[0] == "파일이 아니라 폴더입니다."
     deep = os.path.join(tmp_path, *["d" * 60] * 5, "a.xlsx")
-    assert "경로가 너무 길어 열지 못했을 수 있습니다." in _reason(deep)[0]
+    assert "경로가 너무 깁니다." in _reason(deep)[0]
 
 
 @windows
@@ -213,7 +213,7 @@ def test_unknown_errors_keep_the_original_text(tmp_path):
     f = file_errors.read_failure(KeyError("xl/theme.xml"), book, "A 파일을")
     head, _, last = f.rpartition("\n")
     assert last == "오류 정보: KeyError: 'xl/theme.xml'"
-    assert head.startswith(f"A 파일을 불러오지 못했습니다.\n{book}\n\n") and "손상되었을 수 있습니다" in head
+    assert head.startswith(f"A 파일을 불러오지 못했습니다.\n{book}\n\n") and "파일이 손상되었거나" in head
     assert f.line == "A 파일을 불러오지 못했습니다: a.xlsx"
 
 
@@ -240,6 +240,18 @@ def test_csv_problems_name_the_side(tmp_path):
         load_values_any(str(p))
     f = file_errors.read_failure(caught.value, str(p), "가운데 파일을")
     assert f.startswith(f"가운데 파일을 불러오지 못했습니다.\n{p}\n\n셀이 너무 길거나 따옴표가 닫히지 않았습니다.")
+
+
+@pytest.mark.parametrize("text, line", [
+    ("표 'Lager'의 데이터 행이 모두 삭제되어 저장할 수 없습니다.\n해당 행을 확인하세요.",
+     "표 'Lager'의 데이터 행이 모두 삭제되어 저장할 수 없습니다"),
+    ("파일을 저장하지 못했습니다. 원래 파일의 보관 위치:\nD:\\x.tmp", "파일을 저장하지 못했습니다"),
+])
+def test_a_finished_sentence_is_shown_once(tmp_path, text, line):
+    """창에는 그 문장만('작업을 완료하지 못했습니다' 를 앞에 붙이지 않는다), 상태바에는 첫 줄만."""
+    exc = file_errors.explained(ValueError(text))
+    for out in (file_errors.save_failure(exc, str(tmp_path / "a.xlsx")), file_errors.read_failure(exc)):
+        assert (out, out.line) == (text, line)
 
 
 def test_saving_reasons(tmp_path):
@@ -272,7 +284,7 @@ def test_saving_reasons(tmp_path):
     (urllib.error.HTTPError("https://example.com/a", 407, "Proxy", None, None), "프록시 서버의 인증이 필요"),
     (urllib.error.URLError(ssl.SSLCertVerificationError(1, "self-signed certificate")), "보안 인증서를 확인하지 못했습니다"),
     (ssl.SSLError(1, "wrong version number"), "네트워크 연결을 확인"),
-    (PermissionError(13, "Permission denied"), "임시 폴더의 읽기 및 쓰기 권한"),
+    (PermissionError(13, "Permission denied"), "임시 폴더에 접근하지 못했습니다"),
     (KeyError("x"), "오류 정보: KeyError"),
     (file_errors.explained(ValueError("다운로드한 파일이 손상되었습니다.")), "다운로드한 파일이 손상되었습니다."),
 ], ids=["http", "url", "timeout", "disk", "proxy", "certificate", "ssl", "denied", "unknown", "explained"])
@@ -368,7 +380,7 @@ def test_unreadable_second_file_clears_the_old_comparison(opened, boxes, tmp_pat
     _enter(v.panel_b, bad)
     _settle(v)
     assert boxes == [("critical", "오류", f"B 파일을 불러오지 못했습니다.\n{bad}\n\n암호화된 통합 문서입니다. "
-                                       "Excel에서 암호 또는 권한 보호를 해제하고 저장한 후 다시 비교하세요.")]
+                                       "Excel에서 보호를 해제하고 저장한 후 다시 비교하세요.")]
     assert _items(v) == ["B 파일을 불러오지 못했습니다: locked.xlsx", "암호화된 통합 문서입니다."]
     assert _cells(v) == [[], []] and v._raw_data == {"a": [], "b": []} and not v._diff_matrix
     assert v.panel_a.get_path() == a and v.panel_b.get_path() == bad
@@ -402,7 +414,7 @@ def test_entering_a_missing_path_changes_nothing(opened, boxes, tmp_path):
     _enter(v.panel_b, tmp_path / "gone.xlsx")
     _settle(v)
     kind, title, text = boxes.pop()
-    assert (kind, title) == ("warning", "알림") and text.startswith(f"경로를 찾을 수 없습니다.\n{tmp_path}")
+    assert (kind, title) == ("warning", "알림") and text.startswith(f"파일 또는 폴더를 찾을 수 없습니다.\n{tmp_path}")
     assert not boxes and _cells(v) == before and v._staged and v.status.currentMessage() == message
 
 
@@ -641,7 +653,7 @@ def test_a_folder_that_cannot_be_listed(opened, folders, deny):
     a, b = folders
     deny(b)
     v = _scan(opened, a, b)
-    assert _items(v) == ["폴더를 불러오지 못했습니다: 2026", "폴더를 열 수 없습니다."] and v._entries == []
+    assert _items(v) == ["폴더를 불러오지 못했습니다: 2026", "폴더에 접근할 수 없습니다."] and v._entries == []
 
 
 @windows

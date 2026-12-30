@@ -796,7 +796,7 @@ def test_where_the_original_was_kept_is_shown(win, tmp_path, dialogs, monkeypatc
 
     def replace(_src, dst, **_k):
         os.rename(dst, kept)
-        raise file_replace.OriginalMovedError("원래 파일은 다음 위치에 보관되어 있습니다.\n" + kept)
+        raise file_replace.OriginalMovedError("원래 파일의 보관 위치:\n" + kept)
     monkeypatch.setattr(xlsx_writer, "replace_file", replace)
     monkeypatch.setattr(diff3_workers, "replace_file", replace)
     if views == "two":
@@ -1006,7 +1006,7 @@ def test_declining_keeps_the_app_and_the_installer(win, update, tmp_path, discar
     assert not update.started and not update.quits
     assert win.isVisible() and view._staged and not view._closing
     assert os.path.exists(update.setup)
-    assert "업데이트 설치가 취소" in win.status.currentMessage()
+    assert "업데이트 취소됨" in win.status.currentMessage()
 
     # 나중에 설치 — 다시 받지 않는다
     discard_answer.answer = True

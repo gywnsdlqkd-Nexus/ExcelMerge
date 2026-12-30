@@ -478,11 +478,9 @@ def stop_text(note: Note, i: int, n: int, names=("A", "B"), title="값 외 차�
     return "  | ".join(["%s %d/%d: %s" % (title, i, n, note.kind)] + [" ".join(s.split()) for s in _shown(note, names)])
 
 
-def cell_tip(note: Note, names=("A", "B"), mergeable: bool = False) -> str:
-    """셀 툴팁 — 서식 없는 글자다. 첫 줄이 보통 글자라 Qt 는 수식의 '<' 를 태그로 읽지 않는다.
-    mergeable 은 '수식 포함' 이 켜져 있어 이 셀의 수식을 병합할 수 있는가."""
-    title = "수식이 다릅니다." if note.kind == FORMULA else "값 종류가 다릅니다."
-    return "\n".join([title + (" 수식을 병합할 수 있습니다." if mergeable else " 값이 같아 병합 대상이 아닙니다.")] + _shown(note, names))
+def cell_tip(note: Note, names=("A", "B")) -> str:
+    """셀 툴팁 — 서식 없는 글자다. 첫 줄이 보통 글자라 Qt 는 수식의 '<' 를 태그로 읽지 않는다."""
+    return "\n".join(["수식만 다릅니다." if note.kind == FORMULA else "값 종류만 다릅니다."] + _shown(note, names))
 
 
 # ── 수식 비교 ─────────────────────────────────────────────────────────────────
